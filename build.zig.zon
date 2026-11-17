@@ -1,0 +1,13 @@
+.{
+    .name = .zba,
+    .version = "0.0.0",
+    .fingerprint = 0xcb596c7f9c3057e7,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "LICENSE-APACHE",
+        "LICENSE-MIT",
+    },
+}
