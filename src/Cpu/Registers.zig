@@ -1,4 +1,94 @@
 const std = @import("std");
+const Registers = @This();
+
+general: [@typeInfo(Physical).@"enum".field_names.len]u32,
+cpsr: ProgramStatus,
+
+/// Hardware leaves every register indeterminate until reset
+pub const power_on: Registers = .{
+    .general = @splat(0),
+    .cpsr = .fromWord(0),
+};
+
+pub fn read(self: *const Registers, number: u4) u32 {
+    return self.general[@backingInt(physical(self.cpsr.mode, number))];
+}
+
+pub fn write(self: *Registers, number: u4, value: u32) void {
+    self.general[@backingInt(physical(self.cpsr.mode, number))] = value;
+}
+
+const Physical = enum(u5) {
+    r0,
+    r1,
+    r2,
+    r3,
+    r4,
+    r5,
+    r6,
+    r7,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    r15,
+    r8_fiq,
+    r9_fiq,
+    r10_fiq,
+    r11_fiq,
+    r12_fiq,
+    r13_fiq,
+    r14_fiq,
+    r13_svc,
+    r14_svc,
+    r13_abt,
+    r14_abt,
+    r13_irq,
+    r14_irq,
+    r13_und,
+    r14_und,
+};
+
+fn physical(mode: ProgramStatus.Mode, number: u4) Physical {
+    const unbanked: Physical = @fromBackingInt(@as(u5, number));
+
+    return switch (mode) {
+        .user, .system, _ => unbanked,
+        .fiq => switch (number) {
+            8 => .r8_fiq,
+            9 => .r9_fiq,
+            10 => .r10_fiq,
+            11 => .r11_fiq,
+            12 => .r12_fiq,
+            13 => .r13_fiq,
+            14 => .r14_fiq,
+            else => unbanked,
+        },
+        .supervisor => switch (number) {
+            13 => .r13_svc,
+            14 => .r14_svc,
+            else => unbanked,
+        },
+        .abort => switch (number) {
+            13 => .r13_abt,
+            14 => .r14_abt,
+            else => unbanked,
+        },
+        .irq => switch (number) {
+            13 => .r13_irq,
+            14 => .r14_irq,
+            else => unbanked,
+        },
+        .undefined => switch (number) {
+            13 => .r13_und,
+            14 => .r14_und,
+            else => unbanked,
+        },
+    };
+}
 
 pub const ProgramStatus = packed struct(u32) {
     mode: Mode,
@@ -78,3 +168,59 @@ test "every other bit survives conversion, for all sixteen mode patterns" {
         }
     }
 }
+
+// ARM DDI 0029G, Figure 2-3.
+test "each mode pattern has its own banked registers and shares the rest with User" {
+    const from_user: u32 = 0x100;
+    const from_mode: u32 = 0x200;
+
+    for (0..16) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+        const first_banked: u4 = switch (pattern) {
+            0b0001 => 8,
+            0b0010, 0b0011, 0b0111, 0b1011 => 13,
+            else => 15,
+        };
+
+        var registers: Registers = .power_on;
+        for (all_numbers) |number| registers.write(number, from_user + number);
+
+        registers.cpsr.mode = mode;
+        for (all_numbers) |number| {
+            const banked = number >= first_banked and number < 15;
+            try expectEqual(if (banked) 0 else from_user + number, registers.read(number));
+        }
+        for (all_numbers) |number| registers.write(number, from_mode + number);
+
+        registers.cpsr.mode = .user;
+        for (all_numbers) |number| {
+            const banked = number >= first_banked and number < 15;
+            try expectEqual((if (banked) from_user else from_mode) + number, registers.read(number));
+        }
+
+        registers.cpsr.mode = mode;
+        for (all_numbers) |number| try expectEqual(from_mode + number, registers.read(number));
+    }
+}
+
+// ARM DDI 0029G, 2.6.
+test "all mode patterns together reach exactly 31 general registers" {
+    var registers: Registers = .power_on;
+    var next_value: u32 = 1;
+    for (0..16) |pattern| {
+        registers.cpsr.mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+        for (all_numbers) |number| {
+            registers.write(number, next_value);
+            next_value += 1;
+        }
+    }
+
+    var survived: [1 + 16 * 16]bool = @splat(false);
+    for (0..16) |pattern| {
+        registers.cpsr.mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+        for (all_numbers) |number| survived[registers.read(number)] = true;
+    }
+    try expectEqual(31, std.mem.count(bool, &survived, &.{true}));
+}
+
+const all_numbers = [16]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
