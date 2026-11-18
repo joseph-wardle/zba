@@ -3,11 +3,13 @@ const Registers = @This();
 
 general: [@typeInfo(Physical).@"enum".field_names.len]u32,
 cpsr: ProgramStatus,
+spsr: [@typeInfo(Saved).@"enum".field_names.len]ProgramStatus,
 
 /// Hardware leaves every register indeterminate until reset
 pub const power_on: Registers = .{
     .general = @splat(0),
     .cpsr = .fromWord(0),
+    .spsr = @splat(.fromWord(0)),
 };
 
 pub fn read(self: *const Registers, number: u4) u32 {
@@ -24,6 +26,14 @@ pub fn readUser(self: *const Registers, number: u4) u32 {
 
 pub fn writeUser(self: *Registers, number: u4, value: u32) void {
     self.general[@backingInt(physical(.user, number))] = value;
+}
+
+pub fn readSpsr(self: *const Registers) ProgramStatus {
+    return if (saved(self.cpsr.mode)) |own| self.spsr[@backingInt(own)] else self.cpsr;
+}
+
+pub fn writeSpsr(self: *Registers, status: ProgramStatus) void {
+    if (saved(self.cpsr.mode)) |own| self.spsr[@backingInt(own)] = status;
 }
 
 const Physical = enum(u5) {
@@ -95,6 +105,25 @@ fn physical(mode: ProgramStatus.Mode, number: u4) Physical {
             14 => .r14_und,
             else => unbanked,
         },
+    };
+}
+
+const Saved = enum(u3) {
+    spsr_fiq,
+    spsr_svc,
+    spsr_abt,
+    spsr_irq,
+    spsr_und,
+};
+
+fn saved(mode: ProgramStatus.Mode) ?Saved {
+    return switch (mode) {
+        .user, .system, _ => null,
+        .fiq => .spsr_fiq,
+        .supervisor => .spsr_svc,
+        .abort => .spsr_abt,
+        .irq => .spsr_irq,
+        .undefined => .spsr_und,
     };
 }
 
@@ -264,6 +293,48 @@ test "the User registers are reachable from every mode pattern without changing 
 
         registers.cpsr.mode = .user;
         for (all_numbers) |number| try expectEqual(through_user_access + number, registers.read(number));
+    }
+}
+
+const modes_with_spsr = [_]ProgramStatus.Mode{ .fiq, .irq, .supervisor, .abort, .undefined };
+
+// ARM DDI 0029G, Figure 2-3.
+test "each exception mode keeps its own SPSR across mode changes" {
+    var registers: Registers = .power_on;
+
+    for (modes_with_spsr, 1..) |mode, tag| {
+        registers.cpsr.mode = mode;
+        registers.writeSpsr(.fromWord(0xF000_00D0 | @as(u32, @intCast(tag)) << 8));
+    }
+
+    for (modes_with_spsr, 1..) |mode, tag| {
+        registers.cpsr.mode = mode;
+        try expectEqual(0xF000_00D0 | @as(u32, @intCast(tag)) << 8, @backingInt(registers.readSpsr()));
+    }
+}
+
+test "a mode pattern without an SPSR reads the CPSR and ignores writes" {
+    for (0..16) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+        if (std.mem.findScalar(ProgramStatus.Mode, &modes_with_spsr, mode) != null) continue;
+
+        var registers: Registers = .power_on;
+        for (modes_with_spsr) |mode_with_spsr| {
+            registers.cpsr.mode = mode_with_spsr;
+            registers.writeSpsr(.fromWord(0x5000_0000));
+        }
+
+        registers.cpsr = .fromWord(0xA0FF_FFE0);
+        registers.cpsr.mode = mode;
+        const cpsr = registers.cpsr;
+        try expectEqual(cpsr, registers.readSpsr());
+
+        registers.writeSpsr(.fromWord(0x3000_001F));
+        try expectEqual(cpsr, registers.cpsr);
+        for (modes_with_spsr) |mode_with_spsr| {
+            registers.cpsr.mode = mode_with_spsr;
+            try expectEqual(0x5000_0010, @backingInt(registers.readSpsr()));
+        }
     }
 }
 
