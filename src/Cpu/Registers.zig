@@ -18,6 +18,14 @@ pub fn write(self: *Registers, number: u4, value: u32) void {
     self.general[@backingInt(physical(self.cpsr.mode, number))] = value;
 }
 
+pub fn readUser(self: *const Registers, number: u4) u32 {
+    return self.general[@backingInt(physical(.user, number))];
+}
+
+pub fn writeUser(self: *Registers, number: u4, value: u32) void {
+    self.general[@backingInt(physical(.user, number))] = value;
+}
+
 const Physical = enum(u5) {
     r0,
     r1,
@@ -221,6 +229,42 @@ test "all mode patterns together reach exactly 31 general registers" {
         for (all_numbers) |number| survived[registers.read(number)] = true;
     }
     try expectEqual(31, std.mem.count(bool, &survived, &.{true}));
+}
+
+test "the User registers are reachable from every mode pattern without changing mode" {
+    const from_user: u32 = 0x100;
+    const from_mode: u32 = 0x200;
+    const through_user_access: u32 = 0x300;
+
+    for (0..16) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+
+        var registers: Registers = .power_on;
+        for (all_numbers) |number| registers.write(number, from_user + number);
+
+        registers.cpsr.mode = mode;
+        for (all_numbers) |number| registers.write(number, from_mode + number);
+        var seen_by_mode: [16]u32 = undefined;
+        for (all_numbers) |number| seen_by_mode[number] = registers.read(number);
+
+        registers.cpsr.mode = .user;
+        var seen_by_user: [16]u32 = undefined;
+        for (all_numbers) |number| seen_by_user[number] = registers.read(number);
+
+        registers.cpsr.mode = mode;
+        for (all_numbers) |number| try expectEqual(seen_by_user[number], registers.readUser(number));
+
+        for (all_numbers) |number| registers.writeUser(number, through_user_access + number);
+        try expectEqual(mode, registers.cpsr.mode);
+        for (all_numbers) |number| {
+            const shared = seen_by_mode[number] == seen_by_user[number];
+            const expected = if (shared) through_user_access + number else seen_by_mode[number];
+            try expectEqual(expected, registers.read(number));
+        }
+
+        registers.cpsr.mode = .user;
+        for (all_numbers) |number| try expectEqual(through_user_access + number, registers.read(number));
+    }
 }
 
 const all_numbers = [16]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
