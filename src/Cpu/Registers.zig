@@ -157,11 +157,10 @@ pub const ProgramStatus = packed struct(u32) {
 };
 
 const expectEqual = std.testing.expectEqual;
+const every_u4 = [16]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 
 // ARM DDI 0029G, Figure 2-6.
 test "each flag and control bit is at its documented position" {
-    const nothing_set: u32 = 0x0000_0010;
-
     try expectEqual(true, ProgramStatus.fromWord(1 << 31).negative);
     try expectEqual(true, ProgramStatus.fromWord(1 << 30).zero);
     try expectEqual(true, ProgramStatus.fromWord(1 << 29).carry);
@@ -171,7 +170,7 @@ test "each flag and control bit is at its documented position" {
     try expectEqual(true, ProgramStatus.fromWord(1 << 6).fiq_disabled);
     try expectEqual(true, ProgramStatus.fromWord(1 << 5).thumb);
 
-    const clear = ProgramStatus.fromWord(nothing_set);
+    const clear = ProgramStatus.fromWord(0);
     try expectEqual(false, clear.negative or clear.zero or clear.carry or clear.overflow);
     try expectEqual(false, clear.irq_disabled or clear.fiq_disabled or clear.thumb);
     try expectEqual(0, clear.reserved);
@@ -195,8 +194,8 @@ test "mode bit 4 reads as one whatever is written" {
 }
 
 test "every other bit survives conversion, for all sixteen mode patterns" {
-    for (0..16) |pattern| {
-        const mode_bits: u32 = @intCast(pattern);
+    for (every_u4) |pattern| {
+        const mode_bits: u32 = pattern;
 
         for ([_]u32{ 0x0000_0000, 0xFFFF_FFE0, 0xA5A5_A5A0, 0x5A5A_5A40 }) |upper_bits| {
             const word = upper_bits | mode_bits;
@@ -207,12 +206,12 @@ test "every other bit survives conversion, for all sixteen mode patterns" {
 }
 
 // ARM DDI 0029G, Figure 2-3.
-test "each mode pattern has its own banked registers and shares the rest with User" {
+test "each mode pattern shares with User exactly the registers it does not bank" {
     const from_user: u32 = 0x100;
     const from_mode: u32 = 0x200;
 
-    for (0..16) |pattern| {
-        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+    for (every_u4) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(pattern);
         const first_banked: u4 = switch (pattern) {
             0b0001 => 8,
             0b0010, 0b0011, 0b0111, 0b1011 => 13,
@@ -220,23 +219,23 @@ test "each mode pattern has its own banked registers and shares the rest with Us
         };
 
         var registers: Registers = .power_on;
-        for (all_numbers) |number| registers.write(number, from_user + number);
+        for (every_u4) |number| registers.write(number, from_user + number);
 
         registers.cpsr.mode = mode;
-        for (all_numbers) |number| {
+        for (every_u4) |number| {
             const banked = number >= first_banked and number < 15;
             try expectEqual(if (banked) 0 else from_user + number, registers.read(number));
         }
-        for (all_numbers) |number| registers.write(number, from_mode + number);
+        for (every_u4) |number| registers.write(number, from_mode + number);
 
         registers.cpsr.mode = .user;
-        for (all_numbers) |number| {
+        for (every_u4) |number| {
             const banked = number >= first_banked and number < 15;
             try expectEqual((if (banked) from_user else from_mode) + number, registers.read(number));
         }
 
         registers.cpsr.mode = mode;
-        for (all_numbers) |number| try expectEqual(from_mode + number, registers.read(number));
+        for (every_u4) |number| try expectEqual(from_mode + number, registers.read(number));
     }
 }
 
@@ -244,18 +243,18 @@ test "each mode pattern has its own banked registers and shares the rest with Us
 test "all mode patterns together reach exactly 31 general registers" {
     var registers: Registers = .power_on;
     var next_value: u32 = 1;
-    for (0..16) |pattern| {
-        registers.cpsr.mode = @fromBackingInt(@as(u4, @intCast(pattern)));
-        for (all_numbers) |number| {
+    for (every_u4) |pattern| {
+        registers.cpsr.mode = @fromBackingInt(pattern);
+        for (every_u4) |number| {
             registers.write(number, next_value);
             next_value += 1;
         }
     }
 
     var survived: [1 + 16 * 16]bool = @splat(false);
-    for (0..16) |pattern| {
-        registers.cpsr.mode = @fromBackingInt(@as(u4, @intCast(pattern)));
-        for (all_numbers) |number| survived[registers.read(number)] = true;
+    for (every_u4) |pattern| {
+        registers.cpsr.mode = @fromBackingInt(pattern);
+        for (every_u4) |number| survived[registers.read(number)] = true;
     }
     try expectEqual(31, std.mem.count(bool, &survived, &.{true}));
 }
@@ -265,34 +264,34 @@ test "the User registers are reachable from every mode pattern without changing 
     const from_mode: u32 = 0x200;
     const through_user_access: u32 = 0x300;
 
-    for (0..16) |pattern| {
-        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+    for (every_u4) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(pattern);
 
         var registers: Registers = .power_on;
-        for (all_numbers) |number| registers.write(number, from_user + number);
+        for (every_u4) |number| registers.write(number, from_user + number);
 
         registers.cpsr.mode = mode;
-        for (all_numbers) |number| registers.write(number, from_mode + number);
+        for (every_u4) |number| registers.write(number, from_mode + number);
         var seen_by_mode: [16]u32 = undefined;
-        for (all_numbers) |number| seen_by_mode[number] = registers.read(number);
+        for (every_u4) |number| seen_by_mode[number] = registers.read(number);
 
         registers.cpsr.mode = .user;
         var seen_by_user: [16]u32 = undefined;
-        for (all_numbers) |number| seen_by_user[number] = registers.read(number);
+        for (every_u4) |number| seen_by_user[number] = registers.read(number);
 
         registers.cpsr.mode = mode;
-        for (all_numbers) |number| try expectEqual(seen_by_user[number], registers.readUser(number));
+        for (every_u4) |number| try expectEqual(seen_by_user[number], registers.readUser(number));
 
-        for (all_numbers) |number| registers.writeUser(number, through_user_access + number);
+        for (every_u4) |number| registers.writeUser(number, through_user_access + number);
         try expectEqual(mode, registers.cpsr.mode);
-        for (all_numbers) |number| {
+        for (every_u4) |number| {
             const shared = seen_by_mode[number] == seen_by_user[number];
             const expected = if (shared) through_user_access + number else seen_by_mode[number];
             try expectEqual(expected, registers.read(number));
         }
 
         registers.cpsr.mode = .user;
-        for (all_numbers) |number| try expectEqual(through_user_access + number, registers.read(number));
+        for (every_u4) |number| try expectEqual(through_user_access + number, registers.read(number));
     }
 }
 
@@ -304,18 +303,18 @@ test "each exception mode keeps its own SPSR across mode changes" {
 
     for (modes_with_spsr, 1..) |mode, tag| {
         registers.cpsr.mode = mode;
-        registers.writeSpsr(.fromWord(0xF000_00D0 | @as(u32, @intCast(tag)) << 8));
+        registers.writeSpsr(.fromWord(@as(u32, @intCast(tag)) << 28));
     }
 
     for (modes_with_spsr, 1..) |mode, tag| {
         registers.cpsr.mode = mode;
-        try expectEqual(0xF000_00D0 | @as(u32, @intCast(tag)) << 8, @backingInt(registers.readSpsr()));
+        try expectEqual(@as(u32, @intCast(tag)) << 28 | 0x10, @backingInt(registers.readSpsr()));
     }
 }
 
 test "a mode pattern without an SPSR reads the CPSR and ignores writes" {
-    for (0..16) |pattern| {
-        const mode: ProgramStatus.Mode = @fromBackingInt(@as(u4, @intCast(pattern)));
+    for (every_u4) |pattern| {
+        const mode: ProgramStatus.Mode = @fromBackingInt(pattern);
         if (std.mem.findScalar(ProgramStatus.Mode, &modes_with_spsr, mode) != null) continue;
 
         var registers: Registers = .power_on;
@@ -337,5 +336,3 @@ test "a mode pattern without an SPSR reads the CPSR and ignores writes" {
         }
     }
 }
-
-const all_numbers = [16]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
