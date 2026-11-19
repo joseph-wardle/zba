@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout: std.Io.File.Writer = .init(.stdout(), io, &buffer);
     const writer = &stdout.interface;
 
-    var failed_count: usize = 0;
+    var passed_count: usize = 0;
     for (names.items) |name| {
         const file_name = try std.mem.concat(arena, u8, &.{ name, file_suffix });
         const bytes = directory.readFileAlloc(io, file_name, init.gpa, .unlimited) catch |err| {
@@ -85,13 +85,13 @@ pub fn main(init: std.process.Init) !u8 {
         };
         defer init.gpa.free(bytes);
 
-        if (!try runFile(writer, name, bytes)) failed_count += 1;
+        if (try runFile(writer, name, bytes)) passed_count += 1;
         try writer.flush();
     }
 
-    try writer.print("files: {d} passed, {d} failed, {d} skipped\n", .{ names.items.len - failed_count, failed_count, skipped_count });
+    try writer.print("files: {d} passed, {d} failed, {d} skipped\n", .{ passed_count, names.items.len - passed_count, skipped_count });
     try writer.flush();
-    return if (failed_count == 0) 0 else 1;
+    return if (passed_count != 0 and passed_count == names.items.len) 0 else 1;
 }
 
 fn isSkipped(name: []const u8) bool {
@@ -151,7 +151,7 @@ fn runFile(writer: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
     } else {
         try writer.writeAll("\n");
     }
-    return failed_count == 0;
+    return case_count != 0 and failed_count == 0;
 }
 
 const section_header_words = 2;
@@ -192,6 +192,7 @@ const cpsr_at = 31;
 const decoded_at = 37;
 const fetched_at = 38;
 const next_fetch_at = 39;
+const corpus_r15_lead = 4;
 
 const exception_banks = .{
     .{ .mode = .fiq, .first_register = 8, .registers_at = 16, .spsr_at = 32 },
@@ -210,7 +211,7 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     };
 
     for (0..15) |number| cpu.registers.writeUser(@intCast(number), word(state, number));
-    cpu.registers.writeUser(15, word(state, 15) -% 4);
+    cpu.registers.writeUser(15, word(state, 15) -% corpus_r15_lead);
 
     inline for (exception_banks) |bank| {
         cpu.registers.cpsr.mode = bank.mode;
@@ -225,10 +226,11 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
 }
 
 fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !void {
-    for (0..16) |index| {
+    for (0..15) |index| {
         const number: u4 = @intCast(index);
         try writeWordDifference(writer, "r{d} (user)", .{number}, expected.registers.readUser(number), actual.registers.readUser(number));
     }
+    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.readUser(15) +% corpus_r15_lead, actual.registers.readUser(15) +% corpus_r15_lead);
 
     var expected_registers = expected.registers;
     var actual_registers = actual.registers;
@@ -256,15 +258,22 @@ fn writeWordDifference(writer: *std.Io.Writer, comptime name: []const u8, name_a
     try writer.print("    " ++ name ++ ": expected {x:0>8}, found {x:0>8}\n", name_arguments ++ .{ expected, actual });
 }
 
+const expect = std.testing.expect;
 const expectEqualStrings = std.testing.expectEqualStrings;
 
 test {
     _ = ReplayBus;
 }
 
-fn stateWith(changes: []const struct { index: usize, value: u32 }) [4 * state_words]u8 {
+const Change = struct { index: usize, value: u32 };
+
+fn writeWords(bytes: []u8, changes: []const Change) void {
+    for (changes) |change| std.mem.writeInt(u32, bytes[4 * change.index ..][0..4], change.value, .little);
+}
+
+fn stateWith(changes: []const Change) [4 * state_words]u8 {
     var state: [4 * state_words]u8 = @splat(0);
-    for (changes) |change| std.mem.writeInt(u32, state[4 * change.index ..][0..4], change.value, .little);
+    writeWords(&state, changes);
     return state;
 }
 
@@ -306,7 +315,7 @@ test "every kind of state difference is reported" {
     try writeStateDifferences(&writer, cpuFromState(&expected), cpuFromState(&actual));
 
     try expectEqualStrings(
-        \\    r15 (user): expected fffffffc, found 00000004
+        \\    r15 (user): expected 00000000, found 00000008
         \\    r8 (fiq): expected 00000000, found 00000001
         \\    SPSR (irq): expected 00000010, found 40000010
         \\    CPSR: expected 00000010, found 80000010
@@ -315,4 +324,100 @@ test "every kind of state difference is reported" {
         \\    next fetch: expected nonsequential, found sequential
         \\
     , writer.buffered());
+}
+
+const link_words = Case.script_at + 3 * 6 + Case.words_after_script;
+
+fn scriptedFetch(position: usize, address: u32, data: u32, access_bits: u32) [4]Change {
+    const at = Case.script_at + 6 * position;
+    return .{
+        .{ .index = at + 1, .value = 4 },
+        .{ .index = at + 2, .value = address },
+        .{ .index = at + 3, .value = data },
+        .{ .index = at + 5, .value = access_bits },
+    };
+}
+
+const link = [_]Change{
+    .{ .index = Case.size_at, .value = 4 * link_words },
+    .{ .index = Case.initial_state_at + 15, .value = 0x108 },
+    .{ .index = Case.initial_state_at + decoded_at, .value = 0xEB00_0002 },
+    .{ .index = Case.initial_state_at + next_fetch_at, .value = 2 },
+    .{ .index = Case.final_state_at + 14, .value = 0x104 },
+    .{ .index = Case.final_state_at + 15, .value = 0x118 },
+    .{ .index = Case.final_state_at + decoded_at, .value = 0xAAAA_AAAA },
+    .{ .index = Case.final_state_at + fetched_at, .value = 0xBBBB_BBBB },
+    .{ .index = Case.final_state_at + next_fetch_at, .value = 3 },
+    .{ .index = link_words - 2, .value = 0xEB00_0002 },
+    .{ .index = link_words - 1, .value = 0x100 },
+} ++ scriptedFetch(0, 0x108, 0, 2) ++ scriptedFetch(1, 0x110, 0xAAAA_AAAA, 2) ++ scriptedFetch(2, 0x114, 0xBBBB_BBBB, 3);
+
+fn linkCaseWith(changes: []const Change) [4 * link_words]u8 {
+    var case: [4 * link_words]u8 = @splat(0);
+    writeWords(&case, &link);
+    writeWords(&case, changes);
+    return case;
+}
+
+fn fileOf(comptime count: usize, cases: [count][4 * link_words]u8) [4 * (first_case_at + count * link_words)]u8 {
+    var file: [4 * (first_case_at + count * link_words)]u8 = @splat(0);
+    writeWords(&file, &.{.{ .index = case_count_at, .value = count }});
+    @memcpy(file[4 * first_case_at ..], std.mem.asBytes(&cases));
+    return file;
+}
+
+test "a file passes when every test's bus cycles and final state match" {
+    const file = fileOf(2, .{ linkCaseWith(&.{}), linkCaseWith(&.{}) });
+
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try expect(try runFile(&writer, "link", &file));
+
+    try expectEqualStrings("link: 2 passed\n", writer.buffered());
+}
+
+test "a file fails on a final state that differs, describing the first such test" {
+    const file = fileOf(3, .{
+        linkCaseWith(&.{}),
+        linkCaseWith(&.{.{ .index = Case.final_state_at + 14, .value = 0x108 }}),
+        linkCaseWith(&.{.{ .index = Case.final_state_at + 15, .value = 0x11C }}),
+    });
+
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try expect(!try runFile(&writer, "link", &file));
+
+    try expectEqualStrings(
+        \\link: 1 passed, 2 failed
+        \\  test 1, opcode eb000002 at 00000100
+        \\    r14 (user): expected 00000108, found 00000104
+        \\
+    , writer.buffered());
+}
+
+test "a file fails on bus cycles that differ, describing the divergence alone" {
+    const nonsequential_last_fetch = scriptedFetch(2, 0x114, 0xBBBB_BBBB, 2);
+    const file = fileOf(2, .{
+        linkCaseWith(&(nonsequential_last_fetch ++ [_]Change{.{ .index = Case.final_state_at + 14, .value = 0x108 }})),
+        linkCaseWith(&nonsequential_last_fetch),
+    });
+
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try expect(!try runFile(&writer, "link", &file));
+
+    try expectEqualStrings(
+        \\link: 0 passed, 2 failed
+        \\  test 0, opcode eb000002 at 00000100
+        \\    bus cycle 2: expected nonsequential 4-byte fetch at 00000114, found sequential 4-byte fetch at 00000114
+        \\
+    , writer.buffered());
+}
+
+test "a file with no tests fails" {
+    const file = fileOf(0, .{});
+
+    var buffer: [64]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try expect(!try runFile(&writer, "link", &file));
 }
