@@ -5,35 +5,34 @@ general: [@typeInfo(Physical).@"enum".field_names.len]u32,
 cpsr: ProgramStatus,
 spsr: [@typeInfo(Saved).@"enum".field_names.len]ProgramStatus,
 
-/// Hardware leaves every register indeterminate until reset
 pub const power_on: Registers = .{
     .general = @splat(0),
     .cpsr = .fromWord(0),
     .spsr = @splat(.fromWord(0)),
 };
 
-pub fn read(self: *const Registers, number: u4) u32 {
-    return self.general[@backingInt(physical(self.cpsr.mode, number))];
+pub fn read(registers: *const Registers, number: u4) u32 {
+    return registers.general[@backingInt(physical(registers.cpsr.mode, number))];
 }
 
-pub fn write(self: *Registers, number: u4, value: u32) void {
-    self.general[@backingInt(physical(self.cpsr.mode, number))] = value;
+pub fn write(registers: *Registers, number: u4, value: u32) void {
+    registers.general[@backingInt(physical(registers.cpsr.mode, number))] = value;
 }
 
-pub fn readUser(self: *const Registers, number: u4) u32 {
-    return self.general[@backingInt(physical(.user, number))];
+pub fn readUser(registers: *const Registers, number: u4) u32 {
+    return registers.general[@backingInt(physical(.user, number))];
 }
 
-pub fn writeUser(self: *Registers, number: u4, value: u32) void {
-    self.general[@backingInt(physical(.user, number))] = value;
+pub fn writeUser(registers: *Registers, number: u4, value: u32) void {
+    registers.general[@backingInt(physical(.user, number))] = value;
 }
 
-pub fn readSpsr(self: *const Registers) ProgramStatus {
-    return if (saved(self.cpsr.mode)) |own| self.spsr[@backingInt(own)] else self.cpsr;
+pub fn readSpsr(registers: *const Registers) ProgramStatus {
+    return if (saved(registers.cpsr.mode)) |own| registers.spsr[@backingInt(own)] else registers.cpsr;
 }
 
-pub fn writeSpsr(self: *Registers, status: ProgramStatus) void {
-    if (saved(self.cpsr.mode)) |own| self.spsr[@backingInt(own)] = status;
+pub fn writeSpsr(registers: *Registers, status: ProgramStatus) void {
+    if (saved(registers.cpsr.mode)) |own| registers.spsr[@backingInt(own)] = status;
 }
 
 const Physical = enum(u5) {
