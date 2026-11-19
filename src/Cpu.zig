@@ -31,16 +31,21 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     cpu.decoded = cpu.fetched;
     const fetch_address = cpu.registers.read(15) +% 4;
     cpu.registers.write(15, fetch_address);
-    cpu.fetched = bus.fetch(u32, fetch_address, cpu.next_fetch);
+    cpu.fetched = cpu.fetchOpcode(bus, fetch_address, cpu.next_fetch);
     cpu.next_fetch = .sequential;
 
     arm.execute(cpu, bus, opcode);
 }
 
 pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
-    cpu.decoded = bus.fetch(u32, target, .nonsequential);
-    cpu.fetched = bus.fetch(u32, target +% 4, .sequential);
+    cpu.decoded = cpu.fetchOpcode(bus, target, .nonsequential);
+    cpu.fetched = cpu.fetchOpcode(bus, target +% 4, .sequential);
     cpu.registers.write(15, target +% 4);
+}
+
+fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
+    if (cpu.registers.cpsr.thumb) @panic("Thumb state is not implemented");
+    return bus.fetch(u32, address & ~@as(u32, 0b11), access);
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -97,6 +102,18 @@ test "a pending nonsequential fetch type applies to one fetch only" {
         .{ .fetch = .{ .address = 0x8, .width = 32, .access = .nonsequential } },
         .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
     }, bus.recorded()[4..]);
+}
+
+test "an opcode is fetched from the word address while r15 keeps its low bits" {
+    var bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&bus);
+    cpu.registers.write(15, 0x203);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded()[4..]);
+    try expectEqual(0x207, cpu.registers.read(15));
 }
 
 test "the program counter wraps at the top of the address space" {

@@ -5,9 +5,6 @@ const ReplayBus = @import("ReplayBus.zig");
 const skipped = [_][]const u8{
     "arm_bx",
     "arm_cdp",
-    "arm_data_proc_immediate",
-    "arm_data_proc_immediate_shift",
-    "arm_data_proc_register_shift",
     "arm_ldm_stm",
     "arm_ldr_str_immediate_offset",
     "arm_ldr_str_register_offset",
