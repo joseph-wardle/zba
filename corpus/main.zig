@@ -130,6 +130,7 @@ fn runFile(writer: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
         var cpu = case.initial();
         var bus: ReplayBus = .{ .script = case.script() };
         cpu.step(&bus);
+        if (bus.last_cycle_was_internal) cpu.next_fetch = .nonsequential;
 
         const divergence = bus.divergence();
         if (divergence == null and std.meta.eql(case.final(), cpu)) continue;

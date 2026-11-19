@@ -102,7 +102,7 @@ test "an instruction whose condition fails takes one sequential fetch" {
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0x108, .width = 32, .access = .sequential },
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x108, cpu.registers.read(15));
     try expectEqual(~@as(u32, 0x104), cpu.decoded);
@@ -119,9 +119,9 @@ test "a condition is judged against the CPSR flags, not the current mode's SPSR"
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0x108, .width = 32, .access = .sequential },
-        .{ .address = 0x108, .width = 32, .access = .nonsequential },
-        .{ .address = 0x10C, .width = 32, .access = .sequential },
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x10C, .width = 32, .access = .sequential } },
     }, bus.recorded());
 }
 
@@ -200,9 +200,9 @@ test "a taken branch fetches once more, then refills the pipeline from its targe
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0x108, .width = 32, .access = .sequential },
-        .{ .address = 0x120, .width = 32, .access = .nonsequential },
-        .{ .address = 0x124, .width = 32, .access = .sequential },
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x120, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x124, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x124, cpu.registers.read(15));
     try expectEqual(~@as(u32, 0x120), cpu.decoded);
@@ -228,7 +228,7 @@ fn expectBranchTarget(target: u32, branch_at: struct { opcode: u32, address: u32
     var bus: RecordingBus = .{};
     cpu.step(&bus);
 
-    try expectEqual(target, bus.recorded()[1].address);
+    try expectEqual(target, bus.recorded()[1].fetch.address);
 }
 
 // ARM DDI 0029G, Table 6-1.
@@ -240,9 +240,9 @@ test "branch with link leaves the following instruction's address in the current
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0x108, .width = 32, .access = .sequential },
-        .{ .address = 0x120, .width = 32, .access = .nonsequential },
-        .{ .address = 0x124, .width = 32, .access = .sequential },
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x120, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x124, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x104, cpu.registers.read(14));
     try expectEqual(0, cpu.registers.readUser(14));
@@ -265,9 +265,9 @@ test "the link address and the pipeline refill wrap around the address space" {
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0, .width = 32, .access = .sequential },
-        .{ .address = 0xFFFF_FFFC, .width = 32, .access = .nonsequential },
-        .{ .address = 0, .width = 32, .access = .sequential },
+        .{ .fetch = .{ .address = 0, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0xFFFF_FFFC, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0xFFFF_FFFC, cpu.registers.read(14));
     try expectEqual(0, cpu.registers.read(15));

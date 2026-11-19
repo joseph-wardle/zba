@@ -20,6 +20,8 @@ pub fn powerOn(bus: anytype) Cpu {
     cpu.registers.cpsr.mode = .supervisor;
     cpu.registers.cpsr.irq_disabled = true;
     cpu.registers.cpsr.fiq_disabled = true;
+    bus.internal();
+    bus.internal();
     cpu.jump(bus, 0);
     return cpu;
 }
@@ -56,14 +58,16 @@ test "power-on enters Supervisor mode in ARM state with both interrupts disabled
     try expectEqual(expected, cpu.registers);
 }
 
-// ARM DDI 0029G, Figure 3-22.
-test "power-on fills the pipeline from addresses 0 and 4" {
+// ARM DDI 0029G, 3.10.
+test "power-on spends two internal cycles, then fills the pipeline from addresses 0 and 4" {
     var bus: RecordingBus = .{};
     const cpu: Cpu = .powerOn(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0, .width = 32, .access = .nonsequential },
-        .{ .address = 4, .width = 32, .access = .sequential },
+        .internal,
+        .internal,
+        .{ .fetch = .{ .address = 0, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 4, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(~@as(u32, 0), cpu.decoded);
     try expectEqual(~@as(u32, 4), cpu.fetched);
@@ -77,10 +81,8 @@ test "the first step after power-on fetches sequentially from address 8" {
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0, .width = 32, .access = .nonsequential },
-        .{ .address = 4, .width = 32, .access = .sequential },
-        .{ .address = 8, .width = 32, .access = .sequential },
-    }, bus.recorded());
+        .{ .fetch = .{ .address = 8, .width = 32, .access = .sequential } },
+    }, bus.recorded()[4..]);
     try expectEqual(8, cpu.registers.read(15));
 }
 
@@ -92,9 +94,9 @@ test "a pending nonsequential fetch type applies to one fetch only" {
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .address = 0x8, .width = 32, .access = .nonsequential },
-        .{ .address = 0xC, .width = 32, .access = .sequential },
-    }, bus.recorded()[2..]);
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
+    }, bus.recorded()[4..]);
 }
 
 test "the program counter wraps at the top of the address space" {
