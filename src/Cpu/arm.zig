@@ -722,6 +722,21 @@ test "with the S bit and destination r15, the current mode's SPSR becomes the CP
     }, bus.recorded());
 }
 
+// ARM DDI 0029E, 4.5.4.
+test "without the S bit, destination r15 leaves the CPSR as it was" {
+    var cpu = aboutToExecute(mov_pc_r2, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(2, 0x200);
+    cpu.registers.writeSpsr(.fromWord(0x6000_0010));
+    const cpsr_before = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(cpsr_before, cpu.registers.cpsr);
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
 test "with the S bit and destination r15 in a mode without an SPSR, the flags take the result" {
     var cpu = aboutToExecute(adds_pc_r1_r2, 0x100);
     cpu.registers.cpsr.mode = .system;
