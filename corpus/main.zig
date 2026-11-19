@@ -1,6 +1,170 @@
 const std = @import("std");
 const Cpu = @import("Cpu");
 
+const skipped = [_][]const u8{
+    "arm_bx",
+    "arm_cdp",
+    "arm_data_proc_immediate",
+    "arm_data_proc_immediate_shift",
+    "arm_data_proc_register_shift",
+    "arm_ldm_stm",
+    "arm_ldr_str_immediate_offset",
+    "arm_ldr_str_register_offset",
+    "arm_ldrh_strh",
+    "arm_ldrsb_ldrsh",
+    "arm_mcr_mrc",
+    "arm_mrs",
+    "arm_msr_imm",
+    "arm_msr_reg",
+    "arm_mul_mla",
+    "arm_mull_mlal",
+    "arm_stc_ldc",
+    "arm_swi",
+    "arm_swp",
+    "thumb_add_cmp_mov_hi",
+    "thumb_add_sp_or_pc",
+    "thumb_add_sub",
+    "thumb_add_sub_sp",
+    "thumb_b",
+    "thumb_bcc",
+    "thumb_bl_blx_prefix",
+    "thumb_bl_suffix",
+    "thumb_bx",
+    "thumb_data_proc",
+    "thumb_ldm_stm",
+    "thumb_ldr_pc_rel",
+    "thumb_ldr_str_imm_offset",
+    "thumb_ldr_str_reg_offset",
+    "thumb_ldr_str_sp_rel",
+    "thumb_ldrb_strb_imm_offset",
+    "thumb_ldrh_strh_imm_offset",
+    "thumb_ldrh_strh_reg_offset",
+    "thumb_ldrsb_strb_reg_offset",
+    "thumb_ldrsh_ldrsb_reg_offset",
+    "thumb_lsl_lsr_asr",
+    "thumb_mov_cmp_add_sub",
+    "thumb_push_pop",
+    "thumb_swi",
+    "thumb_undefined_bcc",
+};
+
+const file_suffix = ".json.bin";
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const io = init.io;
+    const arguments = try init.minimal.args.toSlice(arena);
+
+    var directory = try std.Io.Dir.cwd().openDir(io, arguments[1], .{ .iterate = true });
+    defer directory.close(io);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    var skipped_count: usize = 0;
+    if (arguments.len > 2) {
+        for (arguments[2..]) |name| try names.append(arena, name);
+    } else {
+        var entries = directory.iterate();
+        while (try entries.next(io)) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, file_suffix)) continue;
+            const name = entry.name[0 .. entry.name.len - file_suffix.len];
+            if (isSkipped(name)) skipped_count += 1 else try names.append(arena, try arena.dupe(u8, name));
+        }
+        std.mem.sort([]const u8, names.items, {}, nameLessThan);
+    }
+
+    var buffer: [4096]u8 = undefined;
+    var stdout: std.Io.File.Writer = .init(.stdout(), io, &buffer);
+    const out = &stdout.interface;
+
+    var failed_count: usize = 0;
+    for (names.items) |name| {
+        const file_name = try std.mem.concat(arena, u8, &.{ name, file_suffix });
+        const bytes = directory.readFileAlloc(io, file_name, init.gpa, .unlimited) catch |err| {
+            std.process.fatal("{s}: {t}", .{ file_name, err });
+        };
+        defer init.gpa.free(bytes);
+
+        if (!try runFile(out, name, bytes)) failed_count += 1;
+        try out.flush();
+    }
+
+    try out.print("files: {d} passed, {d} failed, {d} skipped\n", .{ names.items.len - failed_count, failed_count, skipped_count });
+    try out.flush();
+    return if (failed_count == 0) 0 else 1;
+}
+
+fn isSkipped(name: []const u8) bool {
+    for (skipped) |skipped_name| {
+        if (std.mem.eql(u8, name, skipped_name)) return true;
+    }
+    return false;
+}
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+const section_header_size = 2 * 4;
+const initial_state_at = 4 + section_header_size;
+const final_state_at = initial_state_at + state_size + section_header_size;
+const script_at = final_state_at + state_size + section_header_size + 4;
+const opcode_section_size = section_header_size + 2 * 4;
+
+fn runFile(out: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
+    const count = word(bytes, 1);
+    var failed_count: usize = 0;
+    var first_failure: ?struct {
+        index: usize,
+        opcode: u32,
+        address: u32,
+        divergence: ?ReplayBus.Divergence,
+        expected: Cpu,
+        actual: Cpu,
+    } = null;
+
+    var remaining = bytes[2 * 4 ..];
+    for (0..count) |index| {
+        const case = remaining[0..word(remaining, 0)];
+        remaining = remaining[case.len..];
+        const opcode_section = case[case.len - opcode_section_size ..];
+
+        const expected = cpuFromState(case[final_state_at..][0..state_size]);
+        var cpu = cpuFromState(case[initial_state_at..][0..state_size]);
+        var bus: ReplayBus = .{
+            .script = std.mem.bytesAsSlice([transaction_size]u8, case[script_at .. case.len - opcode_section_size]),
+        };
+        cpu.step(&bus);
+
+        const divergence = bus.divergence();
+        if (divergence == null and std.meta.eql(expected, cpu)) continue;
+
+        failed_count += 1;
+        if (first_failure == null) first_failure = .{
+            .index = index,
+            .opcode = word(opcode_section, 2),
+            .address = word(opcode_section, 3),
+            .divergence = divergence,
+            .expected = expected,
+            .actual = cpu,
+        };
+    }
+
+    try out.print("{s}: {d} passed", .{ name, count - failed_count });
+    if (first_failure) |failure| {
+        try out.print(", {d} failed\n  test {d}, opcode {x:0>8} at {x:0>8}\n", .{
+            failed_count, failure.index, failure.opcode, failure.address,
+        });
+        if (failure.divergence) |divergence| {
+            try writeDivergence(out, divergence);
+        } else {
+            try writeStateDifferences(out, failure.expected, failure.actual);
+        }
+    } else {
+        try out.writeAll("\n");
+    }
+    return failed_count == 0;
+}
+
 fn word(bytes: []const u8, index: usize) u32 {
     return std.mem.readInt(u32, bytes[4 * index ..][0..4], .little);
 }
