@@ -6,10 +6,22 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
     const condition: Condition = @fromBackingInt(@as(u4, @intCast(opcode >> 28)));
     if (!condition.holds(cpu.registers.cpsr)) return;
 
-    switch (@as(u3, @truncate(opcode >> 25))) {
-        0b101 => branch(cpu, bus, @fromBackingInt(opcode)),
-        else => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
+    switch (decode(opcode)) {
+        .branch => |instruction| branch(cpu, bus, instruction),
+        .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
+}
+
+const Instruction = union(enum) {
+    branch: Branch,
+    not_implemented,
+};
+
+fn decode(opcode: u32) Instruction {
+    return switch (@as(u3, @truncate(opcode >> 25))) {
+        0b101 => .{ .branch = @fromBackingInt(opcode) },
+        else => .not_implemented,
+    };
 }
 
 const Branch = packed struct(u32) {
@@ -147,6 +159,36 @@ test "the reserved condition holds for no flag combination" {
     for (0..16) |nzcv| {
         const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
         try expectEqual(false, Condition.reserved.holds(flags));
+    }
+}
+
+const InstructionClass = std.meta.Tag(Instruction);
+
+const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
+    .{ "101xxxxx xxxx", .branch },
+};
+
+fn selects(pattern: []const u8, bits: u12) bool {
+    var position: u4 = 12;
+    for (pattern) |mark| {
+        if (mark == ' ') continue;
+        position -= 1;
+        const bit: u8 = if (bits >> position & 1 == 1) '1' else '0';
+        if (mark != 'x' and mark != bit) return false;
+    }
+    return true;
+}
+
+// ARM DDI 0029E, Figure 4-1.
+test "every encoding decodes to the first class whose pattern selects it, or to none" {
+    for (0..0x1000) |index| {
+        const bits: u12 = @intCast(index);
+        const opcode = @as(u32, bits >> 4) << 20 | @as(u32, bits & 0xF) << 4;
+
+        const expected: InstructionClass = for (classes_by_bits_27_to_20_and_7_to_4) |class| {
+            if (selects(class[0], bits)) break class[1];
+        } else .not_implemented;
+        try expectEqual(expected, @as(InstructionClass, decode(opcode)));
     }
 }
 
