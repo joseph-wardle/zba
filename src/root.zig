@@ -1,3 +1,3 @@
 test {
-    _ = @import("Cpu/Registers.zig");
+    _ = @import("Cpu.zig");
 }
