@@ -145,6 +145,20 @@ test "power-on fills the pipeline from addresses 0 and 4" {
     try expectEqual(.sequential, cpu.next_fetch);
 }
 
+// ARM DDI 0029G, Figure 3-22.
+test "the first step after power-on fetches sequentially from address 8" {
+    var bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .address = 0, .width = 32, .access = .nonsequential },
+        .{ .address = 4, .width = 32, .access = .sequential },
+        .{ .address = 8, .width = 32, .access = .sequential },
+    }, bus.recorded());
+    try expectEqual(8, cpu.registers.read(15));
+}
+
 fn aboutToExecute(opcode: u32, address: u32) Cpu {
     var cpu: Cpu = .{
         .registers = .power_on,
@@ -173,7 +187,23 @@ test "an instruction whose condition fails takes one sequential fetch" {
     try expectEqual(~@as(u32, 0x108), cpu.fetched);
 }
 
-test "a nonsequential fetch type left by the previous instruction applies to one fetch only" {
+test "a condition is judged against the CPSR flags, not the current mode's SPSR" {
+    var cpu = aboutToExecute(branch_if_equal, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.cpsr.zero = true;
+    cpu.registers.writeSpsr(.fromWord(0));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .address = 0x108, .width = 32, .access = .sequential },
+        .{ .address = 0x108, .width = 32, .access = .nonsequential },
+        .{ .address = 0x10C, .width = 32, .access = .sequential },
+    }, bus.recorded());
+}
+
+test "a pending nonsequential fetch type applies to one fetch only" {
     var cpu = aboutToExecute(branch_if_equal, 0x100);
     cpu.fetched = branch_if_equal;
     cpu.next_fetch = .nonsequential;
@@ -198,8 +228,8 @@ test "the program counter wraps at the top of the address space" {
 }
 
 // ARM DDI 0029E, Table 4-2.
-test "each condition holds for exactly the documented flag combinations" {
-    const holds_for_nzcv_0000_to_1111 = [16]*const [16]u8{
+test "each documented condition holds for exactly the documented flag combinations" {
+    const holds_for_nzcv_0000_to_1111 = [15]*const [16]u8{
         "....xxxx....xxxx",
         "xxxx....xxxx....",
         "..xx..xx..xx..xx",
@@ -215,7 +245,6 @@ test "each condition holds for exactly the documented flag combinations" {
         "x.x......x.x....",
         ".x.xxxxxx.x.xxxx",
         "xxxxxxxxxxxxxxxx",
-        "................",
     };
 
     for (holds_for_nzcv_0000_to_1111, 0..) |row, code| {
@@ -225,6 +254,13 @@ test "each condition holds for exactly the documented flag combinations" {
             const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
             try expectEqual(mark == 'x', condition.holds(flags));
         }
+    }
+}
+
+test "the reserved condition holds for no flag combination" {
+    for (0..16) |nzcv| {
+        const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
+        try expectEqual(false, Condition.reserved.holds(flags));
     }
 }
 
@@ -282,6 +318,16 @@ test "branch with link leaves the following instruction's address in the current
     }, bus.recorded());
     try expectEqual(0x104, cpu.registers.read(14));
     try expectEqual(0, cpu.registers.readUser(14));
+}
+
+test "a branch with link whose condition fails leaves r14 unchanged" {
+    var cpu = aboutToExecute(0x0B00_0006, 0x100);
+    cpu.registers.write(14, 0x1234_5678);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x1234_5678, cpu.registers.read(14));
 }
 
 test "the link address and the pipeline refill wrap around the address space" {
