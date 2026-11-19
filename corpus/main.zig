@@ -5,9 +5,6 @@ const ReplayBus = @import("ReplayBus.zig");
 const skipped = [_][]const u8{
     "arm_bx",
     "arm_cdp",
-    "arm_data_proc_immediate",
-    "arm_data_proc_immediate_shift",
-    "arm_data_proc_register_shift",
     "arm_ldm_stm",
     "arm_ldr_str_immediate_offset",
     "arm_ldr_str_register_offset",
@@ -130,6 +127,7 @@ fn runFile(writer: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
         var cpu = case.initial();
         var bus: ReplayBus = .{ .script = case.script() };
         cpu.step(&bus);
+        if (bus.last_cycle_was_internal) cpu.next_fetch = .nonsequential;
 
         const divergence = bus.divergence();
         if (divergence == null and std.meta.eql(case.final(), cpu)) continue;

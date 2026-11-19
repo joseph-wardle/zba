@@ -5,6 +5,7 @@ const ReplayBus = @This();
 script: []const Transaction,
 position: usize = 0,
 first_divergence: ?Divergence = null,
+last_cycle_was_internal: bool = false,
 
 pub const Transaction = [@typeInfo(Field).@"enum".field_names.len * 4]u8;
 
@@ -46,8 +47,13 @@ pub fn fetch(bus: *ReplayBus, comptime Word: type, address: u32, access: Cpu.Acc
     return @truncate(bus.next(.{ .kind = .fetch, .width = @sizeOf(Word), .address = address, .access = access }));
 }
 
+pub fn internal(bus: *ReplayBus) void {
+    bus.last_cycle_was_internal = true;
+}
+
 fn next(bus: *ReplayBus, actual: Cycle) u32 {
     defer bus.position += 1;
+    bus.last_cycle_was_internal = false;
 
     const expected = bus.expectedCycle();
     if (bus.first_divergence == null and !std.meta.eql(expected, @as(?Cycle, actual))) {
@@ -95,6 +101,20 @@ test "cycles that follow the script are answered from it and leave no divergence
 
     try expectEqual(0xAAAA_AAAA, bus.fetch(u32, 0x100, .nonsequential));
     try expectEqual(0xBBBB_BBBB, bus.fetch(u32, 0x104, .sequential));
+    try expectEqual(null, bus.divergence());
+}
+
+test "an internal cycle is not scripted, and is the last cycle only until the next scripted one" {
+    var bus: ReplayBus = .{ .script = &two_fetches };
+
+    _ = bus.fetch(u32, 0x100, .nonsequential);
+    try expectEqual(false, bus.last_cycle_was_internal);
+
+    bus.internal();
+    try expectEqual(true, bus.last_cycle_was_internal);
+
+    try expectEqual(0xBBBB_BBBB, bus.fetch(u32, 0x104, .sequential));
+    try expectEqual(false, bus.last_cycle_was_internal);
     try expectEqual(null, bus.divergence());
 }
 
