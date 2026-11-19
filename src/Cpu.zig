@@ -33,8 +33,11 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     cpu.next_fetch = .sequential;
 
     const condition: Condition = @fromBackingInt(@as(u4, @intCast(opcode >> 28)));
-    if (condition.holds(cpu.registers.cpsr)) {
-        std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode});
+    if (!condition.holds(cpu.registers.cpsr)) return;
+
+    switch (@as(u3, @truncate(opcode >> 25))) {
+        0b101 => cpu.branch(bus, @fromBackingInt(opcode)),
+        else => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
 
@@ -42,6 +45,19 @@ fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
     cpu.decoded = bus.fetch(u32, target, .nonsequential);
     cpu.fetched = bus.fetch(u32, target +% 4, .sequential);
     cpu.registers.write(15, target +% 4);
+}
+
+const Branch = packed struct(u32) {
+    offset: i24,
+    link: bool,
+    format: u3,
+    condition: Condition,
+};
+
+fn branch(cpu: *Cpu, bus: anytype, opcode: Branch) void {
+    const pc = cpu.registers.read(15);
+    if (opcode.link) cpu.registers.write(14, pc -% 4);
+    cpu.jump(bus, pc +% @as(u32, @bitCast(@as(i32, opcode.offset) << 2)));
 }
 
 const Condition = enum(u4) {
@@ -129,17 +145,22 @@ test "power-on fills the pipeline from addresses 0 and 4" {
     try expectEqual(.sequential, cpu.next_fetch);
 }
 
+fn aboutToExecute(opcode: u32, address: u32) Cpu {
+    var cpu: Cpu = .{
+        .registers = .power_on,
+        .decoded = opcode,
+        .fetched = ~(address +% 4),
+        .next_fetch = .sequential,
+    };
+    cpu.registers.write(15, address +% 4);
+    return cpu;
+}
+
 const branch_if_equal: u32 = 0x0A00_0000;
 
 // ARM DDI 0029G, Table 6-22.
 test "an instruction whose condition fails takes one sequential fetch" {
-    var cpu: Cpu = .{
-        .registers = .power_on,
-        .decoded = branch_if_equal,
-        .fetched = 0x1234_5678,
-        .next_fetch = .sequential,
-    };
-    cpu.registers.write(15, 0x104);
+    var cpu = aboutToExecute(branch_if_equal, 0x100);
 
     var bus: RecordingBus = .{};
     cpu.step(&bus);
@@ -148,18 +169,14 @@ test "an instruction whose condition fails takes one sequential fetch" {
         .{ .address = 0x108, .width = 32, .access = .sequential },
     }, bus.recorded());
     try expectEqual(0x108, cpu.registers.read(15));
-    try expectEqual(0x1234_5678, cpu.decoded);
+    try expectEqual(~@as(u32, 0x104), cpu.decoded);
     try expectEqual(~@as(u32, 0x108), cpu.fetched);
 }
 
 test "a nonsequential fetch type left by the previous instruction applies to one fetch only" {
-    var cpu: Cpu = .{
-        .registers = .power_on,
-        .decoded = branch_if_equal,
-        .fetched = branch_if_equal,
-        .next_fetch = .nonsequential,
-    };
-    cpu.registers.write(15, 0x104);
+    var cpu = aboutToExecute(branch_if_equal, 0x100);
+    cpu.fetched = branch_if_equal;
+    cpu.next_fetch = .nonsequential;
 
     var bus: RecordingBus = .{};
     cpu.step(&bus);
@@ -172,13 +189,7 @@ test "a nonsequential fetch type left by the previous instruction applies to one
 }
 
 test "the program counter wraps at the top of the address space" {
-    var cpu: Cpu = .{
-        .registers = .power_on,
-        .decoded = branch_if_equal,
-        .fetched = branch_if_equal,
-        .next_fetch = .sequential,
-    };
-    cpu.registers.write(15, 0xFFFF_FFFC);
+    var cpu = aboutToExecute(branch_if_equal, 0xFFFF_FFF8);
 
     var bus: RecordingBus = .{};
     cpu.step(&bus);
@@ -215,4 +226,75 @@ test "each condition holds for exactly the documented flag combinations" {
             try expectEqual(mark == 'x', condition.holds(flags));
         }
     }
+}
+
+// ARM DDI 0029G, Table 6-1.
+test "a taken branch fetches once more, then refills the pipeline from its target" {
+    var cpu = aboutToExecute(0xEA00_0006, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .address = 0x108, .width = 32, .access = .sequential },
+        .{ .address = 0x120, .width = 32, .access = .nonsequential },
+        .{ .address = 0x124, .width = 32, .access = .sequential },
+    }, bus.recorded());
+    try expectEqual(0x124, cpu.registers.read(15));
+    try expectEqual(~@as(u32, 0x120), cpu.decoded);
+    try expectEqual(~@as(u32, 0x124), cpu.fetched);
+    try expectEqual(.sequential, cpu.next_fetch);
+    try expectEqual(0, cpu.registers.read(14));
+}
+
+test "a branch offset is a signed count of words from two instructions ahead" {
+    try expectBranchTarget(0x100, .{ .opcode = 0xEAFF_FFFE, .address = 0x100 });
+    try expectBranchTarget(0x0200_0104, .{ .opcode = 0xEA7F_FFFF, .address = 0x100 });
+    try expectBranchTarget(0x0100_0108, .{ .opcode = 0xEA80_0000, .address = 0x0300_0100 });
+}
+
+test "a branch target wraps around the address space in both directions" {
+    try expectBranchTarget(0xFFFF_FFD0, .{ .opcode = 0xEAFF_FFF0, .address = 0x8 });
+    try expectBranchTarget(0, .{ .opcode = 0xEA00_0002, .address = 0xFFFF_FFF0 });
+}
+
+fn expectBranchTarget(target: u32, branch_at: struct { opcode: u32, address: u32 }) !void {
+    var cpu = aboutToExecute(branch_at.opcode, branch_at.address);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(target, bus.recorded()[1].address);
+}
+
+// ARM DDI 0029G, Table 6-1.
+test "branch with link leaves the following instruction's address in the current mode's r14" {
+    var cpu = aboutToExecute(0xEB00_0006, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .address = 0x108, .width = 32, .access = .sequential },
+        .{ .address = 0x120, .width = 32, .access = .nonsequential },
+        .{ .address = 0x124, .width = 32, .access = .sequential },
+    }, bus.recorded());
+    try expectEqual(0x104, cpu.registers.read(14));
+    try expectEqual(0, cpu.registers.readUser(14));
+}
+
+test "the link address and the pipeline refill wrap around the address space" {
+    var cpu = aboutToExecute(0xEBFF_FFFF, 0xFFFF_FFF8);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .address = 0, .width = 32, .access = .sequential },
+        .{ .address = 0xFFFF_FFFC, .width = 32, .access = .nonsequential },
+        .{ .address = 0, .width = 32, .access = .sequential },
+    }, bus.recorded());
+    try expectEqual(0xFFFF_FFFC, cpu.registers.read(14));
+    try expectEqual(0, cpu.registers.read(15));
 }
