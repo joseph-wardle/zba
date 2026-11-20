@@ -59,12 +59,7 @@ fn decode(opcode: u32) Instruction {
             if (instruction.register_offset and offset.by_register) return .not_implemented;
             return .{ .single_transfer = instruction };
         },
-        0b100 => {
-            const instruction: BlockTransfer = @fromBackingInt(opcode);
-
-            if (instruction.register_list == 0) return .not_implemented;
-            return .{ .block_transfer = instruction };
-        },
+        0b100 => return .{ .block_transfer = @fromBackingInt(opcode) },
         0b101 => return .{ .branch = @fromBackingInt(opcode) },
         else => return .not_implemented,
     }
@@ -413,8 +408,8 @@ const BlockTransfer = packed struct(u32) {
 };
 
 fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
-    const list = instruction.register_list;
-    const size = 4 * @as(u32, @popCount(list));
+    const list: u16 = if (instruction.register_list == 0) 1 << 15 else instruction.register_list;
+    const size: u32 = if (instruction.register_list == 0) 64 else 4 * @as(u32, @popCount(list));
 
     const base = cpu.registers.read(instruction.base);
     const written_back = if (instruction.ascending) base +% size else base -% size;
@@ -621,7 +616,6 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00xxxxxx xxxx", .data_processing },
     .{ "011xxxxx xxx1", .not_implemented },
     .{ "01xxxxxx xxxx", .single_transfer },
-    .{ "100xxxxx 0000", .not_implemented },
     .{ "100xxxxx xxxx", .block_transfer },
     .{ "101xxxxx xxxx", .branch },
 };
@@ -2680,4 +2674,63 @@ test "a block transfer of the User registers takes its address from the current 
     try expectEqual(0x0300_7F00, bus.recorded()[1].read.address);
     try expectEqual(0x0300_7F00, cpu.registers.read(13));
     try expectEqual(0x0300_7F04, cpu.registers.readIn(.user, 13));
+}
+
+const stmia_r0_empty_list: u32 = 0xE880_0000;
+const stmia_r0_writeback_empty_list: u32 = 0xE8A0_0000;
+const stmib_r0_writeback_empty_list: u32 = 0xE9A0_0000;
+const stmda_r0_writeback_empty_list: u32 = 0xE820_0000;
+const stmdb_r0_writeback_empty_list: u32 = 0xE920_0000;
+
+test "a block store with an empty list stores r15 alone, in a block of 64 bytes" {
+    for ([_]struct { opcode: u32, address: u32, r0: u32 }{
+        .{ .opcode = stmia_r0_empty_list, .address = 0x1000, .r0 = 0x1000 },
+        .{ .opcode = stmia_r0_writeback_empty_list, .address = 0x1000, .r0 = 0x1040 },
+        .{ .opcode = stmib_r0_writeback_empty_list, .address = 0x1004, .r0 = 0x1040 },
+        .{ .opcode = stmda_r0_writeback_empty_list, .address = 0x0FC4, .r0 = 0x0FC0 },
+        .{ .opcode = stmdb_r0_writeback_empty_list, .address = 0x0FC0, .r0 = 0x0FC0 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x1000);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .write = .{ .address = row.address, .width = 32, .access = .nonsequential, .value = 0x10C } },
+        }, bus.recorded());
+        try expectEqual(row.r0, cpu.registers.read(0));
+    }
+}
+
+const ldmia_r0_empty_list: u32 = 0xE890_0000;
+const ldmia_r0_writeback_empty_list: u32 = 0xE8B0_0000;
+const ldmib_r0_writeback_empty_list: u32 = 0xE9B0_0000;
+const ldmda_r0_writeback_empty_list: u32 = 0xE830_0000;
+const ldmdb_r0_writeback_empty_list: u32 = 0xE930_0000;
+
+test "a block load with an empty list loads r15 alone, in a block of 64 bytes" {
+    for ([_]struct { opcode: u32, address: u32, r0: u32 }{
+        .{ .opcode = ldmia_r0_empty_list, .address = 0x1000, .r0 = 0x1000 },
+        .{ .opcode = ldmia_r0_writeback_empty_list, .address = 0x1000, .r0 = 0x1040 },
+        .{ .opcode = ldmib_r0_writeback_empty_list, .address = 0x1004, .r0 = 0x1040 },
+        .{ .opcode = ldmda_r0_writeback_empty_list, .address = 0x0FC4, .r0 = 0x0FC0 },
+        .{ .opcode = ldmdb_r0_writeback_empty_list, .address = 0x0FC0, .r0 = 0x0FC0 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x1000);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x200} };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .read = .{ .address = row.address, .width = 32, .access = .nonsequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(row.r0, cpu.registers.read(0));
+    }
 }
