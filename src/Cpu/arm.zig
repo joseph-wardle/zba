@@ -623,7 +623,7 @@ test "branch with link leaves the following instruction's address in the current
         .{ .fetch = .{ .address = 0x124, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x104, cpu.registers.read(14));
-    try expectEqual(0, cpu.registers.readUser(14));
+    try expectEqual(0, cpu.registers.readIn(.user, 14));
 }
 
 test "a branch with link whose condition fails leaves r14 unchanged" {

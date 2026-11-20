@@ -201,8 +201,8 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
         .next_fetch = ReplayBus.accessFromBits(word(state, next_fetch_at)),
     };
 
-    for (0..15) |number| cpu.registers.writeUser(@intCast(number), word(state, number));
-    cpu.registers.writeUser(15, word(state, 15) -% corpus_r15_lead);
+    for (0..15) |number| cpu.registers.writeIn(.user, @intCast(number), word(state, number));
+    cpu.registers.writeIn(.user, 15, word(state, 15) -% corpus_r15_lead);
 
     inline for (exception_banks) |bank| {
         cpu.registers.cpsr.mode = bank.mode;
@@ -219,9 +219,9 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
 fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !void {
     for (0..15) |index| {
         const number: u4 = @intCast(index);
-        try writeWordDifference(writer, "r{d} (user)", .{number}, expected.registers.readUser(number), actual.registers.readUser(number));
+        try writeWordDifference(writer, "r{d} (user)", .{number}, expected.registers.readIn(.user, number), actual.registers.readIn(.user, number));
     }
-    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.readUser(15) +% corpus_r15_lead, actual.registers.readUser(15) +% corpus_r15_lead);
+    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.readIn(.user, 15) +% corpus_r15_lead, actual.registers.readIn(.user, 15) +% corpus_r15_lead);
 
     var expected_registers = expected.registers;
     var actual_registers = actual.registers;

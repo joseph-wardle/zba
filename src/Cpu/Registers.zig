@@ -12,19 +12,19 @@ pub const power_on: Registers = .{
 };
 
 pub fn read(registers: *const Registers, number: u4) u32 {
-    return registers.general[@backingInt(physical(registers.cpsr.mode, number))];
+    return registers.readIn(registers.cpsr.mode, number);
 }
 
 pub fn write(registers: *Registers, number: u4, value: u32) void {
-    registers.general[@backingInt(physical(registers.cpsr.mode, number))] = value;
+    registers.writeIn(registers.cpsr.mode, number, value);
 }
 
-pub fn readUser(registers: *const Registers, number: u4) u32 {
-    return registers.general[@backingInt(physical(.user, number))];
+pub fn readIn(registers: *const Registers, mode: ProgramStatus.Mode, number: u4) u32 {
+    return registers.general[@backingInt(physical(mode, number))];
 }
 
-pub fn writeUser(registers: *Registers, number: u4, value: u32) void {
-    registers.general[@backingInt(physical(.user, number))] = value;
+pub fn writeIn(registers: *Registers, mode: ProgramStatus.Mode, number: u4, value: u32) void {
+    registers.general[@backingInt(physical(mode, number))] = value;
 }
 
 pub fn readSpsr(registers: *const Registers) ProgramStatus {
@@ -279,9 +279,9 @@ test "the User registers are reachable from every mode pattern without changing 
         for (every_u4) |number| seen_by_user[number] = registers.read(number);
 
         registers.cpsr.mode = mode;
-        for (every_u4) |number| try expectEqual(seen_by_user[number], registers.readUser(number));
+        for (every_u4) |number| try expectEqual(seen_by_user[number], registers.readIn(.user, number));
 
-        for (every_u4) |number| registers.writeUser(number, through_user_access + number);
+        for (every_u4) |number| registers.writeIn(.user, number, through_user_access + number);
         try expectEqual(mode, registers.cpsr.mode);
         for (every_u4) |number| {
             const shared = seen_by_mode[number] == seen_by_user[number];
