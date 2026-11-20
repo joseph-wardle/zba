@@ -14,7 +14,6 @@ const skipped = [_][]const u8{
     "arm_mrs",
     "arm_msr_imm",
     "arm_msr_reg",
-    "arm_mul_mla",
     "arm_mull_mlal",
     "arm_stc_ldc",
     "arm_swi",
