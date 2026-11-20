@@ -10,6 +10,8 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
     switch (decode(opcode)) {
         .branch => |instruction| branch(cpu, bus, instruction),
         .data_processing => |instruction| dataProcessing(cpu, bus, instruction),
+        .multiply => |instruction| multiply(cpu, bus, instruction),
+        .multiply_long => |instruction| multiplyLong(cpu, bus, instruction),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
@@ -17,12 +19,17 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
 const Instruction = union(enum) {
     branch: Branch,
     data_processing: DataProcessing,
+    multiply: Multiply,
+    multiply_long: MultiplyLong,
     not_implemented,
 };
 
 fn decode(opcode: u32) Instruction {
     switch (@as(u3, @truncate(opcode >> 25))) {
         0b000, 0b001 => {
+            if (opcode & 0x0FC0_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
+            if (opcode & 0x0F80_00F0 == 0x0080_0090) return .{ .multiply_long = @fromBackingInt(opcode) };
+
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
 
@@ -150,6 +157,77 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
 fn readDuringInternalCycle(cpu: *const Cpu, number: u4) u32 {
     const value = cpu.registers.read(number);
     return if (number == 15) value +% 4 else value;
+}
+
+const Multiply = packed struct(u32) {
+    multiplicand: u4,
+    format_low: u4,
+    multiplier: u4,
+    addend: u4,
+    destination: u4,
+    set_flags: bool,
+    accumulate: bool,
+    format: u6,
+    condition: Condition,
+};
+
+fn multiply(cpu: *Cpu, bus: anytype, instruction: Multiply) void {
+    const product = arithmetic.multiply(
+        readDuringInternalCycle(cpu, instruction.multiplicand),
+        readDuringInternalCycle(cpu, instruction.multiplier),
+        if (instruction.accumulate) readDuringInternalCycle(cpu, instruction.addend) else 0,
+    );
+    for (0..product.cycles) |_| bus.internal();
+    if (instruction.accumulate) bus.internal();
+
+    if (instruction.set_flags) {
+        cpu.registers.cpsr.negative = product.value >> 31 != 0;
+        cpu.registers.cpsr.zero = product.value == 0;
+        cpu.registers.cpsr.carry = product.carry;
+    }
+
+    if (instruction.destination == 15) {
+        cpu.jump(bus, product.value);
+    } else {
+        cpu.registers.write(instruction.destination, product.value);
+    }
+}
+
+const MultiplyLong = packed struct(u32) {
+    multiplicand: u4,
+    format_low: u4,
+    multiplier: u4,
+    destination_low: u4,
+    destination_high: u4,
+    set_flags: bool,
+    accumulate: bool,
+    signedness: arithmetic.Signedness,
+    format: u5,
+    condition: Condition,
+};
+
+fn multiplyLong(cpu: *Cpu, bus: anytype, instruction: MultiplyLong) void {
+    const addend_high: u64 = readDuringInternalCycle(cpu, instruction.destination_high);
+    const addend_low = readDuringInternalCycle(cpu, instruction.destination_low);
+    const product = arithmetic.multiplyLong(
+        instruction.signedness,
+        readDuringInternalCycle(cpu, instruction.multiplicand),
+        readDuringInternalCycle(cpu, instruction.multiplier),
+        if (instruction.accumulate) addend_high << 32 | addend_low else 0,
+    );
+    for (0..product.cycles) |_| bus.internal();
+    bus.internal();
+    if (instruction.accumulate) bus.internal();
+
+    if (instruction.set_flags) {
+        cpu.registers.cpsr.negative = product.value >> 63 != 0;
+        cpu.registers.cpsr.zero = product.value == 0;
+        cpu.registers.cpsr.carry = product.carry;
+    }
+
+    cpu.registers.write(instruction.destination_low, @truncate(product.value));
+    cpu.registers.write(instruction.destination_high, @intCast(product.value >> 32));
+    if (instruction.destination_low == 15 or instruction.destination_high == 15) cpu.jump(bus, cpu.registers.read(15));
 }
 
 const Branch = packed struct(u32) {
@@ -293,6 +371,8 @@ test "the reserved condition holds for no flag combination" {
 const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
+    .{ "000000xx 1001", .multiply },
+    .{ "00001xxx 1001", .multiply_long },
     .{ "000xxxxx 1xx1", .not_implemented },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
@@ -767,4 +847,405 @@ test "a test operation with destination r15 makes the SPSR the CPSR without refi
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x108, cpu.registers.read(15));
+}
+
+const mul_r0_r1_r2: u32 = 0xE000_0291;
+const muls_r0_r1_r2: u32 = 0xE010_0291;
+const mla_r0_r1_r2_r3: u32 = 0xE020_3291;
+const mlas_r0_r1_r2_r3: u32 = 0xE030_3291;
+
+// ARM DDI 0029G, Table 6-5.
+test "a multiply follows its fetch with an internal cycle for each cycle of the multiplier array" {
+    for ([_]struct { r2: u32, internal_cycles: usize }{
+        .{ .r2 = 0x12, .internal_cycles = 1 },
+        .{ .r2 = 0x1234, .internal_cycles = 2 },
+        .{ .r2 = 0x12_3456, .internal_cycles = 3 },
+        .{ .r2 = 0x1234_5678, .internal_cycles = 4 },
+    }) |row| {
+        var cpu = aboutToExecute(mul_r0_r1_r2, 0x100);
+        cpu.registers.write(1, 3);
+        cpu.registers.write(2, row.r2);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        const cycles = bus.recorded();
+        try expectEqual(RecordingBus.Cycle{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } }, cycles[0]);
+        try expectEqual(row.internal_cycles, cycles.len - 1);
+        for (cycles[1..]) |cycle| try expectEqual(.internal, cycle);
+        try expectEqual(3 * row.r2, cpu.registers.read(0));
+        try expectEqual(0x108, cpu.registers.read(15));
+        try expectEqual(.sequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029G, Table 6-6.
+test "a multiply accumulate spends one more internal cycle" {
+    var cpu = aboutToExecute(mla_r0_r1_r2_r3, 0x100);
+    cpu.registers.write(1, 3);
+    cpu.registers.write(2, 0x1234);
+    cpu.registers.write(3, 0x10_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .internal,
+        .internal,
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x10_369C, cpu.registers.read(0));
+}
+
+const mul_r0_r1_r2_with_rn_r3: u32 = 0xE000_3291;
+
+// ARM DDI 0029E, 4.7.
+test "a multiply without the accumulate bit ignores Rn" {
+    var cpu = aboutToExecute(mul_r0_r1_r2_with_rn_r3, 0x100);
+    cpu.registers.write(1, 5);
+    cpu.registers.write(2, 3);
+    cpu.registers.write(3, 7);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(15, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.7 and 4.7.2.
+test "a multiply with the S bit sets N and Z from the result and leaves V" {
+    for ([_]struct { opcode: u32, r1: u32, r2: u32, r3: u32, overflow_in: bool, r0: u32, nzcv: u4 }{
+        .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = false, .r0 = 15, .nzcv = 0b0000 },
+        .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = true, .r0 = 15, .nzcv = 0b0001 },
+        .{ .opcode = muls_r0_r1_r2, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0xFFFF_FFFF, .nzcv = 0b1000 },
+        .{ .opcode = muls_r0_r1_r2, .r1 = 0x4000_0000, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0x4000_0000, .nzcv = 0b0000 },
+        .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 0, .r3 = 7, .overflow_in = true, .r0 = 0, .nzcv = 0b0101 },
+        .{ .opcode = mlas_r0_r1_r2_r3, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = true, .r0 = 22, .nzcv = 0b0001 },
+        .{ .opcode = mlas_r0_r1_r2_r3, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0, .nzcv = 0b0100 },
+        .{ .opcode = mlas_r0_r1_r2_r3, .r1 = 5, .r2 = 0, .r3 = 0x8000_0000, .overflow_in = false, .r0 = 0x8000_0000, .nzcv = 0b1000 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, row.r1);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.write(3, row.r3);
+        cpu.registers.cpsr.carry = true;
+        cpu.registers.cpsr.overflow = row.overflow_in;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
+    }
+}
+
+// bmchtech.github.io/post/multiply.
+test "a multiply with the S bit takes its carry from the multiplier array" {
+    for ([_]struct { opcode: u32, r3: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = muls_r0_r1_r2, .r3 = 0x8000_0000, .r0 = 0x8000_0000, .nzcv = 0b1010 },
+        .{ .opcode = mlas_r0_r1_r2_r3, .r3 = 0x8000_0000, .r0 = 0, .nzcv = 0b0110 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 1);
+        cpu.registers.write(2, 0x8000_0000);
+        cpu.registers.write(3, row.r3);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
+    }
+}
+
+test "a multiply without the S bit leaves the flags as they were" {
+    var cpu = aboutToExecute(mul_r0_r1_r2, 0x100);
+    cpu.registers.write(1, 1);
+    cpu.registers.write(2, 0x8000_0000);
+    cpu.registers.cpsr.zero = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x8000_0000, cpu.registers.read(0));
+    try expectEqual(0b0100, flagsOf(cpu.registers.cpsr));
+}
+
+const mul_r0_pc_r2: u32 = 0xE000_029F;
+const mul_r0_r1_pc: u32 = 0xE000_0F91;
+const mla_r0_r1_r2_pc: u32 = 0xE020_F291;
+
+test "r15 as any operand of a multiply reads as the instruction's address plus 12" {
+    for ([_]u32{ mul_r0_pc_r2, mul_r0_r1_pc, mla_r0_r1_r2_pc }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(1, 1);
+        cpu.registers.write(2, 1);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        const product: u32 = if (opcode == mla_r0_r1_r2_pc) 1 else 0;
+        try expectEqual(product + 0x10C, cpu.registers.read(0));
+    }
+}
+
+const mul_pc_r1_r2: u32 = 0xE00F_0291;
+const muls_pc_r1_r2: u32 = 0xE01F_0291;
+
+test "a multiply whose destination is r15 refills the pipeline from its result after the internal cycles" {
+    var cpu = aboutToExecute(mul_pc_r1_r2, 0x100);
+    cpu.registers.write(1, 0x10);
+    cpu.registers.write(2, 0x20);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
+test "a multiply with the S bit and destination r15 sets the flags and leaves the rest of the CPSR" {
+    var cpu = aboutToExecute(muls_pc_r1_r2, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(1, 0);
+    cpu.registers.write(2, 0x20);
+    cpu.registers.writeSpsr(.fromWord(0x9000_0010));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x4000_0012), cpu.registers.cpsr);
+    try expectEqual(4, cpu.registers.read(15));
+}
+
+const mul_r1_r1_r2: u32 = 0xE001_0291;
+
+test "a multiply whose destination is its multiplicand register still gives the product" {
+    var cpu = aboutToExecute(mul_r1_r1_r2, 0x100);
+    cpu.registers.write(1, 5);
+    cpu.registers.write(2, 3);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(15, cpu.registers.read(1));
+}
+
+const umull_r0_r1_r2_r3: u32 = 0xE081_0392;
+const umulls_r0_r1_r2_r3: u32 = 0xE091_0392;
+const umlal_r0_r1_r2_r3: u32 = 0xE0A1_0392;
+const umlals_r0_r1_r2_r3: u32 = 0xE0B1_0392;
+const smull_r0_r1_r2_r3: u32 = 0xE0C1_0392;
+const smulls_r0_r1_r2_r3: u32 = 0xE0D1_0392;
+const smlal_r0_r1_r2_r3: u32 = 0xE0E1_0392;
+const smlals_r0_r1_r2_r3: u32 = 0xE0F1_0392;
+
+// ARM DDI 0029G, Table 6-7.
+test "a long multiply spends one more internal cycle than its multiplier array takes" {
+    for ([_]struct { r3: u32, internal_cycles: usize }{
+        .{ .r3 = 0x12, .internal_cycles = 2 },
+        .{ .r3 = 0x1234, .internal_cycles = 3 },
+        .{ .r3 = 0x12_3456, .internal_cycles = 4 },
+        .{ .r3 = 0x1234_5678, .internal_cycles = 5 },
+    }) |row| {
+        var cpu = aboutToExecute(umull_r0_r1_r2_r3, 0x100);
+        cpu.registers.write(2, 3);
+        cpu.registers.write(3, row.r3);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        const cycles = bus.recorded();
+        try expectEqual(RecordingBus.Cycle{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } }, cycles[0]);
+        try expectEqual(row.internal_cycles, cycles.len - 1);
+        for (cycles[1..]) |cycle| try expectEqual(.internal, cycle);
+        try expectEqual(0x108, cpu.registers.read(15));
+        try expectEqual(.sequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029G, Table 6-8.
+test "a long multiply accumulate spends one more internal cycle again" {
+    var cpu = aboutToExecute(umlal_r0_r1_r2_r3, 0x100);
+    cpu.registers.write(2, 3);
+    cpu.registers.write(3, 0x12);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .internal,
+        .internal,
+        .internal,
+    }, bus.recorded());
+}
+
+// ARM DDI 0029E, 4.8.
+test "each long multiply leaves its 64-bit result with the low half in RdLo and the high half in RdHi" {
+    for ([_]struct { opcode: u32, r0: u32, r1: u32 }{
+        .{ .opcode = umull_r0_r1_r2_r3, .r0 = 0xFFFF_FFFE, .r1 = 1 },
+        .{ .opcode = umlal_r0_r1_r2_r3, .r0 = 3, .r1 = 3 },
+        .{ .opcode = smull_r0_r1_r2_r3, .r0 = 0xFFFF_FFFE, .r1 = 0xFFFF_FFFF },
+        .{ .opcode = smlal_r0_r1_r2_r3, .r0 = 3, .r1 = 1 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 5);
+        cpu.registers.write(1, 1);
+        cpu.registers.write(2, 0xFFFF_FFFF);
+        cpu.registers.write(3, 2);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.r1, cpu.registers.read(1));
+    }
+}
+
+// ARM DDI 0029E, 4.8.2.
+test "a long multiply with the S bit sets N from bit 63 and Z only when all 64 bits are zero" {
+    for ([_]struct { opcode: u32, r0: u32, r1: u32, r2: u32, r3: u32, nzcv: u4 }{
+        .{ .opcode = umulls_r0_r1_r2_r3, .r0 = 5, .r1 = 1, .r2 = 0x8000_0000, .r3 = 1, .nzcv = 0b0000 },
+        .{ .opcode = umulls_r0_r1_r2_r3, .r0 = 5, .r1 = 1, .r2 = 0x8000_0000, .r3 = 2, .nzcv = 0b0000 },
+        .{ .opcode = umulls_r0_r1_r2_r3, .r0 = 5, .r1 = 1, .r2 = 5, .r3 = 0, .nzcv = 0b0100 },
+        .{ .opcode = smulls_r0_r1_r2_r3, .r0 = 5, .r1 = 1, .r2 = 0xFFFF_FFFF, .r3 = 1, .nzcv = 0b1000 },
+        .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0xFFFF_FFFF, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .nzcv = 0b0100 },
+        .{ .opcode = smlals_r0_r1_r2_r3, .r0 = 1, .r1 = 0, .r2 = 1, .r3 = 0xFFFF_FFFF, .nzcv = 0b0100 },
+        .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0, .r1 = 0x8000_0000, .r2 = 0, .r3 = 0x20, .nzcv = 0b1000 },
+        .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0, .r1 = 0x4000_0000, .r2 = 0, .r3 = 0x20, .nzcv = 0b0000 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, row.r0);
+        cpu.registers.write(1, row.r1);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.write(3, row.r3);
+        cpu.registers.cpsr.carry = true;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
+    }
+}
+
+// bmchtech.github.io/post/multiply.
+test "a long multiply with the S bit takes its carry from the multiplier array" {
+    for ([_]struct { opcode: u32, r0: u32, r1: u32, r2: u32, r3: u32 }{
+        .{ .opcode = umulls_r0_r1_r2_r3, .r0 = 0, .r1 = 0, .r2 = 0xFFFF_FFFF, .r3 = 0xFFFF_FFFF },
+        .{ .opcode = smlals_r0_r1_r2_r3, .r0 = 0xCFB1_17BA, .r1 = 0x0000_84A3, .r2 = 0xB0E9_2127, .r3 = 0x00B8_B7C1 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, row.r0);
+        cpu.registers.write(1, row.r1);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.write(3, row.r3);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(true, cpu.registers.cpsr.carry);
+    }
+}
+
+test "a long multiply leaves the overflow flag as it was" {
+    for ([_]bool{ false, true }) |overflow| {
+        var cpu = aboutToExecute(smulls_r0_r1_r2_r3, 0x100);
+        cpu.registers.write(2, 0x8000_0000);
+        cpu.registers.write(3, 0x8000_0000);
+        cpu.registers.cpsr.overflow = overflow;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(overflow, cpu.registers.cpsr.overflow);
+    }
+}
+
+test "a long multiply without the S bit leaves the flags as they were" {
+    var cpu = aboutToExecute(smull_r0_r1_r2_r3, 0x100);
+    cpu.registers.write(2, 0xFFFF_FFFF);
+    cpu.registers.write(3, 1);
+    cpu.registers.cpsr.zero = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0b0100, flagsOf(cpu.registers.cpsr));
+}
+
+const umull_r0_r0_r2_r3: u32 = 0xE080_0392;
+
+test "a long multiply whose two destinations are one register leaves the high half in it" {
+    var cpu = aboutToExecute(umull_r0_r0_r2_r3, 0x100);
+    cpu.registers.write(2, 0xFFFF_FFFF);
+    cpu.registers.write(3, 2);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(1, cpu.registers.read(0));
+}
+
+const umull_r0_r1_pc_r3: u32 = 0xE081_039F;
+const umull_r0_r1_r2_pc: u32 = 0xE081_0F92;
+
+test "r15 as either factor of a long multiply reads as the instruction's address plus 12" {
+    for ([_]u32{ umull_r0_r1_pc_r3, umull_r0_r1_r2_pc }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(2, 1);
+        cpu.registers.write(3, 1);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(0x10C, cpu.registers.read(0));
+    }
+}
+
+const umlal_pc_r1_r2_r3: u32 = 0xE0A1_F392;
+const umlal_r0_pc_r2_r3: u32 = 0xE0AF_0392;
+
+test "r15 as either destination of a long multiply accumulate adds the address plus 12, then refills the pipeline from its half of the result" {
+    for ([_]u32{ umlal_pc_r1_r2_r3, umlal_r0_pc_r2_r3 }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(2, 0x10);
+        cpu.registers.write(3, 0x20);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        const target: u32 = if (opcode == umlal_pc_r1_r2_r3) 0x30C else 0x10C;
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .internal,
+            .internal,
+            .internal,
+            .{ .fetch = .{ .address = target, .width = 32, .access = .nonsequential } },
+            .{ .fetch = .{ .address = target + 4, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(target + 4, cpu.registers.read(15));
+    }
+}
+
+const umulls_r0_pc_r2_r3: u32 = 0xE09F_0392;
+
+test "a long multiply with the S bit and a destination of r15 sets the flags and leaves the rest of the CPSR" {
+    var cpu = aboutToExecute(umulls_r0_pc_r2_r3, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(2, 0);
+    cpu.registers.write(3, 0x20);
+    cpu.registers.writeSpsr(.fromWord(0x9000_0010));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x4000_0012), cpu.registers.cpsr);
+    try expectEqual(4, cpu.registers.read(15));
 }
