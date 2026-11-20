@@ -413,15 +413,14 @@ fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
 
     const base = cpu.registers.read(instruction.base);
     const written_back = if (instruction.ascending) base +% size else base -% size;
-    const first_address = if (instruction.ascending)
-        (if (instruction.pre_indexed) base +% 4 else base)
-    else
-        (if (instruction.pre_indexed) written_back else written_back +% 4);
     const writes_back_into_r15 = instruction.write_back and instruction.base == 15;
     const loads_r15 = instruction.load and list >> 15 == 1;
     const bank = if (instruction.restore_status_or_user_bank and !loads_r15) .user else cpu.registers.cpsr.mode;
 
-    var address = first_address;
+    var address = if (instruction.ascending)
+        (if (instruction.pre_indexed) base +% 4 else base)
+    else
+        (if (instruction.pre_indexed) written_back else written_back +% 4);
     var access: Cpu.Access = .nonsequential;
 
     if (instruction.load) {
