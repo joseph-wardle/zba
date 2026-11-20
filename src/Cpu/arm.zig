@@ -117,8 +117,8 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
         const by_register: RegisterShiftedRegister = @bitCast(instruction.operand);
         const amount: u8 = @truncate(cpu.registers.read(by_register.amount_register));
         bus.internal();
-        first = readDuringInternalCycle(cpu, instruction.first_operand);
-        second = arithmetic.shift(by_register.kind, readDuringInternalCycle(cpu, by_register.register), amount, flags.carry);
+        first = readAfterFirstCycle(cpu, instruction.first_operand);
+        second = arithmetic.shift(by_register.kind, readAfterFirstCycle(cpu, by_register.register), amount, flags.carry);
     }
 
     var result: arithmetic.Sum = .{ .value = undefined, .carry = second.carry, .overflow = flags.overflow };
@@ -154,7 +154,7 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
 }
 
 // ARM DDI 0029G, Table 6-4.
-fn readDuringInternalCycle(cpu: *const Cpu, number: u4) u32 {
+fn readAfterFirstCycle(cpu: *const Cpu, number: u4) u32 {
     const value = cpu.registers.read(number);
     return if (number == 15) value +% 4 else value;
 }
@@ -173,9 +173,9 @@ const Multiply = packed struct(u32) {
 
 fn multiply(cpu: *Cpu, bus: anytype, instruction: Multiply) void {
     const product = arithmetic.multiply(
-        readDuringInternalCycle(cpu, instruction.multiplicand),
-        readDuringInternalCycle(cpu, instruction.multiplier),
-        if (instruction.accumulate) readDuringInternalCycle(cpu, instruction.addend) else 0,
+        readAfterFirstCycle(cpu, instruction.multiplicand),
+        readAfterFirstCycle(cpu, instruction.multiplier),
+        if (instruction.accumulate) readAfterFirstCycle(cpu, instruction.addend) else 0,
     );
     for (0..product.cycles) |_| bus.internal();
     if (instruction.accumulate) bus.internal();
@@ -207,12 +207,12 @@ const MultiplyLong = packed struct(u32) {
 };
 
 fn multiplyLong(cpu: *Cpu, bus: anytype, instruction: MultiplyLong) void {
-    const addend_high: u64 = readDuringInternalCycle(cpu, instruction.destination_high);
-    const addend_low = readDuringInternalCycle(cpu, instruction.destination_low);
+    const addend_high: u64 = readAfterFirstCycle(cpu, instruction.destination_high);
+    const addend_low = readAfterFirstCycle(cpu, instruction.destination_low);
     const product = arithmetic.multiplyLong(
         instruction.signedness,
-        readDuringInternalCycle(cpu, instruction.multiplicand),
-        readDuringInternalCycle(cpu, instruction.multiplier),
+        readAfterFirstCycle(cpu, instruction.multiplicand),
+        readAfterFirstCycle(cpu, instruction.multiplier),
         if (instruction.accumulate) addend_high << 32 | addend_low else 0,
     );
     for (0..product.cycles) |_| bus.internal();
