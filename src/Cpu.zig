@@ -43,6 +43,24 @@ pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
     cpu.registers.write(15, target +% 4);
 }
 
+pub const Exception = enum { software_interrupt };
+
+// ARM DDI 0029G, 2.8.2.
+pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
+    const entry: struct { mode: Registers.ProgramStatus.Mode, vector: u32 } = switch (exception) {
+        .software_interrupt => .{ .mode = .supervisor, .vector = 0x08 },
+    };
+    const return_address = cpu.registers.read(15) -% 4;
+    const interrupted = cpu.registers.cpsr;
+
+    cpu.registers.cpsr.mode = entry.mode;
+    cpu.registers.cpsr.thumb = false;
+    cpu.registers.cpsr.irq_disabled = true;
+    cpu.registers.writeSpsr(interrupted);
+    cpu.registers.write(14, return_address);
+    cpu.jump(bus, entry.vector);
+}
+
 fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
     if (cpu.registers.cpsr.thumb) @panic("Thumb state is not implemented");
     return bus.fetch(u32, address & ~@as(u32, 0b11), access);

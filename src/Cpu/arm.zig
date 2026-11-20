@@ -16,6 +16,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .halfword_transfer => |instruction| halfwordTransfer(cpu, bus, instruction),
         .swap => |instruction| swap(cpu, bus, instruction),
         .block_transfer => |instruction| blockTransfer(cpu, bus, instruction),
+        .software_interrupt => cpu.enterException(bus, .software_interrupt),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
@@ -29,6 +30,7 @@ const Instruction = union(enum) {
     halfword_transfer: HalfwordTransfer,
     swap: Swap,
     block_transfer: BlockTransfer,
+    software_interrupt,
     not_implemented,
 };
 
@@ -61,7 +63,8 @@ fn decode(opcode: u32) Instruction {
         },
         0b100 => return .{ .block_transfer = @fromBackingInt(opcode) },
         0b101 => return .{ .branch = @fromBackingInt(opcode) },
-        else => return .not_implemented,
+        0b110 => return .not_implemented,
+        0b111 => return if (opcode >> 24 & 1 == 1) .software_interrupt else .not_implemented,
     }
 }
 
@@ -617,6 +620,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "01xxxxxx xxxx", .single_transfer },
     .{ "100xxxxx xxxx", .block_transfer },
     .{ "101xxxxx xxxx", .branch },
+    .{ "1111xxxx xxxx", .software_interrupt },
 };
 
 fn selects(pattern: []const u8, bits: u12) bool {
@@ -2748,4 +2752,95 @@ test "a block load with an empty list loads r15 alone, in a block of 64 bytes" {
         }, bus.recorded());
         try expectEqual(row.r0, cpu.registers.read(0));
     }
+}
+
+const swi_0x123456: u32 = 0xEF12_3456;
+const swieq_0x123456: u32 = 0x0F12_3456;
+
+// ARM DDI 0029G, Table 6-15.
+test "a software interrupt fetches once more, then refills the pipeline from address 8" {
+    var cpu = aboutToExecute(swi_0x123456, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0xC, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 2-3.
+test "a software interrupt leaves the following instruction's address in the Supervisor r14 and the interrupted CPSR in the Supervisor SPSR" {
+    var cpu = aboutToExecute(swi_0x123456, 0x100);
+    cpu.registers.cpsr = .fromWord(0xA000_0010);
+    cpu.registers.write(14, 0x1234_5678);
+    const interrupted = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(.supervisor, cpu.registers.cpsr.mode);
+    try expectEqual(0x104, cpu.registers.read(14));
+    try expectEqual(interrupted, cpu.registers.readSpsr());
+    try expectEqual(0x1234_5678, cpu.registers.readIn(.user, 14));
+}
+
+// ARM DDI 0029G, Table 2-4.
+test "a software interrupt enters Supervisor mode with IRQs disabled and every other CPSR bit as it was" {
+    for ([_]struct { before: u32, after: u32 }{
+        .{ .before = 0xF000_0010, .after = 0xF000_0093 },
+        .{ .before = 0x0FFF_FF5F, .after = 0x0FFF_FFD3 },
+    }) |row| {
+        var cpu = aboutToExecute(swi_0x123456, 0x100);
+        cpu.registers.cpsr = .fromWord(row.before);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.after, @backingInt(cpu.registers.cpsr));
+    }
+}
+
+test "a software interrupt taken in Supervisor mode replaces that mode's own r14 and SPSR" {
+    var cpu = aboutToExecute(swi_0x123456, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_0013);
+    cpu.registers.write(14, 0x1234_5678);
+    cpu.registers.writeSpsr(.fromWord(0x9000_0010));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x104, cpu.registers.read(14));
+    try expectEqual(0x6000_0013, @backingInt(cpu.registers.readSpsr()));
+}
+
+test "a software interrupt whose condition fails changes nothing but the pipeline" {
+    var cpu = aboutToExecute(swieq_0x123456, 0x100);
+    const registers_before = cpu.registers;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    var expected = registers_before;
+    expected.write(15, 0x108);
+    try expectEqual(expected, cpu.registers);
+    try expectEqual(1, bus.recorded().len);
+}
+
+// ARM DDI 0029E, 4.13.2.
+test "the comment field of a software interrupt changes nothing" {
+    var with_zero_comment = aboutToExecute(0xEF00_0000, 0x100);
+    var with_ones_comment = aboutToExecute(0xEFFF_FFFF, 0x100);
+
+    var bus_for_zero: RecordingBus = .{};
+    var bus_for_ones: RecordingBus = .{};
+    with_zero_comment.step(&bus_for_zero);
+    with_ones_comment.step(&bus_for_ones);
+
+    try expectEqual(with_zero_comment, with_ones_comment);
+    try expectEqualSlices(RecordingBus.Cycle, bus_for_zero.recorded(), bus_for_ones.recorded());
 }
