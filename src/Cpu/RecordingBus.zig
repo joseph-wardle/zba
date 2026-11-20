@@ -1,17 +1,39 @@
 const Access = @import("../Cpu.zig").Access;
 const RecordingBus = @This();
 
+read_data: u32 = 0,
 cycles: [8]Cycle = undefined,
 count: usize = 0,
 
 pub const Cycle = union(enum) {
     fetch: struct { address: u32, width: u16, access: Access },
+    read: struct { address: u32, width: u16, access: Access },
+    write: struct { address: u32, width: u16, access: Access, value: u32 },
+    lock,
+    unlock,
     internal,
 };
 
 pub fn fetch(bus: *RecordingBus, comptime Word: type, address: u32, access: Access) Word {
     bus.record(.{ .fetch = .{ .address = address, .width = @bitSizeOf(Word), .access = access } });
     return @truncate(~address);
+}
+
+pub fn read(bus: *RecordingBus, comptime Data: type, address: u32, access: Access) Data {
+    bus.record(.{ .read = .{ .address = address, .width = @bitSizeOf(Data), .access = access } });
+    return @truncate(bus.read_data);
+}
+
+pub fn write(bus: *RecordingBus, comptime Data: type, address: u32, access: Access, value: Data) void {
+    bus.record(.{ .write = .{ .address = address, .width = @bitSizeOf(Data), .access = access, .value = value } });
+}
+
+pub fn lock(bus: *RecordingBus) void {
+    bus.record(.lock);
+}
+
+pub fn unlock(bus: *RecordingBus) void {
+    bus.record(.unlock);
 }
 
 pub fn internal(bus: *RecordingBus) void {

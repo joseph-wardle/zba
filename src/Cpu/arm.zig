@@ -12,6 +12,9 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .data_processing => |instruction| dataProcessing(cpu, bus, instruction),
         .multiply => |instruction| multiply(cpu, bus, instruction),
         .multiply_long => |instruction| multiplyLong(cpu, bus, instruction),
+        .single_transfer => |instruction| singleTransfer(cpu, bus, instruction),
+        .halfword_transfer => |instruction| halfwordTransfer(cpu, bus, instruction),
+        .swap => |instruction| swap(cpu, bus, instruction),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
@@ -21,6 +24,9 @@ const Instruction = union(enum) {
     data_processing: DataProcessing,
     multiply: Multiply,
     multiply_long: MultiplyLong,
+    single_transfer: SingleTransfer,
+    halfword_transfer: HalfwordTransfer,
+    swap: Swap,
     not_implemented,
 };
 
@@ -29,14 +35,27 @@ fn decode(opcode: u32) Instruction {
         0b000, 0b001 => {
             if (opcode & 0x0FC0_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
             if (opcode & 0x0F80_00F0 == 0x0080_0090) return .{ .multiply_long = @fromBackingInt(opcode) };
+            if (opcode & 0x0FB0_00F0 == 0x0100_0090) return .{ .swap = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
 
             const is_multiply_swap_or_halfword_transfer = !instruction.immediate and operand.by_register and operand.zero != 0;
             const is_status_transfer_or_branch_exchange = instruction.operation.discardsResult() and !instruction.set_flags;
-            if (is_multiply_swap_or_halfword_transfer or is_status_transfer_or_branch_exchange) return .not_implemented;
+            if (is_multiply_swap_or_halfword_transfer) {
+                const transfer: HalfwordTransfer = @fromBackingInt(opcode);
+                const is_halfword_transfer = transfer.kind == .halfword or (transfer.load and transfer.kind != .multiply_or_swap);
+                return if (is_halfword_transfer) .{ .halfword_transfer = transfer } else .not_implemented;
+            }
+            if (is_status_transfer_or_branch_exchange) return .not_implemented;
             return .{ .data_processing = instruction };
+        },
+        0b010, 0b011 => {
+            const instruction: SingleTransfer = @fromBackingInt(opcode);
+            const offset: ShiftedRegister = @bitCast(instruction.offset);
+
+            if (instruction.register_offset and offset.by_register) return .not_implemented;
+            return .{ .single_transfer = instruction };
         },
         0b101 => return .{ .branch = @fromBackingInt(opcode) },
         else => return .not_implemented,
@@ -117,8 +136,8 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
         const by_register: RegisterShiftedRegister = @bitCast(instruction.operand);
         const amount: u8 = @truncate(cpu.registers.read(by_register.amount_register));
         bus.internal();
-        first = readDuringInternalCycle(cpu, instruction.first_operand);
-        second = arithmetic.shift(by_register.kind, readDuringInternalCycle(cpu, by_register.register), amount, flags.carry);
+        first = readAfterFirstCycle(cpu, instruction.first_operand);
+        second = arithmetic.shift(by_register.kind, readAfterFirstCycle(cpu, by_register.register), amount, flags.carry);
     }
 
     var result: arithmetic.Sum = .{ .value = undefined, .carry = second.carry, .overflow = flags.overflow };
@@ -154,7 +173,7 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
 }
 
 // ARM DDI 0029G, Table 6-4.
-fn readDuringInternalCycle(cpu: *const Cpu, number: u4) u32 {
+fn readAfterFirstCycle(cpu: *const Cpu, number: u4) u32 {
     const value = cpu.registers.read(number);
     return if (number == 15) value +% 4 else value;
 }
@@ -173,9 +192,9 @@ const Multiply = packed struct(u32) {
 
 fn multiply(cpu: *Cpu, bus: anytype, instruction: Multiply) void {
     const product = arithmetic.multiply(
-        readDuringInternalCycle(cpu, instruction.multiplicand),
-        readDuringInternalCycle(cpu, instruction.multiplier),
-        if (instruction.accumulate) readDuringInternalCycle(cpu, instruction.addend) else 0,
+        readAfterFirstCycle(cpu, instruction.multiplicand),
+        readAfterFirstCycle(cpu, instruction.multiplier),
+        if (instruction.accumulate) readAfterFirstCycle(cpu, instruction.addend) else 0,
     );
     for (0..product.cycles) |_| bus.internal();
     if (instruction.accumulate) bus.internal();
@@ -207,12 +226,12 @@ const MultiplyLong = packed struct(u32) {
 };
 
 fn multiplyLong(cpu: *Cpu, bus: anytype, instruction: MultiplyLong) void {
-    const addend_high: u64 = readDuringInternalCycle(cpu, instruction.destination_high);
-    const addend_low = readDuringInternalCycle(cpu, instruction.destination_low);
+    const addend_high: u64 = readAfterFirstCycle(cpu, instruction.destination_high);
+    const addend_low = readAfterFirstCycle(cpu, instruction.destination_low);
     const product = arithmetic.multiplyLong(
         instruction.signedness,
-        readDuringInternalCycle(cpu, instruction.multiplicand),
-        readDuringInternalCycle(cpu, instruction.multiplier),
+        readAfterFirstCycle(cpu, instruction.multiplicand),
+        readAfterFirstCycle(cpu, instruction.multiplier),
         if (instruction.accumulate) addend_high << 32 | addend_low else 0,
     );
     for (0..product.cycles) |_| bus.internal();
@@ -228,6 +247,149 @@ fn multiplyLong(cpu: *Cpu, bus: anytype, instruction: MultiplyLong) void {
     cpu.registers.write(instruction.destination_low, @truncate(product.value));
     cpu.registers.write(instruction.destination_high, @intCast(product.value >> 32));
     if (instruction.destination_low == 15 or instruction.destination_high == 15) cpu.jump(bus, cpu.registers.read(15));
+}
+
+const SingleTransfer = packed struct(u32) {
+    offset: u12,
+    register: u4,
+    base: u4,
+    load: bool,
+    write_back: bool,
+    byte: bool,
+    add_offset: bool,
+    pre_indexed: bool,
+    register_offset: bool,
+    format: u2,
+    condition: Condition,
+};
+
+fn singleTransfer(cpu: *Cpu, bus: anytype, instruction: SingleTransfer) void {
+    const shifted: ShiftedRegister = @bitCast(instruction.offset);
+    const magnitude = if (instruction.register_offset)
+        arithmetic.shiftByEncodedAmount(shifted.kind, cpu.registers.read(shifted.register), shifted.amount, cpu.registers.cpsr.carry).value
+    else
+        instruction.offset;
+    const offset = if (instruction.add_offset) magnitude else 0 -% magnitude;
+
+    const base = cpu.registers.read(instruction.base);
+    const address = if (instruction.pre_indexed) base +% offset else base;
+    const writes_back = instruction.write_back or !instruction.pre_indexed;
+    const written_back = readAfterFirstCycle(cpu, instruction.base) +% offset;
+
+    if (instruction.load) {
+        const value = if (instruction.byte)
+            bus.read(u8, address, .nonsequential)
+        else
+            arithmetic.wordAsLoaded(address, bus.read(u32, address, .nonsequential));
+        bus.internal();
+
+        if (writes_back) cpu.registers.write(instruction.base, written_back);
+        cpu.registers.write(instruction.register, value);
+        if (instruction.register == 15 or (writes_back and instruction.base == 15)) cpu.jump(bus, cpu.registers.read(15));
+    } else {
+        const value = readAfterFirstCycle(cpu, instruction.register);
+        if (instruction.byte) {
+            bus.write(u8, address, .nonsequential, @truncate(value));
+        } else {
+            bus.write(u32, address, .nonsequential, value);
+        }
+
+        if (writes_back) cpu.registers.write(instruction.base, written_back);
+        if (writes_back and instruction.base == 15) {
+            cpu.jump(bus, written_back);
+        } else {
+            cpu.next_fetch = .nonsequential;
+        }
+    }
+}
+
+const HalfwordTransfer = packed struct(u32) {
+    offset_low: u4,
+    format_low: u1,
+    kind: enum(u2) { multiply_or_swap, halfword, signed_byte, signed_halfword },
+    format_middle: u1,
+    offset_high: u4,
+    register: u4,
+    base: u4,
+    load: bool,
+    write_back: bool,
+    immediate_offset: bool,
+    add_offset: bool,
+    pre_indexed: bool,
+    format: u3,
+    condition: Condition,
+};
+
+fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void {
+    const magnitude = if (instruction.immediate_offset)
+        @as(u32, instruction.offset_high) << 4 | instruction.offset_low
+    else
+        cpu.registers.read(instruction.offset_low);
+    const offset = if (instruction.add_offset) magnitude else 0 -% magnitude;
+
+    const base = cpu.registers.read(instruction.base);
+    const address = if (instruction.pre_indexed) base +% offset else base;
+    const writes_back = instruction.write_back or !instruction.pre_indexed;
+    const written_back = readAfterFirstCycle(cpu, instruction.base) +% offset;
+
+    if (instruction.load) {
+        const value = switch (instruction.kind) {
+            .multiply_or_swap => unreachable,
+            .halfword => arithmetic.halfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
+            .signed_byte => signExtended(bus.read(u8, address, .nonsequential)),
+            .signed_halfword => arithmetic.signedHalfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
+        };
+        bus.internal();
+
+        if (writes_back) cpu.registers.write(instruction.base, written_back);
+        cpu.registers.write(instruction.register, value);
+        if (instruction.register == 15 or (writes_back and instruction.base == 15)) cpu.jump(bus, cpu.registers.read(15));
+    } else {
+        bus.write(u16, address, .nonsequential, @truncate(readAfterFirstCycle(cpu, instruction.register)));
+
+        if (writes_back) cpu.registers.write(instruction.base, written_back);
+        if (writes_back and instruction.base == 15) {
+            cpu.jump(bus, written_back);
+        } else {
+            cpu.next_fetch = .nonsequential;
+        }
+    }
+}
+
+fn signExtended(byte: u8) u32 {
+    return @bitCast(@as(i32, @as(i8, @bitCast(byte))));
+}
+
+const Swap = packed struct(u32) {
+    source: u4,
+    format_low: u8,
+    destination: u4,
+    base: u4,
+    format_middle: u2,
+    byte: bool,
+    format: u5,
+    condition: Condition,
+};
+
+fn swap(cpu: *Cpu, bus: anytype, instruction: Swap) void {
+    const address = readAfterFirstCycle(cpu, instruction.base);
+    const source = readAfterFirstCycle(cpu, instruction.source);
+
+    bus.lock();
+    const value = if (instruction.byte)
+        bus.read(u8, address, .nonsequential)
+    else
+        arithmetic.wordAsLoaded(address, bus.read(u32, address, .nonsequential));
+    if (instruction.byte) {
+        bus.write(u8, address, .nonsequential, @truncate(source));
+    } else {
+        bus.write(u32, address, .nonsequential, source);
+    }
+    bus.unlock();
+    bus.internal();
+
+    cpu.registers.write(instruction.destination, value);
+    if (instruction.destination == 15) cpu.jump(bus, value);
 }
 
 const Branch = packed struct(u32) {
@@ -373,9 +535,14 @@ const InstructionClass = std.meta.Tag(Instruction);
 const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
     .{ "000000xx 1001", .multiply },
     .{ "00001xxx 1001", .multiply_long },
+    .{ "00010x00 1001", .swap },
+    .{ "000xxxxx 1011", .halfword_transfer },
+    .{ "000xxxx1 11x1", .halfword_transfer },
     .{ "000xxxxx 1xx1", .not_implemented },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
+    .{ "011xxxxx xxx1", .not_implemented },
+    .{ "01xxxxxx xxxx", .single_transfer },
     .{ "101xxxxx xxxx", .branch },
 };
 
@@ -1248,4 +1415,767 @@ test "a long multiply with the S bit and a destination of r15 sets the flags and
 
     try expectEqual(ProgramStatus.fromWord(0x4000_0012), cpu.registers.cpsr);
     try expectEqual(4, cpu.registers.read(15));
+}
+
+const ldr_r0_at_r1_plus_4: u32 = 0xE591_0004;
+const ldr_pc_at_r1_plus_4: u32 = 0xE591_F004;
+const str_r0_at_r1_plus_4: u32 = 0xE581_0004;
+
+// ARM DDI 0029G, Table 6-9.
+test "a load follows its fetch with a nonsequential read and an internal cycle" {
+    var cpu = aboutToExecute(ldr_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x0300_0004, .width = 32, .access = .nonsequential } },
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 6-9.
+test "a load into r15 refills the pipeline from the loaded value after the internal cycle" {
+    var cpu = aboutToExecute(ldr_pc_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x0300_0004, .width = 32, .access = .nonsequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 6-11.
+test "a store follows its fetch with a nonsequential write, and the next fetch is nonsequential" {
+    var cpu = aboutToExecute(str_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0x1234_5678);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .write = .{ .address = 0x0300_0004, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } },
+    }, bus.recorded());
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.nonsequential, cpu.next_fetch);
+}
+
+const ldr_r0_at_r1_plus_0xfff: u32 = 0xE591_0FFF;
+const ldr_r0_at_r1_minus_4: u32 = 0xE511_0004;
+const ldr_r0_at_r1_plus_4_writeback: u32 = 0xE5B1_0004;
+const ldr_r0_at_r1_minus_4_writeback: u32 = 0xE531_0004;
+const ldr_r0_at_r1_then_plus_4: u32 = 0xE491_0004;
+const ldr_r0_at_r1_then_minus_4: u32 = 0xE411_0004;
+const ldrt_r0_at_r1_then_plus_4: u32 = 0xE4B1_0004;
+
+// ARM DDI 0029E, 4.9.1.
+test "the offset is added or subtracted before or after the transfer, and written back when asked or when after" {
+    for ([_]struct { opcode: u32, address: u32, r1: u32 }{
+        .{ .opcode = ldr_r0_at_r1_plus_4, .address = 0x0300_0104, .r1 = 0x0300_0100 },
+        .{ .opcode = ldr_r0_at_r1_plus_0xfff, .address = 0x0300_10FF, .r1 = 0x0300_0100 },
+        .{ .opcode = ldr_r0_at_r1_minus_4, .address = 0x0300_00FC, .r1 = 0x0300_0100 },
+        .{ .opcode = ldr_r0_at_r1_plus_4_writeback, .address = 0x0300_0104, .r1 = 0x0300_0104 },
+        .{ .opcode = ldr_r0_at_r1_minus_4_writeback, .address = 0x0300_00FC, .r1 = 0x0300_00FC },
+        .{ .opcode = ldr_r0_at_r1_then_plus_4, .address = 0x0300_0100, .r1 = 0x0300_0104 },
+        .{ .opcode = ldr_r0_at_r1_then_minus_4, .address = 0x0300_0100, .r1 = 0x0300_00FC },
+        .{ .opcode = ldrt_r0_at_r1_then_plus_4, .address = 0x0300_0100, .r1 = 0x0300_0104 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.address, bus.recorded()[1].read.address);
+        try expectEqual(row.r1, cpu.registers.read(1));
+    }
+}
+
+const str_r0_at_r1_minus_4_writeback: u32 = 0xE521_0004;
+const str_r0_at_r1_then_plus_4: u32 = 0xE481_0004;
+
+// ARM DDI 0029E, 4.9.1.
+test "a store writes back its base as a load does" {
+    for ([_]struct { opcode: u32, address: u32, r1: u32 }{
+        .{ .opcode = str_r0_at_r1_minus_4_writeback, .address = 0x0300_00FC, .r1 = 0x0300_00FC },
+        .{ .opcode = str_r0_at_r1_then_plus_4, .address = 0x0300_0100, .r1 = 0x0300_0104 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.address, bus.recorded()[1].write.address);
+        try expectEqual(row.r1, cpu.registers.read(1));
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
+}
+
+const ldr_r0_at_r1_plus_r2: u32 = 0xE791_0002;
+const ldr_r0_at_r1_plus_r2_lsl_2: u32 = 0xE791_0102;
+const ldr_r0_at_r1_minus_r2_lsr_4: u32 = 0xE711_0222;
+const ldr_r0_at_r1_plus_r2_asr_32: u32 = 0xE791_0042;
+const ldr_r0_at_r1_plus_r2_rrx: u32 = 0xE791_0062;
+
+// ARM DDI 0029E, 4.9.2.
+test "a register offset is shifted by an encoded amount" {
+    for ([_]struct { opcode: u32, r2: u32, address: u32 }{
+        .{ .opcode = ldr_r0_at_r1_plus_r2, .r2 = 0x40, .address = 0x0300_0140 },
+        .{ .opcode = ldr_r0_at_r1_plus_r2_lsl_2, .r2 = 0x40, .address = 0x0300_0200 },
+        .{ .opcode = ldr_r0_at_r1_minus_r2_lsr_4, .r2 = 0x40, .address = 0x0300_00FC },
+        .{ .opcode = ldr_r0_at_r1_plus_r2_asr_32, .r2 = 0x8000_0000, .address = 0x0300_00FF },
+        .{ .opcode = ldr_r0_at_r1_plus_r2_rrx, .r2 = 0x40, .address = 0x8300_0120 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0100);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.cpsr.carry = true;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.address, bus.recorded()[1].read.address);
+        try expectEqual(true, cpu.registers.cpsr.carry);
+    }
+}
+
+const ldrb_r0_at_r1_plus_4: u32 = 0xE5D1_0004;
+const strb_r0_at_r1_plus_4: u32 = 0xE5C1_0004;
+
+// ARM DDI 0029E, 4.9.3.
+test "a byte load reads eight bits at the address and fills the rest of the register with zeros" {
+    var cpu = aboutToExecute(ldrb_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0xFFFF_FFFF);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{ .read_data = 0x80 };
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential } }, bus.recorded()[1]);
+    try expectEqual(0x80, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.9.3.
+test "a byte store writes the bottom eight bits of the register" {
+    var cpu = aboutToExecute(strb_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0x1234_5678);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .write = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential, .value = 0x78 } }, bus.recorded()[1]);
+}
+
+// ARM DDI 0029E, 4.9.3.
+test "a word load from an unaligned address reads at that address and rotates the word" {
+    var cpu = aboutToExecute(ldr_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{ .read_data = 0x4433_2211 };
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 32, .access = .nonsequential } }, bus.recorded()[1]);
+    try expectEqual(0x1144_3322, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.9.3.
+test "a word store to an unaligned address writes the word as it is at that address" {
+    var cpu = aboutToExecute(str_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0x4433_2211);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .write = .{ .address = 0x0300_0005, .width = 32, .access = .nonsequential, .value = 0x4433_2211 } }, bus.recorded()[1]);
+}
+
+const ldr_r0_at_pc_plus_4: u32 = 0xE59F_0004;
+const str_r0_at_pc_plus_4: u32 = 0xE58F_0004;
+const str_pc_at_r1_plus_4: u32 = 0xE581_F004;
+const ldr_r0_at_r1_plus_pc: u32 = 0xE791_000F;
+
+// ARM DDI 0029E, 4.9.4.
+test "r15 as the base of a transfer reads as the instruction's address plus 8" {
+    var cpu = aboutToExecute(ldr_r0_at_pc_plus_4, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].read.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+
+    cpu = aboutToExecute(str_r0_at_pc_plus_4, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+}
+
+// ARM DDI 0029E, 4.9.4.
+test "r15 as the stored register is written as the instruction's address plus 12" {
+    var cpu = aboutToExecute(str_pc_at_r1_plus_4, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.value);
+}
+
+test "r15 as the offset register reads as the instruction's address plus 8" {
+    var cpu = aboutToExecute(ldr_r0_at_r1_plus_pc, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0108, bus.recorded()[1].read.address);
+}
+
+const ldr_r1_at_r1_plus_4_writeback: u32 = 0xE5B1_1004;
+const ldr_r1_at_r1_then_plus_4: u32 = 0xE491_1004;
+const str_r1_at_r1_plus_4_writeback: u32 = 0xE5A1_1004;
+
+test "a load into its own base register keeps the loaded value over the written-back base" {
+    for ([_]u32{ ldr_r1_at_r1_plus_4_writeback, ldr_r1_at_r1_then_plus_4 }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+        cpu.step(&bus);
+
+        try expectEqual(0x1234_5678, cpu.registers.read(1));
+    }
+}
+
+test "a store of its own base register writes the base as it was before writeback" {
+    var cpu = aboutToExecute(str_r1_at_r1_plus_4_writeback, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0000, bus.recorded()[1].write.value);
+    try expectEqual(0x0300_0004, cpu.registers.read(1));
+}
+
+const ldr_r0_at_pc_plus_4_writeback: u32 = 0xE5BF_0004;
+const ldr_r0_at_pc_then_plus_4: u32 = 0xE49F_0004;
+const str_r0_at_pc_plus_4_writeback: u32 = 0xE5AF_0004;
+const ldr_pc_at_pc_plus_4_writeback: u32 = 0xE5BF_F004;
+
+test "a load that writes back into r15 refills the pipeline from the instruction's address plus 12 plus the offset" {
+    for ([_]struct { opcode: u32, address: u32 }{
+        .{ .opcode = ldr_r0_at_pc_plus_4_writeback, .address = 0x10C },
+        .{ .opcode = ldr_r0_at_pc_then_plus_4, .address = 0x108 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+
+        var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .read = .{ .address = row.address, .width = 32, .access = .nonsequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x110, .width = 32, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x114, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(0x1234_5678, cpu.registers.read(0));
+        try expectEqual(0x114, cpu.registers.read(15));
+    }
+}
+
+test "a store that writes back into r15 refills the pipeline the same way, leaving the next fetch sequential" {
+    var cpu = aboutToExecute(str_r0_at_pc_plus_4_writeback, 0x100);
+    cpu.registers.write(0, 0x1234_5678);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .write = .{ .address = 0x10C, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } },
+        .{ .fetch = .{ .address = 0x110, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x114, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x114, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+test "a load into r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
+    var cpu = aboutToExecute(ldr_pc_at_pc_plus_4_writeback, 0x100);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x10C, .width = 32, .access = .nonsequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
+const ldrh_r0_at_r1_plus_4: u32 = 0xE1D1_00B4;
+const ldrh_pc_at_r1_plus_4: u32 = 0xE1D1_F0B4;
+const strh_r0_at_r1_plus_4: u32 = 0xE1C1_00B4;
+
+// ARM DDI 0029G, Table 6-9.
+test "a halfword load follows its fetch with a nonsequential 16-bit read and an internal cycle" {
+    var cpu = aboutToExecute(ldrh_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x0300_0004, .width = 16, .access = .nonsequential } },
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x1234, cpu.registers.read(0));
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 6-9.
+test "a halfword load into r15 refills the pipeline from the loaded value after the internal cycle" {
+    var cpu = aboutToExecute(ldrh_pc_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x0300_0004, .width = 16, .access = .nonsequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 6-11.
+test "a halfword store follows its fetch with a nonsequential write of the register's bottom 16 bits, and the next fetch is nonsequential" {
+    var cpu = aboutToExecute(strh_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0x1234_5678);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .write = .{ .address = 0x0300_0004, .width = 16, .access = .nonsequential, .value = 0x5678 } },
+    }, bus.recorded());
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.nonsequential, cpu.next_fetch);
+}
+
+const ldrsb_r0_at_r1_plus_4: u32 = 0xE1D1_00D4;
+const ldrsh_r0_at_r1_plus_4: u32 = 0xE1D1_00F4;
+
+// ARM DDI 0029E, 4.10.3.
+test "an unsigned halfword load fills the top of the register with zeros, a signed load with the sign bit of what it read" {
+    for ([_]struct { opcode: u32, width: u16, read_data: u32, r0: u32 }{
+        .{ .opcode = ldrh_r0_at_r1_plus_4, .width = 16, .read_data = 0x8001, .r0 = 0x0000_8001 },
+        .{ .opcode = ldrsh_r0_at_r1_plus_4, .width = 16, .read_data = 0x8001, .r0 = 0xFFFF_8001 },
+        .{ .opcode = ldrsh_r0_at_r1_plus_4, .width = 16, .read_data = 0x7FFF, .r0 = 0x0000_7FFF },
+        .{ .opcode = ldrsb_r0_at_r1_plus_4, .width = 8, .read_data = 0x80, .r0 = 0xFFFF_FF80 },
+        .{ .opcode = ldrsb_r0_at_r1_plus_4, .width = 8, .read_data = 0x7F, .r0 = 0x0000_007F },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x5555_5555);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = row.read_data };
+        cpu.step(&bus);
+
+        try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0004, .width = row.width, .access = .nonsequential } }, bus.recorded()[1]);
+        try expectEqual(row.r0, cpu.registers.read(0));
+    }
+}
+
+const ldrh_r0_at_r1_plus_0xa5: u32 = 0xE1D1_0AB5;
+const ldrh_r0_at_r1_minus_4: u32 = 0xE151_00B4;
+const ldrh_r0_at_r1_plus_4_writeback: u32 = 0xE1F1_00B4;
+const ldrh_r0_at_r1_minus_4_writeback: u32 = 0xE171_00B4;
+const ldrh_r0_at_r1_then_plus_4: u32 = 0xE0D1_00B4;
+const ldrh_r0_at_r1_then_minus_4: u32 = 0xE051_00B4;
+const ldrh_r0_at_r1_plus_r2: u32 = 0xE191_00B2;
+const ldrh_r0_at_r1_minus_r2: u32 = 0xE111_00B2;
+const ldrh_r0_at_r1_then_plus_r2: u32 = 0xE091_00B2;
+
+// ARM DDI 0029E, 4.10.1.
+test "a halfword transfer's offset is eight bits split across the instruction or a register, applied as a word transfer's is" {
+    for ([_]struct { opcode: u32, address: u32, r1: u32 }{
+        .{ .opcode = ldrh_r0_at_r1_plus_4, .address = 0x0300_0104, .r1 = 0x0300_0100 },
+        .{ .opcode = ldrh_r0_at_r1_plus_0xa5, .address = 0x0300_01A5, .r1 = 0x0300_0100 },
+        .{ .opcode = ldrh_r0_at_r1_minus_4, .address = 0x0300_00FC, .r1 = 0x0300_0100 },
+        .{ .opcode = ldrh_r0_at_r1_plus_4_writeback, .address = 0x0300_0104, .r1 = 0x0300_0104 },
+        .{ .opcode = ldrh_r0_at_r1_minus_4_writeback, .address = 0x0300_00FC, .r1 = 0x0300_00FC },
+        .{ .opcode = ldrh_r0_at_r1_then_plus_4, .address = 0x0300_0100, .r1 = 0x0300_0104 },
+        .{ .opcode = ldrh_r0_at_r1_then_minus_4, .address = 0x0300_0100, .r1 = 0x0300_00FC },
+        .{ .opcode = ldrh_r0_at_r1_plus_r2, .address = 0x0300_0140, .r1 = 0x0300_0100 },
+        .{ .opcode = ldrh_r0_at_r1_minus_r2, .address = 0x0300_00C0, .r1 = 0x0300_0100 },
+        .{ .opcode = ldrh_r0_at_r1_then_plus_r2, .address = 0x0300_0100, .r1 = 0x0300_0140 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0100);
+        cpu.registers.write(2, 0x40);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.address, bus.recorded()[1].read.address);
+        try expectEqual(row.r1, cpu.registers.read(1));
+    }
+}
+
+const strh_r0_at_r1_minus_4_writeback: u32 = 0xE161_00B4;
+const strh_r0_at_r1_then_plus_4: u32 = 0xE0C1_00B4;
+
+// ARM DDI 0029E, 4.10.1.
+test "a halfword store writes back its base as a load does" {
+    for ([_]struct { opcode: u32, address: u32, r1: u32 }{
+        .{ .opcode = strh_r0_at_r1_minus_4_writeback, .address = 0x0300_00FC, .r1 = 0x0300_00FC },
+        .{ .opcode = strh_r0_at_r1_then_plus_4, .address = 0x0300_0100, .r1 = 0x0300_0104 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.address, bus.recorded()[1].write.address);
+        try expectEqual(row.r1, cpu.registers.read(1));
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
+}
+
+const ldrh_r0_at_r1_plus_r2_with_bits_11_to_8_set: u32 = 0xE191_0FB2;
+
+test "a halfword transfer with a register offset ignores bits 11 to 8" {
+    var cpu = aboutToExecute(ldrh_r0_at_r1_plus_r2_with_bits_11_to_8_set, 0x100);
+    cpu.registers.write(1, 0x0300_0100);
+    cpu.registers.write(2, 0x40);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0140, bus.recorded()[1].read.address);
+}
+
+test "a halfword load from an odd address reads 16 bits at that address and rotates them by a byte" {
+    var cpu = aboutToExecute(ldrh_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{ .read_data = 0x2211 };
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 16, .access = .nonsequential } }, bus.recorded()[1]);
+    try expectEqual(0x1100_0022, cpu.registers.read(0));
+}
+
+test "a signed halfword load from an odd address reads 16 bits at that address and sign-extends their high byte" {
+    var cpu = aboutToExecute(ldrsh_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{ .read_data = 0x8011 };
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 16, .access = .nonsequential } }, bus.recorded()[1]);
+    try expectEqual(0xFFFF_FF80, cpu.registers.read(0));
+}
+
+test "a halfword store to an odd address writes the halfword as it is at that address" {
+    var cpu = aboutToExecute(strh_r0_at_r1_plus_4, 0x100);
+    cpu.registers.write(0, 0x2211);
+    cpu.registers.write(1, 0x0300_0001);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(RecordingBus.Cycle{ .write = .{ .address = 0x0300_0005, .width = 16, .access = .nonsequential, .value = 0x2211 } }, bus.recorded()[1]);
+}
+
+const ldrh_r0_at_pc_plus_4: u32 = 0xE1DF_00B4;
+const strh_r0_at_pc_plus_4: u32 = 0xE1CF_00B4;
+const strh_pc_at_r1_plus_4: u32 = 0xE1C1_F0B4;
+const ldrh_r0_at_r1_plus_pc: u32 = 0xE191_00BF;
+
+// ARM DDI 0029E, 4.10.5.
+test "r15 as the base of a halfword transfer reads as the instruction's address plus 8" {
+    var cpu = aboutToExecute(ldrh_r0_at_pc_plus_4, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].read.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+
+    cpu = aboutToExecute(strh_r0_at_pc_plus_4, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+}
+
+// ARM DDI 0029E, 4.10.5.
+test "r15 as the register of a halfword store is written as the instruction's address plus 12" {
+    var cpu = aboutToExecute(strh_pc_at_r1_plus_4, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.value);
+}
+
+test "r15 as the offset register of a halfword transfer reads as the instruction's address plus 8" {
+    var cpu = aboutToExecute(ldrh_r0_at_r1_plus_pc, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0108, bus.recorded()[1].read.address);
+}
+
+const ldrh_r1_at_r1_plus_4_writeback: u32 = 0xE1F1_10B4;
+const ldrh_r1_at_r1_then_plus_4: u32 = 0xE0D1_10B4;
+const strh_r1_at_r1_plus_4_writeback: u32 = 0xE1E1_10B4;
+
+test "a halfword load into its own base register keeps the loaded value over the written-back base" {
+    for ([_]u32{ ldrh_r1_at_r1_plus_4_writeback, ldrh_r1_at_r1_then_plus_4 }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = 0x1234 };
+        cpu.step(&bus);
+
+        try expectEqual(0x1234, cpu.registers.read(1));
+    }
+}
+
+test "a halfword store of its own base register writes the base as it was before writeback" {
+    var cpu = aboutToExecute(strh_r1_at_r1_plus_4_writeback, 0x100);
+    cpu.registers.write(1, 0x0300_1230);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x1230, bus.recorded()[1].write.value);
+    try expectEqual(0x0300_1234, cpu.registers.read(1));
+}
+
+const ldrh_r0_at_pc_plus_4_writeback: u32 = 0xE1FF_00B4;
+const ldrh_r0_at_pc_then_plus_4: u32 = 0xE0DF_00B4;
+const strh_r0_at_pc_plus_4_writeback: u32 = 0xE1EF_00B4;
+const ldrh_pc_at_pc_plus_4_writeback: u32 = 0xE1FF_F0B4;
+
+test "a halfword load that writes back into r15 refills the pipeline from the instruction's address plus 12 plus the offset" {
+    for ([_]struct { opcode: u32, address: u32 }{
+        .{ .opcode = ldrh_r0_at_pc_plus_4_writeback, .address = 0x10C },
+        .{ .opcode = ldrh_r0_at_pc_then_plus_4, .address = 0x108 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+
+        var bus: RecordingBus = .{ .read_data = 0x1234 };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .read = .{ .address = row.address, .width = 16, .access = .nonsequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x110, .width = 32, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x114, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(0x1234, cpu.registers.read(0));
+        try expectEqual(0x114, cpu.registers.read(15));
+    }
+}
+
+test "a halfword store that writes back into r15 refills the pipeline the same way, leaving the next fetch sequential" {
+    var cpu = aboutToExecute(strh_r0_at_pc_plus_4_writeback, 0x100);
+    cpu.registers.write(0, 0x1234_5678);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .write = .{ .address = 0x10C, .width = 16, .access = .nonsequential, .value = 0x5678 } },
+        .{ .fetch = .{ .address = 0x110, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x114, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x114, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+test "a halfword load into r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
+    var cpu = aboutToExecute(ldrh_pc_at_pc_plus_4_writeback, 0x100);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0x10C, .width = 16, .access = .nonsequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
+const swp_r0_r2_at_r1: u32 = 0xE101_0092;
+const swp_r0_r0_at_r1: u32 = 0xE101_0090;
+const swpb_r0_r2_at_r1: u32 = 0xE141_0092;
+
+// ARM DDI 0029G, Table 6-14.
+test "a swap follows its fetch with a locked nonsequential read and write, then an internal cycle" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .lock,
+        .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential, .value = 0x8765_4321 } },
+        .unlock,
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x8765_4321, cpu.registers.read(2));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029E, 4.12.
+test "a swap whose source and destination are one register writes its old value and leaves the value read in it" {
+    var cpu = aboutToExecute(swp_r0_r0_at_r1, 0x100);
+    cpu.registers.write(0, 0x8765_4321);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqual(0x8765_4321, bus.recorded()[3].write.value);
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.12.1.
+test "a byte swap reads and writes eight bits, and fills the rest of the destination with zeros" {
+    var cpu = aboutToExecute(swpb_r0_r2_at_r1, 0x100);
+    cpu.registers.write(0, 0xFFFF_FFFF);
+    cpu.registers.write(1, 0x0300_0001);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x80 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .read = .{ .address = 0x0300_0001, .width = 8, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0001, .width = 8, .access = .nonsequential, .value = 0x21 } },
+    }, bus.recorded()[2..4]);
+    try expectEqual(0x80, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.12.1.
+test "a word swap at an unaligned address rotates the word it reads and writes the source as it is" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0001);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x4433_2211 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .read = .{ .address = 0x0300_0001, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0001, .width = 32, .access = .nonsequential, .value = 0x8765_4321 } },
+    }, bus.recorded()[2..4]);
+    try expectEqual(0x1144_3322, cpu.registers.read(0));
+}
+
+const swp_r0_r2_at_r1_with_bits_11_to_8_set: u32 = 0xE101_0F92;
+
+test "a swap ignores bits 11 to 8" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1_with_bits_11_to_8_set, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0000, bus.recorded()[2].read.address);
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+}
+
+const swp_r0_r2_at_pc: u32 = 0xE10F_0092;
+const swp_r0_pc_at_r1: u32 = 0xE101_009F;
+const swp_pc_r2_at_r1: u32 = 0xE101_F092;
+
+test "r15 as the base or the source of a swap reads as the instruction's address plus 12" {
+    var cpu = aboutToExecute(swp_r0_r2_at_pc, 0x100);
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+    try expectEqual(0x10C, bus.recorded()[2].read.address);
+    try expectEqual(0x10C, bus.recorded()[3].write.address);
+
+    cpu = aboutToExecute(swp_r0_pc_at_r1, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+    try expectEqual(0x10C, bus.recorded()[3].write.value);
+}
+
+test "a swap whose destination is r15 refills the pipeline from the value read after the internal cycle" {
+    var cpu = aboutToExecute(swp_pc_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .lock,
+        .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential, .value = 0 } },
+        .unlock,
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
 }

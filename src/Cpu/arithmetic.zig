@@ -53,6 +53,20 @@ pub fn add(a: u32, b: u32, carry_in: bool) Sum {
     };
 }
 
+pub fn wordAsLoaded(address: u32, datum: u32) u32 {
+    return std.math.rotr(u32, datum, 8 * (address & 3));
+}
+
+pub fn halfwordAsLoaded(address: u32, datum: u16) u32 {
+    return std.math.rotr(u32, datum, 8 * (address & 1));
+}
+
+pub fn signedHalfwordAsLoaded(address: u32, datum: u16) u32 {
+    const halfword: i16 = @bitCast(datum);
+    const places: u4 = if (address & 1 != 0) 8 else 0;
+    return @bitCast(@as(i32, halfword >> places));
+}
+
 pub const Signedness = enum(u1) { unsigned, signed };
 
 pub const Product = struct { value: u32, carry: bool, cycles: u3 };
@@ -269,6 +283,34 @@ test "adding the complement with a carry in subtracts, and the carry out means n
     try expectEqual(Sum{ .value = 0xFFFF_FFFE, .carry = false, .overflow = false }, add(3, ~@as(u32, 5), true));
     try expectEqual(Sum{ .value = 0x7FFF_FFFF, .carry = true, .overflow = true }, add(0x8000_0000, ~@as(u32, 1), true));
     try expectEqual(Sum{ .value = 1, .carry = true, .overflow = false }, add(5, ~@as(u32, 3), false));
+}
+
+// ARM DDI 0029E, 4.9.3.
+test "a word loaded from an unaligned address is rotated so that the addressed byte is the lowest" {
+    try expectEqual(0x4433_2211, wordAsLoaded(0x0300_0000, 0x4433_2211));
+    try expectEqual(0x1144_3322, wordAsLoaded(0x0300_0001, 0x4433_2211));
+    try expectEqual(0x2211_4433, wordAsLoaded(0x0300_0002, 0x4433_2211));
+    try expectEqual(0x3322_1144, wordAsLoaded(0x0300_0003, 0x4433_2211));
+    try expectEqual(0x1144_3322, wordAsLoaded(0xFFFF_FFFD, 0x4433_2211));
+}
+
+// ARM DDI 0029E, 4.10.4.
+test "a halfword loaded from an even address is extended with zeros, or with its sign when signed" {
+    for ([_]u32{ 0x0300_0000, 0x0300_0002 }) |address| {
+        try expectEqual(0x0000_80F1, halfwordAsLoaded(address, 0x80F1));
+        try expectEqual(0xFFFF_80F1, signedHalfwordAsLoaded(address, 0x80F1));
+        try expectEqual(0x0000_7F81, signedHalfwordAsLoaded(address, 0x7F81));
+    }
+}
+
+test "a halfword loaded from an odd address is rotated right eight places as a word" {
+    try expectEqual(0xF100_0080, halfwordAsLoaded(0x0300_0001, 0x80F1));
+    try expectEqual(0x8100_007F, halfwordAsLoaded(0x0300_0003, 0x7F81));
+}
+
+test "a signed halfword loaded from an odd address is the sign-extended high byte" {
+    try expectEqual(0xFFFF_FF80, signedHalfwordAsLoaded(0x0300_0001, 0x80F1));
+    try expectEqual(0x0000_007F, signedHalfwordAsLoaded(0x0300_0003, 0x7F81));
 }
 
 // ARM DDI 0029E, 4.7.
