@@ -53,7 +53,7 @@ pub fn add(a: u32, b: u32, carry_in: bool) Sum {
     };
 }
 
-pub const Signedness = enum { unsigned, signed };
+pub const Signedness = enum(u1) { unsigned, signed };
 
 pub const Product = struct { value: u32, carry: bool, cycles: u3 };
 
