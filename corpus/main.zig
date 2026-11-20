@@ -6,8 +6,6 @@ const skipped = [_][]const u8{
     "arm_bx",
     "arm_cdp",
     "arm_ldm_stm",
-    "arm_ldr_str_immediate_offset",
-    "arm_ldr_str_register_offset",
     "arm_ldrh_strh",
     "arm_ldrsb_ldrsh",
     "arm_mcr_mrc",

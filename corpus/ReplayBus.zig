@@ -24,9 +24,11 @@ pub const Cycle = struct {
     width: u32,
     address: u32,
     access: Cpu.Access,
+    written: ?u32 = null,
 
     pub fn format(cycle: Cycle, writer: *std.Io.Writer) !void {
         try writer.print("{t} {d}-byte {t} at {x:0>8}", .{ cycle.access, cycle.width, cycle.kind, cycle.address });
+        if (cycle.written) |written| try writer.print(" of {x:0>8}", .{written});
     }
 };
 
@@ -45,6 +47,14 @@ pub const Divergence = struct {
 
 pub fn fetch(bus: *ReplayBus, comptime Word: type, address: u32, access: Cpu.Access) Word {
     return @truncate(bus.next(.{ .kind = .fetch, .width = @sizeOf(Word), .address = address, .access = access }));
+}
+
+pub fn read(bus: *ReplayBus, comptime Data: type, address: u32, access: Cpu.Access) Data {
+    return @truncate(bus.next(.{ .kind = .read, .width = @sizeOf(Data), .address = address, .access = access }));
+}
+
+pub fn write(bus: *ReplayBus, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
+    _ = bus.next(.{ .kind = .write, .width = @sizeOf(Data), .address = address, .access = access, .written = value });
 }
 
 pub fn internal(bus: *ReplayBus) void {
@@ -66,11 +76,13 @@ fn expectedCycle(bus: *const ReplayBus) ?Cycle {
     if (bus.position >= bus.script.len) return null;
 
     const scripted = &bus.script[bus.position];
+    const kind: @FieldType(Cycle, "kind") = @fromBackingInt(field(scripted, .kind));
     return .{
-        .kind = @fromBackingInt(field(scripted, .kind)),
+        .kind = kind,
         .width = field(scripted, .width),
         .address = field(scripted, .address),
         .access = accessFromBits(field(scripted, .access)),
+        .written = if (kind == .write) field(scripted, .data) else null,
     };
 }
 
@@ -143,6 +155,32 @@ test "a cycle diverges when its kind, width, or address is not the scripted one"
     }
 }
 
+const load_then_store = [_]Transaction{
+    transaction(1, 1, 0x0300_0001, 0xFFFF_FF80, 0),
+    transaction(2, 2, 0x0300_0002, 0x0000_BEEF, 0),
+};
+
+test "a read is answered from the script, truncated to its width" {
+    var bus: ReplayBus = .{ .script = &load_then_store };
+
+    try expectEqual(0x80, bus.read(u8, 0x0300_0001, .nonsequential));
+    bus.write(u16, 0x0300_0002, .nonsequential, 0xBEEF);
+    try expectEqual(null, bus.divergence());
+}
+
+test "a write diverges when its data is not the scripted data" {
+    var bus: ReplayBus = .{ .script = &load_then_store };
+
+    _ = bus.read(u8, 0x0300_0001, .nonsequential);
+    bus.write(u16, 0x0300_0002, .nonsequential, 0xBEEE);
+
+    try expectEqual(Divergence{
+        .position = 1,
+        .expected = .{ .kind = .write, .width = 2, .address = 0x0300_0002, .access = .nonsequential, .written = 0xBEEF },
+        .actual = .{ .kind = .write, .width = 2, .address = 0x0300_0002, .access = .nonsequential, .written = 0xBEEE },
+    }, bus.divergence());
+}
+
 test "a cycle past the end of the script is the divergence and reads as zero" {
     var bus: ReplayBus = .{ .script = &two_fetches };
 
@@ -175,14 +213,14 @@ test "a divergence is reported with the cycle expected and the cycle found" {
     try writer.print("{f}\n{f}\n", .{
         Divergence{
             .position = 1,
-            .expected = .{ .kind = .write, .width = 2, .address = 0x0300_0000, .access = .nonsequential },
+            .expected = .{ .kind = .write, .width = 2, .address = 0x0300_0000, .access = .nonsequential, .written = 0xBEEF },
             .actual = .{ .kind = .fetch, .width = 4, .address = 0x104, .access = .sequential },
         },
         Divergence{ .position = 3, .expected = null, .actual = null },
     });
 
     try expectEqualStrings(
-        \\bus cycle 1: expected nonsequential 2-byte write at 03000000, found sequential 4-byte fetch at 00000104
+        \\bus cycle 1: expected nonsequential 2-byte write at 03000000 of 0000beef, found sequential 4-byte fetch at 00000104
         \\bus cycle 3: expected no cycle, found no cycle
         \\
     , writer.buffered());
