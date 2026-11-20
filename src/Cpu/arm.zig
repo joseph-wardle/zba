@@ -2636,6 +2636,22 @@ test "a block load of r15 with the S bit loads the current mode's registers, the
     }, bus.recorded());
 }
 
+const ldmia_r0_list_r13_pc: u32 = 0xE890_A000;
+
+// ARM DDI 0029E, 4.11.4.
+test "a block load of r15 without the S bit leaves the CPSR as it was" {
+    var cpu = aboutToExecute(ldmia_r0_list_r13_pc, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.writeSpsr(.fromWord(0x6000_0010));
+    const cpsr_before = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0300_7F00, 0x200 } };
+    cpu.step(&bus);
+
+    try expectEqual(cpsr_before, cpu.registers.cpsr);
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
 test "a block load of r15 with the S bit in a mode without an SPSR leaves the CPSR as it was" {
     var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
     cpu.registers.cpsr = .fromWord(0x6000_001F);
