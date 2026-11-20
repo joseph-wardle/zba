@@ -53,6 +53,81 @@ pub fn add(a: u32, b: u32, carry_in: bool) Sum {
     };
 }
 
+pub const Signedness = enum { unsigned, signed };
+
+pub const Product = struct { value: u32, carry: bool, cycles: u3 };
+
+pub fn multiply(multiplicand: u32, multiplier: u32, addend: u32) Product {
+    const array = multiplierArray(.signed, multiplicand, multiplier, addend);
+    return .{
+        .value = multiplicand *% multiplier +% addend,
+        .carry = array.carries >> 31 & 1 != 0,
+        .cycles = array.cycles,
+    };
+}
+
+pub const LongProduct = struct { value: u64, carry: bool, cycles: u3 };
+
+pub fn multiplyLong(signedness: Signedness, multiplicand: u32, multiplier: u32, addend: u64) LongProduct {
+    const array = multiplierArray(signedness, multiplicand, multiplier, addend);
+    const product: u64 = @bitCast(widen(signedness, multiplicand) *% widen(signedness, multiplier));
+    return .{
+        .value = product +% addend,
+        .carry = array.carries >> (if (array.cycles == 4) 63 else 31) & 1 != 0,
+        .cycles = array.cycles,
+    };
+}
+
+fn widen(signedness: Signedness, value: u32) i64 {
+    return switch (signedness) {
+        .unsigned => value,
+        .signed => @as(i32, @bitCast(value)),
+    };
+}
+
+// The array is the one reconstructed in "Solving the Mystery of ARM7TDMI Multiply Carry Flag", bmchtech.github.io/post/multiply.
+fn multiplierArray(signedness: Signedness, multiplicand: u32, multiplier: u32, addend: u64) struct { carries: u64, cycles: u3 } {
+    const wide_multiplicand: u34 = @bitCast(@as(i34, @truncate(widen(signedness, multiplicand))));
+    var remaining_multiplier: i34 = @truncate(widen(signedness, multiplier));
+
+    const first_partial: u34 = if (multiplier & 1 != 0) ~wide_multiplicand else 0;
+    var sum: u33 = @truncate(addend >> 1);
+    var carries: u33 = @intCast(first_partial >> 1);
+    var upper_addend: u30 = @intCast(addend >> 34);
+    var retired_carries: u64 = first_partial & 1;
+    var retired_count: u6 = 1;
+
+    var cycles: u3 = 0;
+    while (true) {
+        for (0..4) |_| {
+            const booth_digit: u3 = @truncate(@as(u34, @bitCast(remaining_multiplier)));
+            const partial: u34, const negated: u1 = switch (booth_digit) {
+                0b000, 0b111 => .{ 0, 0 },
+                0b001, 0b010 => .{ wide_multiplicand, 0 },
+                0b011 => .{ wide_multiplicand << 1, 0 },
+                0b100 => .{ ~(wide_multiplicand << 1), 1 },
+                0b101, 0b110 => .{ ~wide_multiplicand, 1 },
+            };
+            const row: u33 = @truncate(partial);
+            const row_sum = sum ^ row ^ carries;
+            const row_carries = @as(u34, (sum & row) | (row & carries) | (carries & sum)) << 1 | negated;
+
+            retired_carries |= @as(u64, row_carries & 0b11) << retired_count;
+            retired_count += 2;
+
+            const sign_extension: u33 = (upper_addend & 1) + @intFromBool(carries >> 32 == 0) + @intFromBool(partial >> 33 == 0);
+            sum = row_sum >> 2 | sign_extension << 31;
+            carries = @as(u33, @intCast(row_carries >> 2)) | @as(u33, @intFromBool(upper_addend & 0b10 == 0)) << 32;
+            upper_addend >>= 2;
+            remaining_multiplier >>= 2;
+        }
+        cycles += 1;
+        if (remaining_multiplier == 0 or remaining_multiplier == -1) break;
+    }
+
+    return .{ .carries = retired_carries | @as(u64, carries) << retired_count, .cycles = cycles };
+}
+
 const expectEqual = std.testing.expectEqual;
 
 const all_shifts = [_]Shift{ .logical_left, .logical_right, .arithmetic_right, .rotate_right };
@@ -194,4 +269,89 @@ test "adding the complement with a carry in subtracts, and the carry out means n
     try expectEqual(Sum{ .value = 0xFFFF_FFFE, .carry = false, .overflow = false }, add(3, ~@as(u32, 5), true));
     try expectEqual(Sum{ .value = 0x7FFF_FFFF, .carry = true, .overflow = true }, add(0x8000_0000, ~@as(u32, 1), true));
     try expectEqual(Sum{ .value = 1, .carry = true, .overflow = false }, add(5, ~@as(u32, 3), false));
+}
+
+// ARM DDI 0029E, 4.7.
+test "a multiply keeps the low 32 bits of the product plus the addend" {
+    try expectEqual(42, multiply(6, 7, 0).value);
+    try expectEqual(47, multiply(6, 7, 5).value);
+    try expectEqual(0xFFFF_FFFA, multiply(0xFFFF_FFFF, 6, 0).value);
+    try expectEqual(1, multiply(0xFFFF_FFFF, 0xFFFF_FFFF, 0).value);
+    try expectEqual(0, multiply(0x0001_0000, 0x0001_0000, 0).value);
+    try expectEqual(0, multiply(0xFFFF_FFFF, 1, 1).value);
+}
+
+// ARM DDI 0029E, 4.8.
+test "a long multiply reads its operands as unsigned or as two's complement and adds a 64-bit addend" {
+    try expectEqual(0xFFFF_FFFE_0000_0001, multiplyLong(.unsigned, 0xFFFF_FFFF, 0xFFFF_FFFF, 0).value);
+    try expectEqual(1, multiplyLong(.signed, 0xFFFF_FFFF, 0xFFFF_FFFF, 0).value);
+    try expectEqual(0x0000_0001_FFFF_FFFE, multiplyLong(.unsigned, 0xFFFF_FFFF, 2, 0).value);
+    try expectEqual(0xFFFF_FFFF_FFFF_FFFE, multiplyLong(.signed, 0xFFFF_FFFF, 2, 0).value);
+    try expectEqual(0xFFFF_FFFF_FFFF_FFFE, multiplyLong(.signed, 2, 0xFFFF_FFFF, 0).value);
+    try expectEqual(0x4000_0000_0000_0000, multiplyLong(.signed, 0x8000_0000, 0x8000_0000, 0).value);
+    try expectEqual(0x0000_0001_0000_0006, multiplyLong(.unsigned, 2, 3, 0x0000_0001_0000_0000).value);
+    try expectEqual(0xFFFF_FFFE_0000_0000, multiplyLong(.unsigned, 0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF).value);
+    try expectEqual(0, multiplyLong(.signed, 0xFFFF_FFFF, 1, 1).value);
+}
+
+// ARM DDI 0029E, 4.7.3 and 4.8.3.
+test "a multiply takes a cycle for each byte of the multiplier below the ones that only repeat zero, or the sign when signed" {
+    for ([_]struct { multiplier: u32, signed: u3, unsigned: u3 }{
+        .{ .multiplier = 0x0000_0000, .signed = 1, .unsigned = 1 },
+        .{ .multiplier = 0x0000_00FF, .signed = 1, .unsigned = 1 },
+        .{ .multiplier = 0x0000_0100, .signed = 2, .unsigned = 2 },
+        .{ .multiplier = 0x0000_FFFF, .signed = 2, .unsigned = 2 },
+        .{ .multiplier = 0x0001_0000, .signed = 3, .unsigned = 3 },
+        .{ .multiplier = 0x00FF_FFFF, .signed = 3, .unsigned = 3 },
+        .{ .multiplier = 0x0100_0000, .signed = 4, .unsigned = 4 },
+        .{ .multiplier = 0x7FFF_FFFF, .signed = 4, .unsigned = 4 },
+        .{ .multiplier = 0x8000_0000, .signed = 4, .unsigned = 4 },
+        .{ .multiplier = 0xFEFF_FFFF, .signed = 4, .unsigned = 4 },
+        .{ .multiplier = 0xFF00_0000, .signed = 3, .unsigned = 4 },
+        .{ .multiplier = 0xFFFE_FFFF, .signed = 3, .unsigned = 4 },
+        .{ .multiplier = 0xFFFF_0000, .signed = 2, .unsigned = 4 },
+        .{ .multiplier = 0xFFFF_FEFF, .signed = 2, .unsigned = 4 },
+        .{ .multiplier = 0xFFFF_FF00, .signed = 1, .unsigned = 4 },
+        .{ .multiplier = 0xFFFF_FFFF, .signed = 1, .unsigned = 4 },
+    }) |row| {
+        try expectEqual(row.signed, multiply(0x1234_5678, row.multiplier, 0x9ABC_DEF0).cycles);
+        try expectEqual(row.signed, multiplyLong(.signed, 0x1234_5678, row.multiplier, 0x9ABC_DEF0_1234_5678).cycles);
+        try expectEqual(row.unsigned, multiplyLong(.unsigned, 0x1234_5678, row.multiplier, 0x9ABC_DEF0_1234_5678).cycles);
+    }
+}
+
+// bmchtech.github.io/post/multiply.
+test "a multiply takes its carry from bit 31 of the carries its multiplier array leaves" {
+    for ([_]struct { multiplicand: u32, multiplier: u32, addend: u32, carry: bool }{
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0x0100_0000, .addend = 0x0000_0000, .carry = false },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0x0100_0000, .addend = 0x0000_0001, .carry = false },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0x7FFF_FFFF, .addend = 0x0000_0000, .carry = false },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0x7FFF_FFFF, .addend = 0x0000_0001, .carry = false },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0x8000_0000, .addend = 0x0000_0000, .carry = true },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0xFFFF_FF00, .addend = 0x7FFF_FFFF, .carry = true },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0xFFFF_FF00, .addend = 0xFFFF_FFFF, .carry = true },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0xDEAD_BEEF, .addend = 0x0000_0000, .carry = false },
+        .{ .multiplicand = 0x0000_0000, .multiplier = 0xDEAD_BEEF, .addend = 0x0000_0001, .carry = false },
+        .{ .multiplicand = 0x8000_0000, .multiplier = 0x8000_0000, .addend = 0x0000_0000, .carry = true },
+        .{ .multiplicand = 0xD418_ACA7, .multiplier = 0xFFDC_92AD, .addend = 0x0000_0000, .carry = true },
+    }) |row| {
+        try expectEqual(row.carry, multiply(row.multiplicand, row.multiplier, row.addend).carry);
+    }
+}
+
+// bmchtech.github.io/post/multiply.
+test "a long multiply takes its carry from bit 63 of the carries after four cycles, and from bit 31 after fewer" {
+    for ([_]struct { signedness: Signedness, multiplicand: u32, multiplier: u32, addend: u64, carry: bool }{
+        .{ .signedness = .signed, .multiplicand = 0x8000_0000, .multiplier = 0xAAAA_AAAA, .addend = 0x1234_5678_9ABC_DEF0, .carry = false },
+        .{ .signedness = .signed, .multiplicand = 0x8000_0000, .multiplier = 0xAAAA_AAAA, .addend = 0x5555_5555_AAAA_AAAA, .carry = true },
+        .{ .signedness = .signed, .multiplicand = 0x1234_5678, .multiplier = 0xFFFF_FF00, .addend = 0x1234_5678_9ABC_DEF0, .carry = false },
+        .{ .signedness = .unsigned, .multiplicand = 0x0000_9A72, .multiplier = 0xFFFF_FF2C, .addend = 0x8908_4EF1_FFFF_780F, .carry = true },
+        .{ .signedness = .unsigned, .multiplicand = 0x0006_B9DC, .multiplier = 0x76E8_CEA3, .addend = 0x1FAE_5826_FFFF_078B, .carry = true },
+        .{ .signedness = .unsigned, .multiplicand = 0xFFFF_B307, .multiplier = 0x7088_0B71, .addend = 0xD273_C6C4_864C_21D9, .carry = false },
+        .{ .signedness = .unsigned, .multiplicand = 0xFFFF_FF9E, .multiplier = 0x3727_5DE6, .addend = 0xFAAE_6C0C_0000_007B, .carry = true },
+        .{ .signedness = .signed, .multiplicand = 0xB0E9_2127, .multiplier = 0x00B8_B7C1, .addend = 0x0000_84A3_CFB1_17BA, .carry = true },
+        .{ .signedness = .unsigned, .multiplicand = 0xCDA8_F977, .multiplier = 0x0023_278C, .addend = 0xABE3_8D16_4E0D_9772, .carry = true },
+    }) |row| {
+        try expectEqual(row.carry, multiplyLong(row.signedness, row.multiplicand, row.multiplier, row.addend).carry);
+    }
 }
