@@ -898,12 +898,28 @@ test "a multiply accumulate spends one more internal cycle" {
     try expectEqual(0x10_369C, cpu.registers.read(0));
 }
 
+const mul_r0_r1_r2_with_rn_r3: u32 = 0xE000_3291;
+
+// ARM DDI 0029E, 4.7.
+test "a multiply without the accumulate bit ignores Rn" {
+    var cpu = aboutToExecute(mul_r0_r1_r2_with_rn_r3, 0x100);
+    cpu.registers.write(1, 5);
+    cpu.registers.write(2, 3);
+    cpu.registers.write(3, 7);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(15, cpu.registers.read(0));
+}
+
 // ARM DDI 0029E, 4.7 and 4.7.2.
 test "a multiply with the S bit sets N and Z from the result and leaves V" {
     for ([_]struct { opcode: u32, r1: u32, r2: u32, r3: u32, overflow_in: bool, r0: u32, nzcv: u4 }{
         .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = false, .r0 = 15, .nzcv = 0b0000 },
         .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = true, .r0 = 15, .nzcv = 0b0001 },
         .{ .opcode = muls_r0_r1_r2, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0xFFFF_FFFF, .nzcv = 0b1000 },
+        .{ .opcode = muls_r0_r1_r2, .r1 = 0x4000_0000, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0x4000_0000, .nzcv = 0b0000 },
         .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 0, .r3 = 7, .overflow_in = true, .r0 = 0, .nzcv = 0b0101 },
         .{ .opcode = mlas_r0_r1_r2_r3, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = true, .r0 = 22, .nzcv = 0b0001 },
         .{ .opcode = mlas_r0_r1_r2_r3, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .overflow_in = false, .r0 = 0, .nzcv = 0b0100 },
@@ -1103,6 +1119,7 @@ test "a long multiply with the S bit sets N from bit 63 and Z only when all 64 b
         .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0xFFFF_FFFF, .r1 = 0xFFFF_FFFF, .r2 = 1, .r3 = 1, .nzcv = 0b0100 },
         .{ .opcode = smlals_r0_r1_r2_r3, .r0 = 1, .r1 = 0, .r2 = 1, .r3 = 0xFFFF_FFFF, .nzcv = 0b0100 },
         .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0, .r1 = 0x8000_0000, .r2 = 0, .r3 = 0x20, .nzcv = 0b1000 },
+        .{ .opcode = umlals_r0_r1_r2_r3, .r0 = 0, .r1 = 0x4000_0000, .r2 = 0, .r3 = 0x20, .nzcv = 0b0000 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(0, row.r0);
