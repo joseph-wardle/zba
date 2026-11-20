@@ -43,11 +43,12 @@ pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
     cpu.registers.write(15, target +% 4);
 }
 
-pub const Exception = enum { software_interrupt };
+pub const Exception = enum { undefined_instruction, software_interrupt };
 
 // ARM DDI 0029G, 2.8.2.
 pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
     const entry: struct { mode: Registers.ProgramStatus.Mode, vector: u32 } = switch (exception) {
+        .undefined_instruction => .{ .mode = .undefined, .vector = 0x04 },
         .software_interrupt => .{ .mode = .supervisor, .vector = 0x08 },
     };
     const return_address = cpu.registers.read(15) -% 4;

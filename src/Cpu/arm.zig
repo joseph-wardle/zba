@@ -17,6 +17,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .swap => |instruction| swap(cpu, bus, instruction),
         .block_transfer => |instruction| blockTransfer(cpu, bus, instruction),
         .software_interrupt => cpu.enterException(bus, .software_interrupt),
+        .undefined => undefinedInstruction(cpu, bus),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
@@ -31,6 +32,7 @@ const Instruction = union(enum) {
     swap: Swap,
     block_transfer: BlockTransfer,
     software_interrupt,
+    undefined,
     not_implemented,
 };
 
@@ -58,13 +60,13 @@ fn decode(opcode: u32) Instruction {
             const instruction: SingleTransfer = @fromBackingInt(opcode);
             const offset: ShiftedRegister = @bitCast(instruction.offset);
 
-            if (instruction.register_offset and offset.by_register) return .not_implemented;
+            if (instruction.register_offset and offset.by_register) return .undefined;
             return .{ .single_transfer = instruction };
         },
         0b100 => return .{ .block_transfer = @fromBackingInt(opcode) },
         0b101 => return .{ .branch = @fromBackingInt(opcode) },
-        0b110 => return .not_implemented,
-        0b111 => return if (opcode >> 24 & 1 == 1) .software_interrupt else .not_implemented,
+        0b110 => return .undefined,
+        0b111 => return if (opcode >> 24 & 1 == 1) .software_interrupt else .undefined,
     }
 }
 
@@ -480,6 +482,12 @@ fn branch(cpu: *Cpu, bus: anytype, opcode: Branch) void {
     cpu.jump(bus, pc +% @as(u32, @bitCast(@as(i32, opcode.offset) << 2)));
 }
 
+// ARM DDI 0029G, Table 6-21.
+fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
+    bus.internal();
+    cpu.enterException(bus, .undefined_instruction);
+}
+
 const Condition = enum(u4) {
     equal,
     not_equal,
@@ -616,10 +624,12 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "000xxxxx 1xx1", .not_implemented },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
-    .{ "011xxxxx xxx1", .not_implemented },
+    .{ "011xxxxx xxx1", .undefined },
     .{ "01xxxxxx xxxx", .single_transfer },
     .{ "100xxxxx xxxx", .block_transfer },
     .{ "101xxxxx xxxx", .branch },
+    .{ "110xxxxx xxxx", .undefined },
+    .{ "1110xxxx xxxx", .undefined },
     .{ "1111xxxx xxxx", .software_interrupt },
 };
 
@@ -2843,4 +2853,60 @@ test "the comment field of a software interrupt changes nothing" {
 
     try expectEqual(with_zero_comment, with_ones_comment);
     try expectEqualSlices(RecordingBus.Cycle, bus_for_zero.recorded(), bus_for_ones.recorded());
+}
+
+const undefined_instruction: u32 = 0xE600_0010;
+const cdp_p1_0_c0_c0_c0: u32 = 0xEE00_0100;
+const mcr_p1_0_r0_c0_c0: u32 = 0xEE00_0110;
+const mrc_p1_0_r0_c0_c0: u32 = 0xEE10_0110;
+const ldc_p1_c0_r0: u32 = 0xED90_0100;
+const stc_p1_c0_r0: u32 = 0xED80_0100;
+
+// ARM DDI 0029G, Table 6-21.
+test "an undefined instruction fetches once more, spends an internal cycle, then refills the pipeline from address 4" {
+    var cpu = aboutToExecute(undefined_instruction, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x4, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x8, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 2-3 and Table 2-4.
+test "an undefined instruction enters Undefined mode with IRQs disabled, keeping the following instruction's address in r14 and the interrupted CPSR in the SPSR" {
+    var cpu = aboutToExecute(undefined_instruction, 0x100);
+    cpu.registers.cpsr = .fromWord(0xAFFF_FF50);
+    cpu.registers.write(14, 0x1234_5678);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0xAFFF_FFDB, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x104, cpu.registers.read(14));
+    try expectEqual(0xAFFF_FF50, @backingInt(cpu.registers.readSpsr()));
+    try expectEqual(0x1234_5678, cpu.registers.readIn(.user, 14));
+}
+
+// ARM DDI 0029G, 6.18.
+test "every coprocessor instruction is taken as an undefined instruction" {
+    var as_undefined = aboutToExecute(undefined_instruction, 0x100);
+    var bus_for_undefined: RecordingBus = .{};
+    as_undefined.step(&bus_for_undefined);
+
+    for ([_]u32{ cdp_p1_0_c0_c0_c0, mcr_p1_0_r0_c0_c0, mrc_p1_0_r0_c0_c0, ldc_p1_c0_r0, stc_p1_c0_r0 }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(as_undefined, cpu);
+        try expectEqualSlices(RecordingBus.Cycle, bus_for_undefined.recorded(), bus.recorded());
+    }
 }
