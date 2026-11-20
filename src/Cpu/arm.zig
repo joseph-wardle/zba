@@ -62,7 +62,7 @@ fn decode(opcode: u32) Instruction {
         0b100 => {
             const instruction: BlockTransfer = @fromBackingInt(opcode);
 
-            if (instruction.restore_status_or_user_bank or instruction.register_list == 0) return .not_implemented;
+            if (instruction.register_list == 0) return .not_implemented;
             return .{ .block_transfer = instruction };
         },
         0b101 => return .{ .branch = @fromBackingInt(opcode) },
@@ -423,23 +423,25 @@ fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
     else
         (if (instruction.pre_indexed) written_back else written_back +% 4);
     const writes_back_into_r15 = instruction.write_back and instruction.base == 15;
+    const loads_r15 = instruction.load and list >> 15 == 1;
+    const bank = if (instruction.restore_status_or_user_bank and !loads_r15) .user else cpu.registers.cpsr.mode;
 
     var address = first_address;
     var access: Cpu.Access = .nonsequential;
 
     if (instruction.load) {
-        if (instruction.write_back) cpu.registers.write(instruction.base, written_back);
+        if (instruction.write_back) cpu.registers.writeIn(bank, instruction.base, written_back);
         for (0..16) |index| {
             const number: u4 = @intCast(index);
             if (list >> number & 1 == 0) continue;
 
-            cpu.registers.write(number, bus.read(u32, address, access));
+            cpu.registers.writeIn(bank, number, bus.read(u32, address, access));
             address +%= 4;
             access = .sequential;
         }
         bus.internal();
 
-        const loads_r15 = list >> 15 == 1;
+        if (instruction.restore_status_or_user_bank and loads_r15) cpu.registers.cpsr = cpu.registers.readSpsr();
         if (loads_r15 or writes_back_into_r15) cpu.jump(bus, cpu.registers.read(15));
     } else {
         const first_stored = @ctz(list);
@@ -448,13 +450,18 @@ fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
             if (list >> number & 1 == 0) continue;
 
             const stores_new_base = instruction.write_back and number == instruction.base and number != first_stored;
-            const value = if (stores_new_base) written_back else readAfterFirstCycle(cpu, number);
+            const value = if (stores_new_base)
+                written_back
+            else if (number == 15)
+                readAfterFirstCycle(cpu, 15)
+            else
+                cpu.registers.readIn(bank, number);
             bus.write(u32, address, access, value);
             address +%= 4;
             access = .sequential;
         }
 
-        if (instruction.write_back) cpu.registers.write(instruction.base, written_back);
+        if (instruction.write_back) cpu.registers.writeIn(bank, instruction.base, written_back);
         if (writes_back_into_r15) {
             cpu.jump(bus, written_back);
         } else {
@@ -614,7 +621,6 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00xxxxxx xxxx", .data_processing },
     .{ "011xxxxx xxx1", .not_implemented },
     .{ "01xxxxxx xxxx", .single_transfer },
-    .{ "100xx1xx xxxx", .not_implemented },
     .{ "100xxxxx 0000", .not_implemented },
     .{ "100xxxxx xxxx", .block_transfer },
     .{ "101xxxxx xxxx", .branch },
@@ -2565,4 +2571,113 @@ test "a block load of r15 that also writes back into r15 refills the pipeline on
         .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x204, cpu.registers.read(15));
+}
+
+const stmia_r0_list_r8_r13_user_bank: u32 = 0xE8C0_2100;
+const ldmia_r0_list_r8_r13_user_bank: u32 = 0xE8D0_2100;
+const stmia_r0_list_r13_pc_user_bank: u32 = 0xE8C0_A000;
+
+// ARM DDI 0029E, 4.11.4.
+test "a block store with the S bit stores the User registers, whatever the mode and whether or not r15 is in the list" {
+    for ([_]struct { opcode: u32, stored: [2]u32 }{
+        .{ .opcode = stmia_r0_list_r8_r13_user_bank, .stored = .{ 0x0000_0008, 0x0000_000D } },
+        .{ .opcode = stmia_r0_list_r13_pc_user_bank, .stored = .{ 0x0000_000D, 0x10C } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(8, 0x0000_0008);
+        cpu.registers.write(13, 0x0000_000D);
+        cpu.registers.cpsr.mode = .fiq;
+        cpu.registers.write(8, 0xF000_0008);
+        cpu.registers.write(13, 0xF000_000D);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.stored[0], bus.recorded()[1].write.value);
+        try expectEqual(row.stored[1], bus.recorded()[2].write.value);
+        try expectEqual(.fiq, cpu.registers.cpsr.mode);
+    }
+}
+
+// ARM DDI 0029E, 4.11.4.
+test "a block load with the S bit and without r15 loads the User registers and leaves the current mode's" {
+    var cpu = aboutToExecute(ldmia_r0_list_r8_r13_user_bank, 0x100);
+    cpu.registers.cpsr.mode = .fiq;
+    cpu.registers.write(8, 0xF000_0008);
+    cpu.registers.write(13, 0xF000_000D);
+    const cpsr_before = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0000_0008, 0x0000_000D } };
+    cpu.step(&bus);
+
+    try expectEqual(0x0000_0008, cpu.registers.readIn(.user, 8));
+    try expectEqual(0x0000_000D, cpu.registers.readIn(.user, 13));
+    try expectEqual(0xF000_0008, cpu.registers.read(8));
+    try expectEqual(0xF000_000D, cpu.registers.read(13));
+    try expectEqual(cpsr_before, cpu.registers.cpsr);
+}
+
+const ldmia_r0_list_r13_pc_restore_status: u32 = 0xE8D0_A000;
+
+// ARM DDI 0029E, 4.11.4.
+test "a block load of r15 with the S bit loads the current mode's registers, then makes its SPSR the CPSR" {
+    var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.cpsr.irq_disabled = true;
+    cpu.registers.writeSpsr(.fromWord(0x6000_0010));
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0300_7F00, 0x200 } };
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x6000_0010), cpu.registers.cpsr);
+    try expectEqual(0x0300_7F00, cpu.registers.readIn(.irq, 13));
+    try expectEqual(0, cpu.registers.readIn(.user, 13));
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .read = .{ .address = 0, .width = 32, .access = .nonsequential } },
+        .{ .read = .{ .address = 4, .width = 32, .access = .sequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+}
+
+test "a block load of r15 with the S bit in a mode without an SPSR leaves the CPSR as it was" {
+    var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_001F);
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0300_7F00, 0x200 } };
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x6000_001F), cpu.registers.cpsr);
+    try expectEqual(0x0300_7F00, cpu.registers.read(13));
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
+const stmdb_r13_writeback_list_r0_user_bank: u32 = 0xE96D_0001;
+const ldmia_r13_writeback_list_r0_user_bank: u32 = 0xE8FD_0001;
+
+test "a block transfer of the User registers takes its address from the current mode's base and writes back the User base" {
+    var cpu = aboutToExecute(stmdb_r13_writeback_list_r0_user_bank, 0x100);
+    cpu.registers.write(13, 0x0300_6000);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(13, 0x0300_7F00);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_7EFC, bus.recorded()[1].write.address);
+    try expectEqual(0x0300_7F00, cpu.registers.read(13));
+    try expectEqual(0x0300_7EFC, cpu.registers.readIn(.user, 13));
+
+    cpu = aboutToExecute(ldmia_r13_writeback_list_r0_user_bank, 0x100);
+    cpu.registers.write(13, 0x0300_6000);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(13, 0x0300_7F00);
+    bus = .{ .read_data = &.{0} };
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_7F00, bus.recorded()[1].read.address);
+    try expectEqual(0x0300_7F00, cpu.registers.read(13));
+    try expectEqual(0x0300_7F04, cpu.registers.readIn(.user, 13));
 }
