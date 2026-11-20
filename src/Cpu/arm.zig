@@ -2984,6 +2984,7 @@ test "every coprocessor instruction is taken as an undefined instruction" {
 const mrs_r0_cpsr: u32 = 0xE10F_0000;
 const mrs_r0_spsr: u32 = 0xE14F_0000;
 const mrs_pc_cpsr: u32 = 0xE10F_F000;
+const mrs_lr_cpsr: u32 = 0xE10F_E000;
 
 // ARM DDI 0029E, 4.6.3.
 test "a status register read takes one sequential fetch" {
@@ -3001,7 +3002,7 @@ test "a status register read takes one sequential fetch" {
 
 // ARM DDI 0029E, 4.6.
 test "a status register read copies every bit of the CPSR into the destination and leaves the CPSR as it was" {
-    for ([_]u32{ 0xA5A5_A59F, 0x5A5A_5A50 }) |word| {
+    for ([_]u32{ 0xA5A5_A59F, 0x5A5A_5A50, 0x6000_0012 }) |word| {
         var cpu = aboutToExecute(mrs_r0_cpsr, 0x100);
         cpu.registers.cpsr = .fromWord(word);
 
@@ -3038,6 +3039,17 @@ test "a status register read of the SPSR in a mode without one copies the CPSR" 
     try expectEqual(0x6000_001F, cpu.registers.read(0));
 }
 
+test "a status register read writes its destination in the current mode's bank" {
+    var cpu = aboutToExecute(mrs_lr_cpsr, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_0012);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x6000_0012, cpu.registers.read(14));
+    try expectEqual(0, cpu.registers.readIn(.user, 14));
+}
+
 test "a status register read into r15 writes r15 without refilling the pipeline" {
     var cpu = aboutToExecute(mrs_pc_cpsr, 0x100);
     cpu.registers.cpsr = .fromWord(0x6000_001F);
@@ -3054,6 +3066,7 @@ test "a status register read into r15 writes r15 without refilling the pipeline"
 const msr_cpsr_all_r0: u32 = 0xE129_F000;
 const msr_cpsr_flg_r0: u32 = 0xE128_F000;
 const msr_cpsr_flg_0xf0000000: u32 = 0xE328_F20F;
+const msr_cpsr_flg_lr: u32 = 0xE128_F00E;
 const msr_cpsr_all_pc: u32 = 0xE129_F00F;
 const msr_cpsr_every_byte_r0: u32 = 0xE12F_F000;
 const msr_spsr_all_r0: u32 = 0xE169_F000;
@@ -3085,6 +3098,7 @@ test "a write of the whole CPSR from a register changes the flags, the interrupt
 
     try expectEqual(0x9000_0012, @backingInt(cpu.registers.cpsr));
     try expectEqual(0x0300_7FA0, cpu.registers.read(13));
+    try expectEqual(0x0000_0010, @backingInt(cpu.registers.readSpsr()));
 }
 
 // ARM DDI 0029E, 4.6.
@@ -3099,6 +3113,17 @@ test "a write of the CPSR flags changes the flags alone, from a register or from
 
         try expectEqual(0xF000_00D3, @backingInt(cpu.registers.cpsr));
     }
+}
+
+test "a status register write reads its source from the current mode's bank" {
+    var cpu = aboutToExecute(msr_cpsr_flg_lr, 0x100);
+    cpu.registers.cpsr = .fromWord(0x0000_00D2);
+    cpu.registers.write(14, 0xF000_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0xF000_00D2, @backingInt(cpu.registers.cpsr));
 }
 
 // ARM DDI 0029E, 4.6.
