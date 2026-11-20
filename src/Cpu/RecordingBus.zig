@@ -1,7 +1,8 @@
 const Access = @import("../Cpu.zig").Access;
 const RecordingBus = @This();
 
-read_data: u32 = 0,
+read_data: []const u32 = &.{},
+reads: usize = 0,
 cycles: [8]Cycle = undefined,
 count: usize = 0,
 
@@ -21,7 +22,8 @@ pub fn fetch(bus: *RecordingBus, comptime Word: type, address: u32, access: Acce
 
 pub fn read(bus: *RecordingBus, comptime Data: type, address: u32, access: Access) Data {
     bus.record(.{ .read = .{ .address = address, .width = @bitSizeOf(Data), .access = access } });
-    return @truncate(bus.read_data);
+    defer bus.reads += 1;
+    return @truncate(bus.read_data[bus.reads]);
 }
 
 pub fn write(bus: *RecordingBus, comptime Data: type, address: u32, access: Access, value: Data) void {

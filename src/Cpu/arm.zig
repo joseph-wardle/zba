@@ -1426,7 +1426,7 @@ test "a load follows its fetch with a nonsequential read and an internal cycle" 
     var cpu = aboutToExecute(ldr_r0_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1445,7 +1445,7 @@ test "a load into r15 refills the pipeline from the loaded value after the inter
     var cpu = aboutToExecute(ldr_pc_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x200 };
+    var bus: RecordingBus = .{ .read_data = &.{0x200} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1500,7 +1500,7 @@ test "the offset is added or subtracted before or after the transfer, and writte
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(1, 0x0300_0100);
 
-        var bus: RecordingBus = .{};
+        var bus: RecordingBus = .{ .read_data = &.{0} };
         cpu.step(&bus);
 
         try expectEqual(row.address, bus.recorded()[1].read.address);
@@ -1549,7 +1549,7 @@ test "a register offset is shifted by an encoded amount" {
         cpu.registers.write(2, row.r2);
         cpu.registers.cpsr.carry = true;
 
-        var bus: RecordingBus = .{};
+        var bus: RecordingBus = .{ .read_data = &.{0} };
         cpu.step(&bus);
 
         try expectEqual(row.address, bus.recorded()[1].read.address);
@@ -1566,7 +1566,7 @@ test "a byte load reads eight bits at the address and fills the rest of the regi
     cpu.registers.write(0, 0xFFFF_FFFF);
     cpu.registers.write(1, 0x0300_0001);
 
-    var bus: RecordingBus = .{ .read_data = 0x80 };
+    var bus: RecordingBus = .{ .read_data = &.{0x80} };
     cpu.step(&bus);
 
     try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential } }, bus.recorded()[1]);
@@ -1590,7 +1590,7 @@ test "a word load from an unaligned address reads at that address and rotates th
     var cpu = aboutToExecute(ldr_r0_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0001);
 
-    var bus: RecordingBus = .{ .read_data = 0x4433_2211 };
+    var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
     cpu.step(&bus);
 
     try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 32, .access = .nonsequential } }, bus.recorded()[1]);
@@ -1618,7 +1618,7 @@ const ldr_r0_at_r1_plus_pc: u32 = 0xE791_000F;
 test "r15 as the base of a transfer reads as the instruction's address plus 8" {
     var cpu = aboutToExecute(ldr_r0_at_pc_plus_4, 0x100);
 
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
 
     try expectEqual(0x10C, bus.recorded()[1].read.address);
@@ -1646,7 +1646,7 @@ test "r15 as the offset register reads as the instruction's address plus 8" {
     var cpu = aboutToExecute(ldr_r0_at_r1_plus_pc, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
 
     try expectEqual(0x0300_0108, bus.recorded()[1].read.address);
@@ -1661,7 +1661,7 @@ test "a load into its own base register keeps the loaded value over the written-
         var cpu = aboutToExecute(opcode, 0x100);
         cpu.registers.write(1, 0x0300_0000);
 
-        var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+        var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
         cpu.step(&bus);
 
         try expectEqual(0x1234_5678, cpu.registers.read(1));
@@ -1691,7 +1691,7 @@ test "a load that writes back into r15 refills the pipeline from the instruction
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
 
-        var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+        var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
         cpu.step(&bus);
 
         try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1726,7 +1726,7 @@ test "a store that writes back into r15 refills the pipeline the same way, leavi
 test "a load into r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
     var cpu = aboutToExecute(ldr_pc_at_pc_plus_4_writeback, 0x100);
 
-    var bus: RecordingBus = .{ .read_data = 0x200 };
+    var bus: RecordingBus = .{ .read_data = &.{0x200} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1748,7 +1748,7 @@ test "a halfword load follows its fetch with a nonsequential 16-bit read and an 
     var cpu = aboutToExecute(ldrh_r0_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x1234 };
+    var bus: RecordingBus = .{ .read_data = &.{0x1234} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1767,7 +1767,7 @@ test "a halfword load into r15 refills the pipeline from the loaded value after 
     var cpu = aboutToExecute(ldrh_pc_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x200 };
+    var bus: RecordingBus = .{ .read_data = &.{0x200} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -1815,7 +1815,7 @@ test "an unsigned halfword load fills the top of the register with zeros, a sign
         cpu.registers.write(0, 0x5555_5555);
         cpu.registers.write(1, 0x0300_0000);
 
-        var bus: RecordingBus = .{ .read_data = row.read_data };
+        var bus: RecordingBus = .{ .read_data = &.{row.read_data} };
         cpu.step(&bus);
 
         try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0004, .width = row.width, .access = .nonsequential } }, bus.recorded()[1]);
@@ -1851,7 +1851,7 @@ test "a halfword transfer's offset is eight bits split across the instruction or
         cpu.registers.write(1, 0x0300_0100);
         cpu.registers.write(2, 0x40);
 
-        var bus: RecordingBus = .{};
+        var bus: RecordingBus = .{ .read_data = &.{0} };
         cpu.step(&bus);
 
         try expectEqual(row.address, bus.recorded()[1].read.address);
@@ -1887,7 +1887,7 @@ test "a halfword transfer with a register offset ignores bits 11 to 8" {
     cpu.registers.write(1, 0x0300_0100);
     cpu.registers.write(2, 0x40);
 
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
 
     try expectEqual(0x0300_0140, bus.recorded()[1].read.address);
@@ -1897,7 +1897,7 @@ test "a halfword load from an odd address reads 16 bits at that address and rota
     var cpu = aboutToExecute(ldrh_r0_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0001);
 
-    var bus: RecordingBus = .{ .read_data = 0x2211 };
+    var bus: RecordingBus = .{ .read_data = &.{0x2211} };
     cpu.step(&bus);
 
     try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 16, .access = .nonsequential } }, bus.recorded()[1]);
@@ -1908,7 +1908,7 @@ test "a signed halfword load from an odd address reads 16 bits at that address a
     var cpu = aboutToExecute(ldrsh_r0_at_r1_plus_4, 0x100);
     cpu.registers.write(1, 0x0300_0001);
 
-    var bus: RecordingBus = .{ .read_data = 0x8011 };
+    var bus: RecordingBus = .{ .read_data = &.{0x8011} };
     cpu.step(&bus);
 
     try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0005, .width = 16, .access = .nonsequential } }, bus.recorded()[1]);
@@ -1935,7 +1935,7 @@ const ldrh_r0_at_r1_plus_pc: u32 = 0xE191_00BF;
 test "r15 as the base of a halfword transfer reads as the instruction's address plus 8" {
     var cpu = aboutToExecute(ldrh_r0_at_pc_plus_4, 0x100);
 
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
 
     try expectEqual(0x10C, bus.recorded()[1].read.address);
@@ -1963,7 +1963,7 @@ test "r15 as the offset register of a halfword transfer reads as the instruction
     var cpu = aboutToExecute(ldrh_r0_at_r1_plus_pc, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
 
     try expectEqual(0x0300_0108, bus.recorded()[1].read.address);
@@ -1978,7 +1978,7 @@ test "a halfword load into its own base register keeps the loaded value over the
         var cpu = aboutToExecute(opcode, 0x100);
         cpu.registers.write(1, 0x0300_0000);
 
-        var bus: RecordingBus = .{ .read_data = 0x1234 };
+        var bus: RecordingBus = .{ .read_data = &.{0x1234} };
         cpu.step(&bus);
 
         try expectEqual(0x1234, cpu.registers.read(1));
@@ -2008,7 +2008,7 @@ test "a halfword load that writes back into r15 refills the pipeline from the in
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
 
-        var bus: RecordingBus = .{ .read_data = 0x1234 };
+        var bus: RecordingBus = .{ .read_data = &.{0x1234} };
         cpu.step(&bus);
 
         try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -2043,7 +2043,7 @@ test "a halfword store that writes back into r15 refills the pipeline the same w
 test "a halfword load into r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
     var cpu = aboutToExecute(ldrh_pc_at_pc_plus_4_writeback, 0x100);
 
-    var bus: RecordingBus = .{ .read_data = 0x200 };
+    var bus: RecordingBus = .{ .read_data = &.{0x200} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -2066,7 +2066,7 @@ test "a swap follows its fetch with a locked nonsequential read and write, then 
     cpu.registers.write(1, 0x0300_0000);
     cpu.registers.write(2, 0x8765_4321);
 
-    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -2090,7 +2090,7 @@ test "a swap whose source and destination are one register writes its old value 
     cpu.registers.write(0, 0x8765_4321);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
     cpu.step(&bus);
 
     try expectEqual(0x8765_4321, bus.recorded()[3].write.value);
@@ -2104,7 +2104,7 @@ test "a byte swap reads and writes eight bits, and fills the rest of the destina
     cpu.registers.write(1, 0x0300_0001);
     cpu.registers.write(2, 0x8765_4321);
 
-    var bus: RecordingBus = .{ .read_data = 0x80 };
+    var bus: RecordingBus = .{ .read_data = &.{0x80} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -2120,7 +2120,7 @@ test "a word swap at an unaligned address rotates the word it reads and writes t
     cpu.registers.write(1, 0x0300_0001);
     cpu.registers.write(2, 0x8765_4321);
 
-    var bus: RecordingBus = .{ .read_data = 0x4433_2211 };
+    var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
@@ -2136,7 +2136,7 @@ test "a swap ignores bits 11 to 8" {
     var cpu = aboutToExecute(swp_r0_r2_at_r1_with_bits_11_to_8_set, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
     cpu.step(&bus);
 
     try expectEqual(0x0300_0000, bus.recorded()[2].read.address);
@@ -2149,13 +2149,13 @@ const swp_pc_r2_at_r1: u32 = 0xE101_F092;
 
 test "r15 as the base or the source of a swap reads as the instruction's address plus 12" {
     var cpu = aboutToExecute(swp_r0_r2_at_pc, 0x100);
-    var bus: RecordingBus = .{};
+    var bus: RecordingBus = .{ .read_data = &.{0} };
     cpu.step(&bus);
     try expectEqual(0x10C, bus.recorded()[2].read.address);
     try expectEqual(0x10C, bus.recorded()[3].write.address);
 
     cpu = aboutToExecute(swp_r0_pc_at_r1, 0x100);
-    bus = .{};
+    bus = .{ .read_data = &.{0} };
     cpu.step(&bus);
     try expectEqual(0x10C, bus.recorded()[3].write.value);
 }
@@ -2164,7 +2164,7 @@ test "a swap whose destination is r15 refills the pipeline from the value read a
     var cpu = aboutToExecute(swp_pc_r2_at_r1, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
-    var bus: RecordingBus = .{ .read_data = 0x200 };
+    var bus: RecordingBus = .{ .read_data = &.{0x200} };
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
