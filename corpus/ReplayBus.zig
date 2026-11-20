@@ -65,6 +65,10 @@ pub fn internal(bus: *ReplayBus) void {
     bus.last_cycle_was_internal = true;
 }
 
+pub fn interruptRequested(_: *const ReplayBus) bool {
+    return false;
+}
+
 fn next(bus: *ReplayBus, actual: Cycle) u32 {
     defer bus.position += 1;
     bus.last_cycle_was_internal = false;

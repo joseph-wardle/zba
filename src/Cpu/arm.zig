@@ -602,6 +602,7 @@ fn aboutToExecute(opcode: u32, address: u32) Cpu {
     var cpu: Cpu = .{
         .registers = .power_on,
         .decoded = opcode,
+        .decoded_is_interruptible = true,
         .fetched = ~(address +% 4),
         .next_fetch = .sequential,
     };

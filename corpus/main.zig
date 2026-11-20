@@ -113,6 +113,7 @@ fn runFile(writer: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
         var bus: ReplayBus = .{ .script = case.script() };
         cpu.step(&bus);
         if (bus.last_cycle_was_internal) cpu.next_fetch = .nonsequential;
+        cpu.decoded_is_interruptible = false;
 
         const divergence = bus.divergence();
         if (divergence == null and std.meta.eql(case.final(), cpu)) continue;
@@ -189,6 +190,7 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     var cpu: Cpu = .{
         .registers = .power_on,
         .decoded = word(state, decoded_at),
+        .decoded_is_interruptible = false,
         .fetched = word(state, fetched_at),
         .next_fetch = ReplayBus.accessFromBits(word(state, next_fetch_at)),
     };
