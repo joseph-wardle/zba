@@ -14,6 +14,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .multiply_long => |instruction| multiplyLong(cpu, bus, instruction),
         .single_transfer => |instruction| singleTransfer(cpu, bus, instruction),
         .halfword_transfer => |instruction| halfwordTransfer(cpu, bus, instruction),
+        .swap => |instruction| swap(cpu, bus, instruction),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
@@ -25,6 +26,7 @@ const Instruction = union(enum) {
     multiply_long: MultiplyLong,
     single_transfer: SingleTransfer,
     halfword_transfer: HalfwordTransfer,
+    swap: Swap,
     not_implemented,
 };
 
@@ -33,6 +35,7 @@ fn decode(opcode: u32) Instruction {
         0b000, 0b001 => {
             if (opcode & 0x0FC0_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
             if (opcode & 0x0F80_00F0 == 0x0080_0090) return .{ .multiply_long = @fromBackingInt(opcode) };
+            if (opcode & 0x0FB0_00F0 == 0x0100_0090) return .{ .swap = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
@@ -357,6 +360,38 @@ fn signExtended(byte: u8) u32 {
     return @bitCast(@as(i32, @as(i8, @bitCast(byte))));
 }
 
+const Swap = packed struct(u32) {
+    source: u4,
+    format_low: u8,
+    destination: u4,
+    base: u4,
+    format_middle: u2,
+    byte: bool,
+    format: u5,
+    condition: Condition,
+};
+
+fn swap(cpu: *Cpu, bus: anytype, instruction: Swap) void {
+    const address = readAfterFirstCycle(cpu, instruction.base);
+    const source = readAfterFirstCycle(cpu, instruction.source);
+
+    bus.lock();
+    const value = if (instruction.byte)
+        bus.read(u8, address, .nonsequential)
+    else
+        arithmetic.wordAsLoaded(address, bus.read(u32, address, .nonsequential));
+    if (instruction.byte) {
+        bus.write(u8, address, .nonsequential, @truncate(source));
+    } else {
+        bus.write(u32, address, .nonsequential, source);
+    }
+    bus.unlock();
+    bus.internal();
+
+    cpu.registers.write(instruction.destination, value);
+    if (instruction.destination == 15) cpu.jump(bus, value);
+}
+
 const Branch = packed struct(u32) {
     offset: i24,
     link: bool,
@@ -500,6 +535,7 @@ const InstructionClass = std.meta.Tag(Instruction);
 const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
     .{ "000000xx 1001", .multiply },
     .{ "00001xxx 1001", .multiply_long },
+    .{ "00010x00 1001", .swap },
     .{ "000xxxxx 1011", .halfword_transfer },
     .{ "000xxxx1 11x1", .halfword_transfer },
     .{ "000xxxxx 1xx1", .not_implemented },
@@ -1997,6 +2033,130 @@ test "a halfword load into r15 that also writes back into r15 refills the pipeli
     try expectEqualSlices(RecordingBus.Cycle, &.{
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
         .{ .read = .{ .address = 0x10C, .width = 16, .access = .nonsequential } },
+        .internal,
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
+}
+
+const swp_r0_r2_at_r1: u32 = 0xE101_0092;
+const swp_r0_r0_at_r1: u32 = 0xE101_0090;
+const swpb_r0_r2_at_r1: u32 = 0xE141_0092;
+
+// ARM DDI 0029G, Table 6-14.
+test "a swap follows its fetch with a locked nonsequential read and write, then an internal cycle" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .lock,
+        .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential, .value = 0x8765_4321 } },
+        .unlock,
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x0300_0000, cpu.registers.read(1));
+    try expectEqual(0x8765_4321, cpu.registers.read(2));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029E, 4.12.
+test "a swap whose source and destination are one register writes its old value and leaves the value read in it" {
+    var cpu = aboutToExecute(swp_r0_r0_at_r1, 0x100);
+    cpu.registers.write(0, 0x8765_4321);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqual(0x8765_4321, bus.recorded()[3].write.value);
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.12.1.
+test "a byte swap reads and writes eight bits, and fills the rest of the destination with zeros" {
+    var cpu = aboutToExecute(swpb_r0_r2_at_r1, 0x100);
+    cpu.registers.write(0, 0xFFFF_FFFF);
+    cpu.registers.write(1, 0x0300_0001);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x80 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .read = .{ .address = 0x0300_0001, .width = 8, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0001, .width = 8, .access = .nonsequential, .value = 0x21 } },
+    }, bus.recorded()[2..4]);
+    try expectEqual(0x80, cpu.registers.read(0));
+}
+
+// ARM DDI 0029E, 4.12.1.
+test "a word swap at an unaligned address rotates the word it reads and writes the source as it is" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0001);
+    cpu.registers.write(2, 0x8765_4321);
+
+    var bus: RecordingBus = .{ .read_data = 0x4433_2211 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .read = .{ .address = 0x0300_0001, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0001, .width = 32, .access = .nonsequential, .value = 0x8765_4321 } },
+    }, bus.recorded()[2..4]);
+    try expectEqual(0x1144_3322, cpu.registers.read(0));
+}
+
+const swp_r0_r2_at_r1_with_bits_11_to_8_set: u32 = 0xE101_0F92;
+
+test "a swap ignores bits 11 to 8" {
+    var cpu = aboutToExecute(swp_r0_r2_at_r1_with_bits_11_to_8_set, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x1234_5678 };
+    cpu.step(&bus);
+
+    try expectEqual(0x0300_0000, bus.recorded()[2].read.address);
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+}
+
+const swp_r0_r2_at_pc: u32 = 0xE10F_0092;
+const swp_r0_pc_at_r1: u32 = 0xE101_009F;
+const swp_pc_r2_at_r1: u32 = 0xE101_F092;
+
+test "r15 as the base or the source of a swap reads as the instruction's address plus 12" {
+    var cpu = aboutToExecute(swp_r0_r2_at_pc, 0x100);
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+    try expectEqual(0x10C, bus.recorded()[2].read.address);
+    try expectEqual(0x10C, bus.recorded()[3].write.address);
+
+    cpu = aboutToExecute(swp_r0_pc_at_r1, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+    try expectEqual(0x10C, bus.recorded()[3].write.value);
+}
+
+test "a swap whose destination is r15 refills the pipeline from the value read after the internal cycle" {
+    var cpu = aboutToExecute(swp_pc_r2_at_r1, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = 0x200 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .lock,
+        .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential, .value = 0 } },
+        .unlock,
         .internal,
         .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
         .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },

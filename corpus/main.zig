@@ -12,7 +12,6 @@ const skipped = [_][]const u8{
     "arm_msr_reg",
     "arm_stc_ldc",
     "arm_swi",
-    "arm_swp",
     "thumb_add_cmp_mov_hi",
     "thumb_add_sp_or_pc",
     "thumb_add_sub",

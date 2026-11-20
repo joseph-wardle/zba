@@ -57,6 +57,10 @@ pub fn write(bus: *ReplayBus, comptime Data: type, address: u32, access: Cpu.Acc
     _ = bus.next(.{ .kind = .write, .width = @sizeOf(Data), .address = address, .access = access, .written = value });
 }
 
+pub fn lock(_: *ReplayBus) void {}
+
+pub fn unlock(_: *ReplayBus) void {}
+
 pub fn internal(bus: *ReplayBus) void {
     bus.last_cycle_was_internal = true;
 }
