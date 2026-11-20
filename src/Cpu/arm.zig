@@ -1610,6 +1610,7 @@ test "a word store to an unaligned address writes the word as it is at that addr
 }
 
 const ldr_r0_at_pc_plus_4: u32 = 0xE59F_0004;
+const str_r0_at_pc_plus_4: u32 = 0xE58F_0004;
 const str_pc_at_r1_plus_4: u32 = 0xE581_F004;
 const ldr_r0_at_r1_plus_pc: u32 = 0xE791_000F;
 
@@ -1621,6 +1622,13 @@ test "r15 as the base of a transfer reads as the instruction's address plus 8" {
     cpu.step(&bus);
 
     try expectEqual(0x10C, bus.recorded()[1].read.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+
+    cpu = aboutToExecute(str_r0_at_pc_plus_4, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.address);
     try expectEqual(0x108, cpu.registers.read(15));
 }
 
@@ -1919,6 +1927,7 @@ test "a halfword store to an odd address writes the halfword as it is at that ad
 }
 
 const ldrh_r0_at_pc_plus_4: u32 = 0xE1DF_00B4;
+const strh_r0_at_pc_plus_4: u32 = 0xE1CF_00B4;
 const strh_pc_at_r1_plus_4: u32 = 0xE1C1_F0B4;
 const ldrh_r0_at_r1_plus_pc: u32 = 0xE191_00BF;
 
@@ -1930,6 +1939,13 @@ test "r15 as the base of a halfword transfer reads as the instruction's address 
     cpu.step(&bus);
 
     try expectEqual(0x10C, bus.recorded()[1].read.address);
+    try expectEqual(0x108, cpu.registers.read(15));
+
+    cpu = aboutToExecute(strh_r0_at_pc_plus_4, 0x100);
+    bus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x10C, bus.recorded()[1].write.address);
     try expectEqual(0x108, cpu.registers.read(15));
 }
 
