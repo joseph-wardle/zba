@@ -183,7 +183,8 @@ fn aluOperation(cpu: *Cpu, bus: anytype, instruction: AluOperation) void {
         .compare_negative => result = arithmetic.add(first, second, false),
         .bitwise_or => result.value = first | second,
         .multiply => {
-            const product = arithmetic.multiply(second, first, 0);
+            const multiplier = first;
+            const product = arithmetic.multiply(second, multiplier, 0);
             for (0..product.cycles) |_| bus.internal();
             result.value = product.value;
             result.carry = product.carry;
@@ -359,8 +360,8 @@ test "every encoding decodes to the first class whose pattern selects it, or to 
     }
 }
 
-fn flagsOf(cpu: Cpu) u4 {
-    return @intCast(@backingInt(cpu.registers.cpsr) >> 28);
+fn flagsOf(status: ProgramStatus) u4 {
+    return @intCast(@backingInt(status) >> 28);
 }
 
 const lsl_r0_r2_0: u16 = 0x0010;
@@ -404,7 +405,7 @@ test "each shift by an encoded amount sets negative, zero and carry from its res
         cpu.step(&bus);
 
         try expectEqual(row.r0, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -415,7 +416,7 @@ test "a shift by an immediate leaves the overflow flag as it was" {
     var bus: RecordingBus = .{};
     cpu.step(&bus);
 
-    try expectEqual(0b0101, flagsOf(cpu));
+    try expectEqual(0b0101, flagsOf(cpu.registers.cpsr));
 }
 
 const add_r0_r1_r2: u16 = 0x1888;
@@ -424,27 +425,27 @@ const add_r0_r1_2: u16 = 0x1C88;
 const sub_r0_r1_2: u16 = 0x1E88;
 
 // ARM DDI 0029E, 5.2.
-test "each add or subtract combines r1 with r2 or a three-bit immediate into r0 and all four flags" {
-    for ([_]struct { opcode: u16, r1: u32, r2: u32, r0: u32, nzcv: u4 }{
-        .{ .opcode = add_r0_r1_r2, .r1 = 5, .r2 = 3, .r0 = 8, .nzcv = 0b0000 },
-        .{ .opcode = add_r0_r1_r2, .r1 = 0x7FFF_FFFF, .r2 = 1, .r0 = 0x8000_0000, .nzcv = 0b1001 },
-        .{ .opcode = add_r0_r1_r2, .r1 = 0xFFFF_FFFF, .r2 = 1, .r0 = 0, .nzcv = 0b0110 },
-        .{ .opcode = sub_r0_r1_r2, .r1 = 5, .r2 = 3, .r0 = 2, .nzcv = 0b0010 },
-        .{ .opcode = sub_r0_r1_r2, .r1 = 3, .r2 = 5, .r0 = 0xFFFF_FFFE, .nzcv = 0b1000 },
-        .{ .opcode = sub_r0_r1_r2, .r1 = 0x8000_0000, .r2 = 1, .r0 = 0x7FFF_FFFF, .nzcv = 0b0011 },
-        .{ .opcode = add_r0_r1_2, .r1 = 5, .r2 = 0x100, .r0 = 7, .nzcv = 0b0000 },
-        .{ .opcode = sub_r0_r1_2, .r1 = 5, .r2 = 0x100, .r0 = 3, .nzcv = 0b0010 },
+test "each add or subtract combines r1 with r2 or a three-bit immediate into r0 and all four flags, taking no carry in" {
+    for ([_]struct { opcode: u16, carry_in: bool, r1: u32, r2: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = add_r0_r1_r2, .carry_in = true, .r1 = 5, .r2 = 3, .r0 = 8, .nzcv = 0b0000 },
+        .{ .opcode = add_r0_r1_r2, .carry_in = true, .r1 = 0x7FFF_FFFF, .r2 = 1, .r0 = 0x8000_0000, .nzcv = 0b1001 },
+        .{ .opcode = add_r0_r1_r2, .carry_in = true, .r1 = 0xFFFF_FFFF, .r2 = 1, .r0 = 0, .nzcv = 0b0110 },
+        .{ .opcode = sub_r0_r1_r2, .carry_in = false, .r1 = 5, .r2 = 3, .r0 = 2, .nzcv = 0b0010 },
+        .{ .opcode = sub_r0_r1_r2, .carry_in = false, .r1 = 3, .r2 = 5, .r0 = 0xFFFF_FFFE, .nzcv = 0b1000 },
+        .{ .opcode = sub_r0_r1_r2, .carry_in = false, .r1 = 0x8000_0000, .r2 = 1, .r0 = 0x7FFF_FFFF, .nzcv = 0b0011 },
+        .{ .opcode = add_r0_r1_2, .carry_in = true, .r1 = 5, .r2 = 0x100, .r0 = 7, .nzcv = 0b0000 },
+        .{ .opcode = sub_r0_r1_2, .carry_in = false, .r1 = 5, .r2 = 0x100, .r0 = 3, .nzcv = 0b0010 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(1, row.r1);
         cpu.registers.write(2, row.r2);
-        cpu.registers.cpsr.carry = true;
+        cpu.registers.cpsr.carry = row.carry_in;
 
         var bus: RecordingBus = .{};
         cpu.step(&bus);
 
         try expectEqual(row.r0, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -455,27 +456,27 @@ const add_r0_5: u16 = 0x3005;
 const sub_r0_5: u16 = 0x3805;
 
 // ARM DDI 0029E, 5.3.
-test "each operation combines r0 with an eight-bit immediate into r0 and the flags, a move leaving carry and overflow alone" {
-    for ([_]struct { opcode: u16, r0_before: u32, r0: u32, nzcv: u4 }{
-        .{ .opcode = mov_r0_255, .r0_before = 9, .r0 = 0xFF, .nzcv = 0b0011 },
-        .{ .opcode = mov_r0_0, .r0_before = 9, .r0 = 0, .nzcv = 0b0111 },
-        .{ .opcode = cmp_r0_5, .r0_before = 5, .r0 = 5, .nzcv = 0b0110 },
-        .{ .opcode = cmp_r0_5, .r0_before = 3, .r0 = 3, .nzcv = 0b1000 },
-        .{ .opcode = add_r0_5, .r0_before = 3, .r0 = 8, .nzcv = 0b0000 },
-        .{ .opcode = add_r0_5, .r0_before = 0xFFFF_FFFB, .r0 = 0, .nzcv = 0b0110 },
-        .{ .opcode = sub_r0_5, .r0_before = 8, .r0 = 3, .nzcv = 0b0010 },
-        .{ .opcode = sub_r0_5, .r0_before = 0x8000_0000, .r0 = 0x7FFF_FFFB, .nzcv = 0b0011 },
+test "each operation combines r0 with an eight-bit immediate and no carry in, a compare leaving r0 and a move leaving carry and overflow" {
+    for ([_]struct { opcode: u16, carry_in: bool, r0_before: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = mov_r0_255, .carry_in = true, .r0_before = 9, .r0 = 0xFF, .nzcv = 0b0011 },
+        .{ .opcode = mov_r0_0, .carry_in = true, .r0_before = 9, .r0 = 0, .nzcv = 0b0111 },
+        .{ .opcode = cmp_r0_5, .carry_in = false, .r0_before = 5, .r0 = 5, .nzcv = 0b0110 },
+        .{ .opcode = cmp_r0_5, .carry_in = false, .r0_before = 3, .r0 = 3, .nzcv = 0b1000 },
+        .{ .opcode = add_r0_5, .carry_in = true, .r0_before = 3, .r0 = 8, .nzcv = 0b0000 },
+        .{ .opcode = add_r0_5, .carry_in = true, .r0_before = 0xFFFF_FFFB, .r0 = 0, .nzcv = 0b0110 },
+        .{ .opcode = sub_r0_5, .carry_in = false, .r0_before = 8, .r0 = 3, .nzcv = 0b0010 },
+        .{ .opcode = sub_r0_5, .carry_in = false, .r0_before = 0x8000_0000, .r0 = 0x7FFF_FFFB, .nzcv = 0b0011 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(0, row.r0_before);
-        cpu.registers.cpsr.carry = true;
+        cpu.registers.cpsr.carry = row.carry_in;
         cpu.registers.cpsr.overflow = true;
 
         var bus: RecordingBus = .{};
         cpu.step(&bus);
 
         try expectEqual(row.r0, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -510,7 +511,7 @@ test "each ALU operation combines r0 = 5 and r1 = 3 into its documented result a
         .{ .opcode = sbc_r0_r1, .carry_in = true, .r0 = 2, .nzcv = 0b0010 },
         .{ .opcode = ror_r0_r1, .carry_in = false, .r0 = 0xA000_0000, .nzcv = 0b1011 },
         .{ .opcode = tst_r0_r1, .carry_in = true, .r0 = 5, .nzcv = 0b0011 },
-        .{ .opcode = neg_r0_r1, .carry_in = true, .r0 = 0xFFFF_FFFD, .nzcv = 0b1000 },
+        .{ .opcode = neg_r0_r1, .carry_in = false, .r0 = 0xFFFF_FFFD, .nzcv = 0b1000 },
         .{ .opcode = cmp_r0_r1, .carry_in = false, .r0 = 5, .nzcv = 0b0010 },
         .{ .opcode = cmn_r0_r1, .carry_in = true, .r0 = 5, .nzcv = 0b0000 },
         .{ .opcode = orr_r0_r1, .carry_in = false, .r0 = 7, .nzcv = 0b0001 },
@@ -528,7 +529,24 @@ test "each ALU operation combines r0 = 5 and r1 = 3 into its documented result a
         cpu.step(&bus);
 
         try expectEqual(row.r0, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
+    }
+}
+
+// ARM DDI 0029G, Table 6-4.
+test "an ALU operation that neither shifts nor multiplies takes one sequential fetch" {
+    for ([_]u16{
+        and_r0_r1, eor_r0_r1, adc_r0_r1, sbc_r0_r1, tst_r0_r1, neg_r0_r1,
+        cmp_r0_r1, cmn_r0_r1, orr_r0_r1, bic_r0_r1, mvn_r0_r1,
+    }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        }, bus.recorded());
     }
 }
 
@@ -586,7 +604,7 @@ test "an ALU compare or compare negative takes no carry in" {
         var bus: RecordingBus = .{};
         cpu.step(&bus);
 
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -628,7 +646,7 @@ test "an ALU multiply takes its carry from the multiplier array, with the destin
         cpu.step(&bus);
 
         try expectEqual(0x8000_0000, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -641,7 +659,7 @@ const mov_r0_r9: u16 = 0x4648;
 const mov_r8_r1: u16 = 0x4688;
 
 // ARM DDI 0029E, 5.5.
-test "each high register operation combines a low and a high register, only a compare setting the flags" {
+test "each high register operation combines two registers of which at least one is high, only a compare setting the flags" {
     for ([_]struct { opcode: u16, r0: u32, r8: u32, nzcv: u4 }{
         .{ .opcode = add_r0_r9, .r0 = 0x35, .r8 = 0x50, .nzcv = 0b0011 },
         .{ .opcode = add_r8_r1, .r0 = 0x05, .r8 = 0x53, .nzcv = 0b0011 },
@@ -662,9 +680,10 @@ test "each high register operation combines a low and a high register, only a co
         var bus: RecordingBus = .{};
         cpu.step(&bus);
 
+        try expectEqual(1, bus.recorded().len);
         try expectEqual(row.r0, cpu.registers.read(0));
         try expectEqual(row.r8, cpu.registers.read(8));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -674,19 +693,21 @@ const mov_r0_r1_as_high_register_operation: u16 = 0x4608;
 
 test "with both high bits clear, a high register operation combines two low registers" {
     for ([_]struct { opcode: u16, r0: u32, nzcv: u4 }{
-        .{ .opcode = add_r0_r1_as_high_register_operation, .r0 = 8, .nzcv = 0b0000 },
+        .{ .opcode = add_r0_r1_as_high_register_operation, .r0 = 8, .nzcv = 0b0011 },
         .{ .opcode = cmp_r0_r1_as_high_register_operation, .r0 = 5, .nzcv = 0b0010 },
-        .{ .opcode = mov_r0_r1_as_high_register_operation, .r0 = 3, .nzcv = 0b0000 },
+        .{ .opcode = mov_r0_r1_as_high_register_operation, .r0 = 3, .nzcv = 0b0011 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(0, 5);
         cpu.registers.write(1, 3);
+        cpu.registers.cpsr.carry = true;
+        cpu.registers.cpsr.overflow = true;
 
         var bus: RecordingBus = .{};
         cpu.step(&bus);
 
         try expectEqual(row.r0, cpu.registers.read(0));
-        try expectEqual(row.nzcv, flagsOf(cpu));
+        try expectEqual(row.nzcv, flagsOf(cpu.registers.cpsr));
     }
 }
 
@@ -841,7 +862,7 @@ test "a load address adds its offset in words to the current mode's r13, or to r
         .{ .opcode = add_r0_sp_0x3fc, .address = 0x100, .r0 = 0x0300_82FE },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, row.address);
-        cpu.registers.cpsr.mode = .irq;
+        cpu.registers.cpsr = .fromWord(0xF000_0032);
         cpu.registers.write(13, 0x0300_7F02);
         const cpsr_before = cpu.registers.cpsr;
 
@@ -867,7 +888,7 @@ test "a stack pointer adjustment adds or subtracts its offset in words on the cu
         .{ .opcode = sub_sp_0x1fc, .r13_before = 0x0000_0100, .r13 = 0xFFFF_FF04 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
-        cpu.registers.cpsr.mode = .irq;
+        cpu.registers.cpsr = .fromWord(0xF000_0032);
         cpu.registers.write(13, row.r13_before);
         const cpsr_before = cpu.registers.cpsr;
 
