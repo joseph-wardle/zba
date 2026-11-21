@@ -3,11 +3,6 @@ const Cpu = @import("Cpu");
 const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
-    "thumb_add_cmp_mov_hi",
-    "thumb_add_sp_or_pc",
-    "thumb_add_sub",
-    "thumb_add_sub_sp",
-    "thumb_data_proc",
     "thumb_ldm_stm",
     "thumb_ldr_pc_rel",
     "thumb_ldr_str_imm_offset",
@@ -18,8 +13,6 @@ const skipped = [_][]const u8{
     "thumb_ldrh_strh_reg_offset",
     "thumb_ldrsb_strb_reg_offset",
     "thumb_ldrsh_ldrsb_reg_offset",
-    "thumb_lsl_lsr_asr",
-    "thumb_mov_cmp_add_sub",
     "thumb_push_pop",
     "thumb_swi",
     "thumb_undefined_bcc",
