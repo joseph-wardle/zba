@@ -6,6 +6,7 @@ const Condition = @import("condition.zig").Condition;
 pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
     switch (decode(opcode)) {
         .shift_by_immediate => |instruction| shiftByImmediate(cpu, instruction),
+        .add_subtract => |instruction| addSubtract(cpu, instruction),
         .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
@@ -17,6 +18,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
 
 const Instruction = union(enum) {
     shift_by_immediate: ShiftByImmediate,
+    add_subtract: AddSubtract,
     branch_exchange: BranchExchange,
     conditional_branch: ConditionalBranch,
     branch: Branch,
@@ -28,6 +30,7 @@ const Instruction = union(enum) {
 fn decode(opcode: u16) Instruction {
     switch (@as(u5, @truncate(opcode >> 11))) {
         0b00000, 0b00001, 0b00010 => return .{ .shift_by_immediate = @fromBackingInt(opcode) },
+        0b00011 => return .{ .add_subtract = @fromBackingInt(opcode) },
         0b01000 => {
             if (opcode & 0xFF00 == 0x4700) return .{ .branch_exchange = @fromBackingInt(opcode) };
             return .not_implemented;
@@ -68,6 +71,24 @@ fn writeConditionFlags(cpu: *Cpu, result: arithmetic.Sum) void {
     cpu.registers.cpsr.zero = result.value == 0;
     cpu.registers.cpsr.carry = result.carry;
     cpu.registers.cpsr.overflow = result.overflow;
+}
+
+const AddSubtract = packed struct(u16) {
+    destination: u3,
+    first_operand: u3,
+    operand: u3,
+    subtract: bool,
+    immediate: bool,
+    format: u5,
+};
+
+// ARM DDI 0029E, 5.2.
+fn addSubtract(cpu: *Cpu, instruction: AddSubtract) void {
+    const first = cpu.registers.read(instruction.first_operand);
+    const second: u32 = if (instruction.immediate) instruction.operand else cpu.registers.read(instruction.operand);
+    const sum = if (instruction.subtract) arithmetic.add(first, ~second, true) else arithmetic.add(first, second, false);
+    writeConditionFlags(cpu, sum);
+    cpu.registers.write(instruction.destination, sum.value);
 }
 
 const BranchExchange = packed struct(u16) {
@@ -149,7 +170,7 @@ fn aboutToExecute(opcode: u16, address: u32) Cpu {
 const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
-    .{ "00011xxx", .not_implemented },
+    .{ "00011xxx", .add_subtract },
     .{ "000xxxxx", .shift_by_immediate },
     .{ "01000111", .branch_exchange },
     .{ "1101111x", .not_implemented },
@@ -237,6 +258,36 @@ test "a shift by an immediate leaves the overflow flag as it was" {
     cpu.step(&bus);
 
     try expectEqual(0b0101, flagsOf(cpu));
+}
+
+const add_r0_r1_r2: u16 = 0x1888;
+const sub_r0_r1_r2: u16 = 0x1A88;
+const add_r0_r1_2: u16 = 0x1C88;
+const sub_r0_r1_2: u16 = 0x1E88;
+
+// ARM DDI 0029E, 5.2.
+test "each add or subtract combines r1 with r2 or a three-bit immediate into r0 and all four flags" {
+    for ([_]struct { opcode: u16, r1: u32, r2: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = add_r0_r1_r2, .r1 = 5, .r2 = 3, .r0 = 8, .nzcv = 0b0000 },
+        .{ .opcode = add_r0_r1_r2, .r1 = 0x7FFF_FFFF, .r2 = 1, .r0 = 0x8000_0000, .nzcv = 0b1001 },
+        .{ .opcode = add_r0_r1_r2, .r1 = 0xFFFF_FFFF, .r2 = 1, .r0 = 0, .nzcv = 0b0110 },
+        .{ .opcode = sub_r0_r1_r2, .r1 = 5, .r2 = 3, .r0 = 2, .nzcv = 0b0010 },
+        .{ .opcode = sub_r0_r1_r2, .r1 = 3, .r2 = 5, .r0 = 0xFFFF_FFFE, .nzcv = 0b1000 },
+        .{ .opcode = sub_r0_r1_r2, .r1 = 0x8000_0000, .r2 = 1, .r0 = 0x7FFF_FFFF, .nzcv = 0b0011 },
+        .{ .opcode = add_r0_r1_2, .r1 = 5, .r2 = 0x100, .r0 = 7, .nzcv = 0b0000 },
+        .{ .opcode = sub_r0_r1_2, .r1 = 5, .r2 = 0x100, .r0 = 3, .nzcv = 0b0010 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, row.r1);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.cpsr.carry = true;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.nzcv, flagsOf(cpu));
+    }
 }
 
 const bx_r0: u16 = 0x4700;
