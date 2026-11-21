@@ -176,7 +176,6 @@ const cpsr_at = 31;
 const decoded_at = 37;
 const fetched_at = 38;
 const next_fetch_at = 39;
-const corpus_r15_lead = 4;
 
 const exception_banks = .{
     .{ .mode = .fiq, .first_register = 8, .registers_at = 16, .spsr_at = 32 },
@@ -196,7 +195,6 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     };
 
     for (0..15) |number| cpu.registers.writeIn(.user, @intCast(number), word(state, number));
-    cpu.registers.writeIn(.user, 15, word(state, 15) -% corpus_r15_lead);
 
     inline for (exception_banks) |bank| {
         cpu.registers.cpsr.mode = bank.mode;
@@ -207,7 +205,12 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     }
 
     cpu.registers.cpsr = .fromWord(word(state, cpsr_at));
+    cpu.registers.write(15, word(state, 15) -% corpusR15Lead(&cpu));
     return cpu;
+}
+
+fn corpusR15Lead(cpu: *const Cpu) u32 {
+    return if (cpu.registers.cpsr.thumb) 2 else 4;
 }
 
 fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !void {
@@ -215,7 +218,7 @@ fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !vo
         const number: u4 = @intCast(index);
         try writeWordDifference(writer, "r{d} (user)", .{number}, expected.registers.readIn(.user, number), actual.registers.readIn(.user, number));
     }
-    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.readIn(.user, 15) +% corpus_r15_lead, actual.registers.readIn(.user, 15) +% corpus_r15_lead);
+    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.read(15) +% corpusR15Lead(&expected), actual.registers.read(15) +% corpusR15Lead(&actual));
 
     var expected_registers = expected.registers;
     var actual_registers = actual.registers;
@@ -270,6 +273,14 @@ test "identical states have no differences" {
     try writeStateDifferences(&writer, cpuFromState(&state), cpuFromState(&state));
 
     try expectEqualStrings("", writer.buffered());
+}
+
+test "r15 is loaded four behind the corpus value in ARM state and two behind in Thumb state" {
+    const arm_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x10 } });
+    const thumb_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x30 } });
+
+    try std.testing.expectEqual(0x104, cpuFromState(&arm_state).registers.read(15));
+    try std.testing.expectEqual(0x106, cpuFromState(&thumb_state).registers.read(15));
 }
 
 test "a differing register is reported by its number and the mode that owns it" {

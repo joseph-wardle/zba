@@ -177,7 +177,7 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
         cpu.registers.cpsr.zero = result.value == 0;
         cpu.registers.cpsr.carry = result.carry;
         cpu.registers.cpsr.overflow = result.overflow;
-        if (instruction.destination == 15) cpu.registers.cpsr = cpu.registers.readSpsr();
+        if (instruction.destination == 15) cpu.writeStatusKeepingPipeline(cpu.registers.readSpsr());
     }
 
     if (instruction.operation.discardsResult()) return;
@@ -540,7 +540,7 @@ fn writeStatus(cpu: *Cpu, instruction: WriteStatus) void {
             // ARM DDI 0029E, 4.6.1.
             if (cpu.registers.cpsr.mode == .user) written_bits &= 0xFF00_0000;
             const kept = @backingInt(cpu.registers.cpsr) & ~written_bits;
-            cpu.registers.cpsr = .fromWord(kept | (source & written_bits));
+            cpu.writeStatusKeepingPipeline(.fromWord(kept | (source & written_bits)));
         },
         .spsr => {
             const kept = @backingInt(cpu.registers.readSpsr()) & ~written_bits;
@@ -1112,6 +1112,21 @@ test "a test operation with destination r15 makes the SPSR the CPSR without refi
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x108, cpu.registers.read(15));
+}
+
+test "a test operation with destination r15 that sets the T bit refills nothing and leaves r15 a halfword past the last fetch" {
+    var cpu = aboutToExecute(teqp_r1_r2, 0x100);
+    cpu.registers.cpsr.mode = .supervisor;
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x0000_0030), cpu.registers.cpsr);
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x10A, cpu.registers.read(15));
 }
 
 const mul_r0_r1_r2: u32 = 0xE000_0291;
@@ -3170,7 +3185,7 @@ test "a status register write from r15 writes the instruction's address plus 8" 
     try expectEqual(0x9000_0010, @backingInt(cpu.registers.cpsr));
 }
 
-test "a write that sets the CPSR T bit sets it without refilling the pipeline" {
+test "a write that sets the CPSR T bit refills nothing and leaves r15 a halfword past the last fetch" {
     var cpu = aboutToExecute(msr_cpsr_all_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x0000_001F);
     cpu.registers.write(0, 0x0000_003F);
@@ -3180,6 +3195,6 @@ test "a write that sets the CPSR T bit sets it without refilling the pipeline" {
 
     try expectEqual(true, cpu.registers.cpsr.thumb);
     try expectEqual(1, bus.recorded().len);
-    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(0x10A, cpu.registers.read(15));
     try expectEqual(~@as(u32, 0x104), cpu.decoded);
 }

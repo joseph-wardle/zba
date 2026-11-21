@@ -57,6 +57,12 @@ pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
 }
 
+pub fn writeStatusKeepingPipeline(cpu: *Cpu, status: Registers.ProgramStatus) void {
+    const enters_thumb = status.thumb and !cpu.registers.cpsr.thumb;
+    cpu.registers.cpsr = status;
+    if (enters_thumb) cpu.registers.write(15, cpu.registers.read(15) +% 2);
+}
+
 pub const Exception = enum { undefined_instruction, software_interrupt, interrupt };
 
 // ARM DDI 0029G, 2.8.2 and Table 2-3.
