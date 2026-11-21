@@ -59,14 +59,18 @@ pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
 
 pub const Exception = enum { undefined_instruction, software_interrupt, interrupt };
 
-// ARM DDI 0029G, 2.8.2.
+// ARM DDI 0029G, 2.8.2 and Table 2-3.
 pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
     const entry: struct { mode: Registers.ProgramStatus.Mode, vector: u32 } = switch (exception) {
         .undefined_instruction => .{ .mode = .undefined, .vector = 0x04 },
         .software_interrupt => .{ .mode = .supervisor, .vector = 0x08 },
         .interrupt => .{ .mode = .irq, .vector = 0x18 },
     };
-    const return_address = cpu.registers.read(15) -% 4;
+    const width = cpu.instructionWidth();
+    const return_address = switch (exception) {
+        .undefined_instruction, .software_interrupt => cpu.registers.read(15) -% width,
+        .interrupt => cpu.registers.read(15) -% 2 * width +% 4,
+    };
     const interrupted = cpu.registers.cpsr;
 
     cpu.registers.cpsr.mode = entry.mode;
@@ -240,6 +244,42 @@ test "an interrupt enters IRQ mode with IRQs disabled, keeping the unexecuted in
     try expectEqual(0x4, cpu.registers.read(14));
     try expectEqual(0x6FFF_FF13, @backingInt(cpu.registers.readSpsr()));
     try expectEqual(0, cpu.registers.readIn(.supervisor, 14));
+}
+
+fn inThumbStateWithIrqsEnabled(address: u32) Cpu {
+    var cpu = poweredOnWithIrqsEnabled();
+    cpu.registers.cpsr.thumb = true;
+    var bus: RecordingBus = .{};
+    cpu.jump(&bus, address);
+    return cpu;
+}
+
+// ARM DDI 0029G, Table 6-15.
+test "an interrupt in Thumb state fetches one more halfword, then refills the pipeline from address 0x18 with words" {
+    var cpu = inThumbStateWithIrqsEnabled(0x200);
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x204, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x18, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1C, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x1C, cpu.registers.read(15));
+}
+
+// ARM DDI 0029G, Table 2-3.
+test "an interrupt in Thumb state enters ARM state, keeping the unexecuted instruction's address plus 4 in r14 and the T bit in the SPSR" {
+    var cpu = inThumbStateWithIrqsEnabled(0x200);
+    cpu.registers.cpsr = .fromWord(0x6000_0030);
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqual(0x6000_0092, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x204, cpu.registers.read(14));
+    try expectEqual(0x6000_0030, @backingInt(cpu.registers.readSpsr()));
 }
 
 // ARM DDI 0029G, Table 2-3.
