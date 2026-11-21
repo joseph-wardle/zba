@@ -2,6 +2,7 @@ const std = @import("std");
 const Cpu = @This();
 const Registers = @import("Cpu/Registers.zig");
 const arm = @import("Cpu/arm.zig");
+const thumb = @import("Cpu/thumb.zig");
 
 registers: Registers,
 decoded: u32,
@@ -41,7 +42,7 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     if (take_interrupt) {
         cpu.enterException(bus, .interrupt);
     } else if (cpu.registers.cpsr.thumb) {
-        @panic("Thumb instructions are not implemented");
+        thumb.execute(cpu, bus, @truncate(opcode));
     } else {
         arm.execute(cpu, bus, opcode);
     }

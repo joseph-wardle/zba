@@ -11,7 +11,6 @@ const skipped = [_][]const u8{
     "thumb_bcc",
     "thumb_bl_blx_prefix",
     "thumb_bl_suffix",
-    "thumb_bx",
     "thumb_data_proc",
     "thumb_ldm_stm",
     "thumb_ldr_pc_rel",
