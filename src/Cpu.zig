@@ -175,7 +175,6 @@ test "the program counter wraps at the top of the address space" {
     try expectEqual(0, cpu.registers.read(15));
 }
 
-// ARM DDI 0029G, Table 6-2.
 test "a jump in Thumb state fills the pipeline with two halfword fetches" {
     var power_on_bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&power_on_bus);

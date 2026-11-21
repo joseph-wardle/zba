@@ -10,6 +10,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
 
     switch (decode(opcode)) {
         .branch => |instruction| branch(cpu, bus, instruction),
+        .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .data_processing => |instruction| dataProcessing(cpu, bus, instruction),
         .multiply => |instruction| multiply(cpu, bus, instruction),
         .multiply_long => |instruction| multiplyLong(cpu, bus, instruction),
@@ -27,6 +28,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
 
 const Instruction = union(enum) {
     branch: Branch,
+    branch_exchange: BranchExchange,
     data_processing: DataProcessing,
     multiply: Multiply,
     multiply_long: MultiplyLong,
@@ -50,6 +52,7 @@ fn decode(opcode: u32) Instruction {
             if (opcode & 0x0FB0_00F0 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_00F0 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
+            if (opcode & 0x0FF0_00F0 == 0x0120_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
@@ -490,6 +493,19 @@ fn branch(cpu: *Cpu, bus: anytype, opcode: Branch) void {
     cpu.jump(bus, pc +% @as(u32, @bitCast(@as(i32, opcode.offset) << 2)));
 }
 
+const BranchExchange = packed struct(u32) {
+    register: u4,
+    format: u24,
+    condition: Condition,
+};
+
+// ARM DDI 0029E, 4.3.
+fn branchExchange(cpu: *Cpu, bus: anytype, instruction: BranchExchange) void {
+    const target = cpu.registers.read(instruction.register);
+    cpu.registers.cpsr.thumb = target & 1 != 0;
+    cpu.jump(bus, target);
+}
+
 const ReadStatus = packed struct(u32) {
     format_low: u12,
     destination: u4,
@@ -616,6 +632,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00010x00 0000", .read_status },
     .{ "00010x10 0000", .write_status },
     .{ "00110x10 xxxx", .write_status },
+    .{ "00010010 0001", .branch_exchange },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
     .{ "011xxxxx xxx1", .undefined },
@@ -730,6 +747,55 @@ test "the link address and the pipeline refill wrap around the address space" {
     }, bus.recorded());
     try expectEqual(0xFFFF_FFFC, cpu.registers.read(14));
     try expectEqual(0, cpu.registers.read(15));
+}
+
+const bx_r0: u32 = 0xE12F_FF10;
+const bx_pc: u32 = 0xE12F_FF1F;
+
+// ARM DDI 0029G, Table 6-3.
+test "a branch and exchange to an odd address enters Thumb state and refills the pipeline with halfwords" {
+    var cpu = aboutToExecute(bx_r0, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_0093);
+    cpu.registers.write(0, 0x201);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x6000_00B3, @backingInt(cpu.registers.cpsr));
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x202, cpu.registers.read(15));
+    try expectEqual(0, cpu.registers.read(14));
+}
+
+test "a branch and exchange to an even address stays in ARM state, whatever bit 1 holds" {
+    var cpu = aboutToExecute(bx_r0, 0x100);
+    cpu.registers.write(0, 0x202);
+    const cpsr_before = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(cpsr_before, cpu.registers.cpsr);
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x206, cpu.registers.read(15));
+}
+
+test "a branch and exchange through r15 goes two instructions ahead" {
+    var cpu = aboutToExecute(bx_pc, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x108, bus.recorded()[1].fetch.address);
+    try expectEqual(false, cpu.registers.cpsr.thumb);
 }
 
 const adds_r0_r1_r2: u32 = 0xE091_0002;
