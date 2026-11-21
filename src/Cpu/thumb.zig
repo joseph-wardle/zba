@@ -7,6 +7,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
     switch (decode(opcode)) {
         .shift_by_immediate => |instruction| shiftByImmediate(cpu, instruction),
         .add_subtract => |instruction| addSubtract(cpu, instruction),
+        .immediate_operation => |instruction| immediateOperation(cpu, instruction),
         .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
@@ -19,6 +20,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
 const Instruction = union(enum) {
     shift_by_immediate: ShiftByImmediate,
     add_subtract: AddSubtract,
+    immediate_operation: ImmediateOperation,
     branch_exchange: BranchExchange,
     conditional_branch: ConditionalBranch,
     branch: Branch,
@@ -31,6 +33,7 @@ fn decode(opcode: u16) Instruction {
     switch (@as(u5, @truncate(opcode >> 11))) {
         0b00000, 0b00001, 0b00010 => return .{ .shift_by_immediate = @fromBackingInt(opcode) },
         0b00011 => return .{ .add_subtract = @fromBackingInt(opcode) },
+        0b00100, 0b00101, 0b00110, 0b00111 => return .{ .immediate_operation = @fromBackingInt(opcode) },
         0b01000 => {
             if (opcode & 0xFF00 == 0x4700) return .{ .branch_exchange = @fromBackingInt(opcode) };
             return .not_implemented;
@@ -89,6 +92,29 @@ fn addSubtract(cpu: *Cpu, instruction: AddSubtract) void {
     const sum = if (instruction.subtract) arithmetic.add(first, ~second, true) else arithmetic.add(first, second, false);
     writeConditionFlags(cpu, sum);
     cpu.registers.write(instruction.destination, sum.value);
+}
+
+const ImmediateOperation = packed struct(u16) {
+    operand: u8,
+    destination: u3,
+    operation: enum(u2) { move, compare, add, subtract },
+    format: u3,
+};
+
+// ARM DDI 0029E, 5.3.
+fn immediateOperation(cpu: *Cpu, instruction: ImmediateOperation) void {
+    const flags = cpu.registers.cpsr;
+    const first = cpu.registers.read(instruction.destination);
+    const second: u32 = instruction.operand;
+
+    const result: arithmetic.Sum = switch (instruction.operation) {
+        .move => .{ .value = second, .carry = flags.carry, .overflow = flags.overflow },
+        .compare, .subtract => arithmetic.add(first, ~second, true),
+        .add => arithmetic.add(first, second, false),
+    };
+
+    writeConditionFlags(cpu, result);
+    if (instruction.operation != .compare) cpu.registers.write(instruction.destination, result.value);
 }
 
 const BranchExchange = packed struct(u16) {
@@ -172,6 +198,7 @@ const InstructionClass = std.meta.Tag(Instruction);
 const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "00011xxx", .add_subtract },
     .{ "000xxxxx", .shift_by_immediate },
+    .{ "001xxxxx", .immediate_operation },
     .{ "01000111", .branch_exchange },
     .{ "1101111x", .not_implemented },
     .{ "1101xxxx", .conditional_branch },
@@ -281,6 +308,37 @@ test "each add or subtract combines r1 with r2 or a three-bit immediate into r0 
         cpu.registers.write(1, row.r1);
         cpu.registers.write(2, row.r2);
         cpu.registers.cpsr.carry = true;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.nzcv, flagsOf(cpu));
+    }
+}
+
+const mov_r0_0: u16 = 0x2000;
+const mov_r0_255: u16 = 0x20FF;
+const cmp_r0_5: u16 = 0x2805;
+const add_r0_5: u16 = 0x3005;
+const sub_r0_5: u16 = 0x3805;
+
+// ARM DDI 0029E, 5.3.
+test "each operation combines r0 with an eight-bit immediate into r0 and the flags, a move leaving carry and overflow alone" {
+    for ([_]struct { opcode: u16, r0_before: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = mov_r0_255, .r0_before = 9, .r0 = 0xFF, .nzcv = 0b0011 },
+        .{ .opcode = mov_r0_0, .r0_before = 9, .r0 = 0, .nzcv = 0b0111 },
+        .{ .opcode = cmp_r0_5, .r0_before = 5, .r0 = 5, .nzcv = 0b0110 },
+        .{ .opcode = cmp_r0_5, .r0_before = 3, .r0 = 3, .nzcv = 0b1000 },
+        .{ .opcode = add_r0_5, .r0_before = 3, .r0 = 8, .nzcv = 0b0000 },
+        .{ .opcode = add_r0_5, .r0_before = 0xFFFF_FFFB, .r0 = 0, .nzcv = 0b0110 },
+        .{ .opcode = sub_r0_5, .r0_before = 8, .r0 = 3, .nzcv = 0b0010 },
+        .{ .opcode = sub_r0_5, .r0_before = 0x8000_0000, .r0 = 0x7FFF_FFFB, .nzcv = 0b0011 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, row.r0_before);
+        cpu.registers.cpsr.carry = true;
+        cpu.registers.cpsr.overflow = true;
 
         var bus: RecordingBus = .{};
         cpu.step(&bus);
