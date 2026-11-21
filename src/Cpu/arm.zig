@@ -54,13 +54,13 @@ fn decode(opcode: u32) Instruction {
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
 
             const is_multiply_swap_or_halfword_transfer = !instruction.immediate and operand.by_register and operand.zero != 0;
-            const is_status_transfer_or_branch_exchange = instruction.operation.discardsResult() and !instruction.set_flags;
+            const is_compare_without_flags = instruction.operation.discardsResult() and !instruction.set_flags;
             if (is_multiply_swap_or_halfword_transfer) {
                 const transfer: HalfwordTransfer = @fromBackingInt(opcode);
                 const is_halfword_transfer = transfer.kind == .halfword or (transfer.load and transfer.kind != .multiply_or_swap);
                 return if (is_halfword_transfer) .{ .halfword_transfer = transfer } else .not_implemented;
             }
-            if (is_status_transfer_or_branch_exchange) return .not_implemented;
+            if (is_compare_without_flags) return .not_implemented;
             return .{ .data_processing = instruction };
         },
         0b010, 0b011 => {

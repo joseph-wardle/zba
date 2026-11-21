@@ -29,7 +29,7 @@ pub fn powerOn(bus: anytype) Cpu {
 }
 
 pub fn step(cpu: *Cpu, bus: anytype) void {
-    const interrupted = cpu.decoded_is_interruptible and bus.interruptRequested();
+    const take_interrupt = cpu.decoded_is_interruptible and bus.interruptRequested();
     const opcode = cpu.decoded;
     cpu.decoded = cpu.fetched;
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
@@ -38,7 +38,7 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     cpu.fetched = cpu.fetchOpcode(bus, fetch_address, cpu.next_fetch);
     cpu.next_fetch = .sequential;
 
-    if (interrupted) cpu.enterException(bus, .interrupt) else arm.execute(cpu, bus, opcode);
+    if (take_interrupt) cpu.enterException(bus, .interrupt) else arm.execute(cpu, bus, opcode);
 }
 
 pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
