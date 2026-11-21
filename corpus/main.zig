@@ -6,7 +6,6 @@ const skipped = [_][]const u8{
     "thumb_add_cmp_mov_hi",
     "thumb_add_sp_or_pc",
     "thumb_add_sub_sp",
-    "thumb_data_proc",
     "thumb_ldm_stm",
     "thumb_ldr_pc_rel",
     "thumb_ldr_str_imm_offset",
