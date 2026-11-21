@@ -11,6 +11,8 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .immediate_operation => |instruction| immediateOperation(cpu, instruction),
         .alu_operation => |instruction| aluOperation(cpu, bus, instruction),
         .high_register_operation => |instruction| highRegisterOperation(cpu, bus, instruction),
+        .load_address => |instruction| loadAddress(cpu, instruction),
+        .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
         .long_branch_prefix => |instruction| longBranchPrefix(cpu, instruction),
@@ -25,6 +27,8 @@ const Instruction = union(enum) {
     immediate_operation: ImmediateOperation,
     alu_operation: AluOperation,
     high_register_operation: HighRegisterOperation,
+    load_address: LoadAddress,
+    adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
     branch: Branch,
     long_branch_prefix: LongBranchPrefix,
@@ -40,6 +44,11 @@ fn decode(opcode: u16) Instruction {
         0b01000 => {
             if (opcode & 0x0400 == 0) return .{ .alu_operation = @fromBackingInt(opcode) };
             return .{ .high_register_operation = @fromBackingInt(opcode) };
+        },
+        0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
+        0b10110 => {
+            if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
+            return .not_implemented;
         },
         0b11010, 0b11011 => {
             const instruction: ConditionalBranch = @fromBackingInt(opcode);
@@ -221,6 +230,35 @@ fn highRegisterOperation(cpu: *Cpu, bus: anytype, instruction: HighRegisterOpera
     }
 }
 
+const LoadAddress = packed struct(u16) {
+    offset: u8,
+    destination: u3,
+    base: enum(u1) { program_counter, stack_pointer },
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.12.
+fn loadAddress(cpu: *Cpu, instruction: LoadAddress) void {
+    const base = switch (instruction.base) {
+        .program_counter => cpu.registers.read(15) & ~@as(u32, 2),
+        .stack_pointer => cpu.registers.read(13),
+    };
+    cpu.registers.write(instruction.destination, base +% (@as(u32, instruction.offset) << 2));
+}
+
+const AdjustStackPointer = packed struct(u16) {
+    offset: u7,
+    subtract: bool,
+    format: u8,
+};
+
+// ARM DDI 0029E, 5.13.
+fn adjustStackPointer(cpu: *Cpu, instruction: AdjustStackPointer) void {
+    const stack_pointer = cpu.registers.read(13);
+    const offset = @as(u32, instruction.offset) << 2;
+    cpu.registers.write(13, if (instruction.subtract) stack_pointer -% offset else stack_pointer +% offset);
+}
+
 const ConditionalBranch = packed struct(u16) {
     offset: i8,
     condition: Condition,
@@ -291,6 +329,8 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "001xxxxx", .immediate_operation },
     .{ "010000xx", .alu_operation },
     .{ "010001xx", .high_register_operation },
+    .{ "1010xxxx", .load_address },
+    .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
     .{ "1101xxxx", .conditional_branch },
     .{ "11100xxx", .branch },
@@ -762,6 +802,57 @@ test "a branch and exchange ignores bit 7 and bits 2 to 0" {
 
     try expectEqual(0x200, bus.recorded()[1].fetch.address);
     try expectEqual(0, cpu.registers.read(14));
+}
+
+const add_r0_pc_0x10: u16 = 0xA004;
+const add_r0_pc_0x3fc: u16 = 0xA0FF;
+const add_r0_sp_0x10: u16 = 0xA804;
+const add_r0_sp_0x3fc: u16 = 0xA8FF;
+
+// ARM DDI 0029E, 5.12.
+test "a load address adds its offset in words to r13, or to r15 with bit 1 clear, leaving the flags as they were" {
+    for ([_]struct { opcode: u16, address: u32, r0: u32 }{
+        .{ .opcode = add_r0_pc_0x10, .address = 0x100, .r0 = 0x114 },
+        .{ .opcode = add_r0_pc_0x10, .address = 0x102, .r0 = 0x114 },
+        .{ .opcode = add_r0_pc_0x3fc, .address = 0x100, .r0 = 0x500 },
+        .{ .opcode = add_r0_sp_0x10, .address = 0x100, .r0 = 0x0300_7F12 },
+        .{ .opcode = add_r0_sp_0x3fc, .address = 0x100, .r0 = 0x0300_82FE },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, row.address);
+        cpu.registers.write(13, 0x0300_7F02);
+        const cpsr_before = cpu.registers.cpsr;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(cpsr_before, cpu.registers.cpsr);
+    }
+}
+
+const add_sp_8: u16 = 0xB002;
+const add_sp_0x1fc: u16 = 0xB07F;
+const sub_sp_8: u16 = 0xB082;
+const sub_sp_0x1fc: u16 = 0xB0FF;
+
+// ARM DDI 0029E, 5.13.
+test "a stack pointer adjustment adds or subtracts its offset in words, leaving the flags as they were" {
+    for ([_]struct { opcode: u16, r13_before: u32, r13: u32 }{
+        .{ .opcode = add_sp_8, .r13_before = 0x0300_7F00, .r13 = 0x0300_7F08 },
+        .{ .opcode = add_sp_0x1fc, .r13_before = 0x0300_7F00, .r13 = 0x0300_80FC },
+        .{ .opcode = sub_sp_8, .r13_before = 0x0300_7F00, .r13 = 0x0300_7EF8 },
+        .{ .opcode = sub_sp_0x1fc, .r13_before = 0x0000_0100, .r13 = 0xFFFF_FF04 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(13, row.r13_before);
+        const cpsr_before = cpu.registers.cpsr;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r13, cpu.registers.read(13));
+        try expectEqual(cpsr_before, cpu.registers.cpsr);
+    }
 }
 
 fn expectBranchTarget(target: u32, branch_at: struct { opcode: u16, address: u32 }) !void {
