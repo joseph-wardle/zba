@@ -3,6 +3,7 @@ const RecordingBus = @This();
 
 read_data: []const u32 = &.{},
 reads: usize = 0,
+interrupt_requested_from_cycle: ?usize = null,
 cycles: [8]Cycle = undefined,
 count: usize = 0,
 
@@ -40,6 +41,10 @@ pub fn unlock(bus: *RecordingBus) void {
 
 pub fn internal(bus: *RecordingBus) void {
     bus.record(.internal);
+}
+
+pub fn interruptRequested(bus: *const RecordingBus) bool {
+    return if (bus.interrupt_requested_from_cycle) |first| bus.count >= first else false;
 }
 
 fn record(bus: *RecordingBus, cycle: Cycle) void {

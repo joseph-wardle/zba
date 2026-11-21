@@ -5,6 +5,7 @@ const arm = @import("Cpu/arm.zig");
 
 registers: Registers,
 decoded: u32,
+decoded_is_interruptible: bool,
 fetched: u32,
 next_fetch: Access,
 
@@ -14,6 +15,7 @@ pub fn powerOn(bus: anytype) Cpu {
     var cpu: Cpu = .{
         .registers = .power_on,
         .decoded = undefined,
+        .decoded_is_interruptible = undefined,
         .fetched = undefined,
         .next_fetch = .sequential,
     };
@@ -27,20 +29,43 @@ pub fn powerOn(bus: anytype) Cpu {
 }
 
 pub fn step(cpu: *Cpu, bus: anytype) void {
+    const take_interrupt = cpu.decoded_is_interruptible and bus.interruptRequested();
     const opcode = cpu.decoded;
     cpu.decoded = cpu.fetched;
+    cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
     const fetch_address = cpu.registers.read(15) +% 4;
     cpu.registers.write(15, fetch_address);
     cpu.fetched = cpu.fetchOpcode(bus, fetch_address, cpu.next_fetch);
     cpu.next_fetch = .sequential;
 
-    arm.execute(cpu, bus, opcode);
+    if (take_interrupt) cpu.enterException(bus, .interrupt) else arm.execute(cpu, bus, opcode);
 }
 
 pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
     cpu.decoded = cpu.fetchOpcode(bus, target, .nonsequential);
     cpu.fetched = cpu.fetchOpcode(bus, target +% 4, .sequential);
     cpu.registers.write(15, target +% 4);
+    cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
+}
+
+pub const Exception = enum { undefined_instruction, software_interrupt, interrupt };
+
+// ARM DDI 0029G, 2.8.2.
+pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
+    const entry: struct { mode: Registers.ProgramStatus.Mode, vector: u32 } = switch (exception) {
+        .undefined_instruction => .{ .mode = .undefined, .vector = 0x04 },
+        .software_interrupt => .{ .mode = .supervisor, .vector = 0x08 },
+        .interrupt => .{ .mode = .irq, .vector = 0x18 },
+    };
+    const return_address = cpu.registers.read(15) -% 4;
+    const interrupted = cpu.registers.cpsr;
+
+    cpu.registers.cpsr.mode = entry.mode;
+    cpu.registers.cpsr.thumb = false;
+    cpu.registers.cpsr.irq_disabled = true;
+    cpu.registers.writeSpsr(interrupted);
+    cpu.registers.write(14, return_address);
+    cpu.jump(bus, entry.vector);
 }
 
 fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
@@ -123,4 +148,150 @@ test "the program counter wraps at the top of the address space" {
     cpu.step(&bus);
 
     try expectEqual(0, cpu.registers.read(15));
+}
+
+const mov_r0_1: u32 = 0xE3A0_0001;
+const msr_cpsr_ctl_0x13: u32 = 0xE321_F013;
+const msr_cpsr_ctl_0x93: u32 = 0xE321_F093;
+const b_0x20_from_0: u32 = 0xEA00_0006;
+
+fn poweredOnWithIrqsEnabled() Cpu {
+    var bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&bus);
+    cpu.registers.cpsr.irq_disabled = false;
+    cpu.decoded_is_interruptible = true;
+    return cpu;
+}
+
+// ARM DDI 0029G, Table 6-15.
+test "an interrupt fetches once more, then refills the pipeline from address 0x18" {
+    var cpu = poweredOnWithIrqsEnabled();
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x18, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1C, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x1C, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 2-3 and Table 2-4.
+test "an interrupt enters IRQ mode with IRQs disabled, keeping the unexecuted instruction's address plus 4 in r14 and the interrupted CPSR in the SPSR" {
+    var cpu = poweredOnWithIrqsEnabled();
+    cpu.registers.cpsr = .fromWord(0x6FFF_FF13);
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqual(0x6FFF_FF92, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x4, cpu.registers.read(14));
+    try expectEqual(0x6FFF_FF13, @backingInt(cpu.registers.readSpsr()));
+    try expectEqual(0, cpu.registers.readIn(.supervisor, 14));
+}
+
+// ARM DDI 0029G, Table 2-3.
+test "an interrupt is taken in place of the decoded instruction" {
+    var cpu = poweredOnWithIrqsEnabled();
+    cpu.decoded = mov_r0_1;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqual(0, cpu.registers.read(0));
+}
+
+// ARM DDI 0029G, 2.7.2.
+test "an interrupt request is ignored while the CPSR disables IRQs" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+
+    try expectEqual(1, bus.recorded().len);
+    try expectEqual(.supervisor, cpu.registers.cpsr.mode);
+}
+
+test "an interrupt is not taken again while its handler leaves IRQs disabled" {
+    var cpu = poweredOnWithIrqsEnabled();
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x20, .width = 32, .access = .sequential } },
+    }, bus.recorded()[3..]);
+}
+
+test "an interrupt request is sampled before the instruction's fetch" {
+    var cpu = poweredOnWithIrqsEnabled();
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 1 };
+    cpu.step(&bus);
+
+    try expectEqual(1, bus.recorded().len);
+    try expectEqual(.supervisor, cpu.registers.cpsr.mode);
+}
+
+test "a pending interrupt is taken one instruction after the instruction that enables IRQs" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.decoded = msr_cpsr_ctl_0x13;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x10, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x18, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1C, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0xC, cpu.registers.read(14));
+}
+
+test "an interrupt requested while an instruction disables IRQs is still taken after it" {
+    var cpu = poweredOnWithIrqsEnabled();
+    cpu.decoded = msr_cpsr_ctl_0x93;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 1 };
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x18, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1C, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x0000_0093, @backingInt(cpu.registers.readSpsr()));
+}
+
+test "a pending interrupt is taken at the target of a pipeline refill made with IRQs enabled" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.registers.cpsr.irq_disabled = false;
+    cpu.decoded = b_0x20_from_0;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x20, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x24, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x28, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x18, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1C, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x24, cpu.registers.read(14));
 }

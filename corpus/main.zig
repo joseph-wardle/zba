@@ -4,13 +4,6 @@ const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
     "arm_bx",
-    "arm_cdp",
-    "arm_mcr_mrc",
-    "arm_mrs",
-    "arm_msr_imm",
-    "arm_msr_reg",
-    "arm_stc_ldc",
-    "arm_swi",
     "thumb_add_cmp_mov_hi",
     "thumb_add_sp_or_pc",
     "thumb_add_sub",
@@ -120,6 +113,7 @@ fn runFile(writer: *std.Io.Writer, name: []const u8, bytes: []const u8) !bool {
         var bus: ReplayBus = .{ .script = case.script() };
         cpu.step(&bus);
         if (bus.last_cycle_was_internal) cpu.next_fetch = .nonsequential;
+        cpu.decoded_is_interruptible = false;
 
         const divergence = bus.divergence();
         if (divergence == null and std.meta.eql(case.final(), cpu)) continue;
@@ -196,6 +190,7 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     var cpu: Cpu = .{
         .registers = .power_on,
         .decoded = word(state, decoded_at),
+        .decoded_is_interruptible = false,
         .fetched = word(state, fetched_at),
         .next_fetch = ReplayBus.accessFromBits(word(state, next_fetch_at)),
     };
