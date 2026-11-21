@@ -209,6 +209,24 @@ test "a jump in Thumb state clears bit 0 of its target and keeps bit 1" {
     try expectEqual(0x204, cpu.registers.read(15));
 }
 
+test "an opcode is fetched from the halfword address in Thumb state while r15 keeps bit 0" {
+    const bcs_with_carry_clear = 0xD200;
+
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.registers.cpsr.thumb = true;
+    cpu.decoded = bcs_with_carry_clear;
+    cpu.registers.write(15, 0x203);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x204, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x205, cpu.registers.read(15));
+}
+
 const mov_r0_1: u32 = 0xE3A0_0001;
 const msr_cpsr_ctl_0x13: u32 = 0xE321_F013;
 const msr_cpsr_ctl_0x93: u32 = 0xE321_F093;

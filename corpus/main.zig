@@ -288,6 +288,17 @@ test "a differing register is reported by its number and the mode that owns it" 
     try expectEqualStrings("    r14 (supervisor): expected 962763cc, found 6ef35a2b\n", writer.buffered());
 }
 
+test "a differing r15 in Thumb state is reported as the corpus values" {
+    const expected = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x30 } });
+    const actual = stateWith(&.{ .{ .index = 15, .value = 0x10A }, .{ .index = cpsr_at, .value = 0x30 } });
+
+    var buffer: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeStateDifferences(&writer, cpuFromState(&expected), cpuFromState(&actual));
+
+    try expectEqualStrings("    r15 (user): expected 00000108, found 0000010a\n", writer.buffered());
+}
+
 test "every kind of state difference is reported" {
     const expected = stateWith(&.{});
     const actual = stateWith(&.{
