@@ -1,15 +1,20 @@
 const std = @import("std");
 const Cpu = @import("../Cpu.zig");
+const Condition = @import("condition.zig").Condition;
 
 pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
     switch (decode(opcode)) {
         .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
+        .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
+        .branch => |instruction| branch(cpu, bus, instruction),
         .not_implemented => std.debug.panic("Thumb encoding 0x{x:0>4} is not implemented", .{opcode}),
     }
 }
 
 const Instruction = union(enum) {
     branch_exchange: BranchExchange,
+    conditional_branch: ConditionalBranch,
+    branch: Branch,
     not_implemented,
 };
 
@@ -19,6 +24,14 @@ fn decode(opcode: u16) Instruction {
             if (opcode & 0xFF00 == 0x4700) return .{ .branch_exchange = @fromBackingInt(opcode) };
             return .not_implemented;
         },
+        0b11010, 0b11011 => {
+            const instruction: ConditionalBranch = @fromBackingInt(opcode);
+            return switch (instruction.condition) {
+                .always, .reserved => .not_implemented,
+                else => .{ .conditional_branch = instruction },
+            };
+        },
+        0b11100 => return .{ .branch = @fromBackingInt(opcode) },
         else => return .not_implemented,
     }
 }
@@ -35,6 +48,28 @@ fn branchExchange(cpu: *Cpu, bus: anytype, instruction: BranchExchange) void {
     const target = cpu.registers.read(instruction.register);
     cpu.registers.cpsr.thumb = target & 1 != 0;
     cpu.jump(bus, target);
+}
+
+const ConditionalBranch = packed struct(u16) {
+    offset: i8,
+    condition: Condition,
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.16.
+fn conditionalBranch(cpu: *Cpu, bus: anytype, instruction: ConditionalBranch) void {
+    if (!instruction.condition.holds(cpu.registers.cpsr)) return;
+    cpu.jump(bus, cpu.registers.read(15) +% @as(u32, @bitCast(@as(i32, instruction.offset) << 1)));
+}
+
+const Branch = packed struct(u16) {
+    offset: i11,
+    format: u5,
+};
+
+// ARM DDI 0029E, 5.18.
+fn branch(cpu: *Cpu, bus: anytype, instruction: Branch) void {
+    cpu.jump(bus, cpu.registers.read(15) +% @as(u32, @bitCast(@as(i32, instruction.offset) << 1)));
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -58,6 +93,9 @@ const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "01000111", .branch_exchange },
+    .{ "1101111x", .not_implemented },
+    .{ "1101xxxx", .conditional_branch },
+    .{ "11100xxx", .branch },
 };
 
 fn selects(pattern: *const [8]u8, bits: u8) bool {
@@ -158,4 +196,83 @@ test "a branch and exchange ignores bit 7 and bits 2 to 0" {
 
     try expectEqual(0x200, bus.recorded()[1].fetch.address);
     try expectEqual(0, cpu.registers.read(14));
+}
+
+fn expectBranchTarget(target: u32, branch_at: struct { opcode: u16, address: u32 }) !void {
+    var cpu = aboutToExecute(branch_at.opcode, branch_at.address);
+    cpu.registers.cpsr.zero = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(target, bus.recorded()[1].fetch.address);
+}
+
+const beq_0x120_from_0x100: u16 = 0xD00E;
+const bcs_0x120_from_0x100: u16 = 0xD20E;
+
+// ARM DDI 0029G, Table 6-1.
+test "a conditional branch whose condition holds fetches once more, then refills the pipeline from its target" {
+    var cpu = aboutToExecute(beq_0x120_from_0x100, 0x100);
+    cpu.registers.cpsr.zero = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x120, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x122, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x122, cpu.registers.read(15));
+    try expectEqual(0, cpu.registers.read(14));
+}
+
+// ARM DDI 0029E, 5.16.
+test "a conditional branch whose condition fails takes one sequential fetch" {
+    var cpu = aboutToExecute(bcs_0x120_from_0x100, 0x100);
+    cpu.registers.cpsr.zero = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x104, cpu.registers.read(15));
+}
+
+test "a conditional branch offset is a signed count of halfwords from two instructions ahead" {
+    try expectBranchTarget(0x100, .{ .opcode = 0xD0FE, .address = 0x100 });
+    try expectBranchTarget(0x202, .{ .opcode = 0xD07F, .address = 0x100 });
+    try expectBranchTarget(0x204, .{ .opcode = 0xD080, .address = 0x300 });
+}
+
+const b_0x120_from_0x100: u16 = 0xE00E;
+
+// ARM DDI 0029G, Table 6-1.
+test "a branch fetches once more, then refills the pipeline from its target" {
+    var cpu = aboutToExecute(b_0x120_from_0x100, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x120, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x122, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x122, cpu.registers.read(15));
+    try expectEqual(0, cpu.registers.read(14));
+}
+
+test "a branch offset is a signed count of halfwords from two instructions ahead" {
+    try expectBranchTarget(0x100, .{ .opcode = 0xE7FE, .address = 0x100 });
+    try expectBranchTarget(0x902, .{ .opcode = 0xE3FF, .address = 0x100 });
+    try expectBranchTarget(0x804, .{ .opcode = 0xE400, .address = 0x1000 });
+}
+
+test "a branch target wraps around the address space in both directions" {
+    try expectBranchTarget(0xFFFF_FFEC, .{ .opcode = 0xE7F0, .address = 0x8 });
+    try expectBranchTarget(0, .{ .opcode = 0xE006, .address = 0xFFFF_FFF0 });
 }
