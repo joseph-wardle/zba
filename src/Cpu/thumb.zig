@@ -572,6 +572,24 @@ test "an ALU shift amount is the number of places in the low byte of the source 
     }
 }
 
+// ARM DDI 0029E, 5.4.
+test "an ALU compare or compare negative takes no carry in" {
+    for ([_]struct { opcode: u16, carry_in: bool, r1: u32, nzcv: u4 }{
+        .{ .opcode = cmp_r0_r1, .carry_in = false, .r1 = 5, .nzcv = 0b0110 },
+        .{ .opcode = cmn_r0_r1, .carry_in = true, .r1 = 0xFFFF_FFFB, .nzcv = 0b0110 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 5);
+        cpu.registers.write(1, row.r1);
+        cpu.registers.cpsr.carry = row.carry_in;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.nzcv, flagsOf(cpu));
+    }
+}
+
 // ARM DDI 0029G, Table 6-5.
 test "an ALU multiply follows its fetch with an internal cycle for each cycle the destination's old value takes as the multiplier" {
     for ([_]struct { r0: u32, internal_cycles: usize }{
@@ -680,8 +698,10 @@ const mov_r0_pc: u16 = 0x4678;
 // ARM DDI 0029G, Table 6-4.
 test "an add or move whose destination is r15 refills the pipeline from its result less bit 0, staying in Thumb state" {
     for ([_]struct { opcode: u16, r1: u32, target: u32 }{
+        .{ .opcode = add_pc_r1, .r1 = 0x100, .target = 0x204 },
         .{ .opcode = add_pc_r1, .r1 = 0x101, .target = 0x204 },
         .{ .opcode = mov_pc_r1, .r1 = 0x200, .target = 0x200 },
+        .{ .opcode = mov_pc_r1, .r1 = 0x201, .target = 0x200 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(1, row.r1);
@@ -709,8 +729,10 @@ test "r15 as the source of a high register operation reads as the instruction's 
     try expectEqual(0x106, cpu.registers.read(0));
 }
 
-test "a compare whose first operand is r15 sets the flags and nothing else" {
+test "a compare whose first operand is r15 sets the flags and leaves the rest of the CPSR, whatever the SPSR holds" {
     var cpu = aboutToExecute(cmp_pc_r1, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.writeSpsr(.fromWord(0x10));
     cpu.registers.write(1, 0x104);
     var cpsr_expected = cpu.registers.cpsr;
     cpsr_expected.zero = true;
@@ -810,7 +832,7 @@ const add_r0_sp_0x10: u16 = 0xA804;
 const add_r0_sp_0x3fc: u16 = 0xA8FF;
 
 // ARM DDI 0029E, 5.12.
-test "a load address adds its offset in words to r13, or to r15 with bit 1 clear, leaving the flags as they were" {
+test "a load address adds its offset in words to the current mode's r13, or to r15 with bit 1 clear, leaving the flags as they were" {
     for ([_]struct { opcode: u16, address: u32, r0: u32 }{
         .{ .opcode = add_r0_pc_0x10, .address = 0x100, .r0 = 0x114 },
         .{ .opcode = add_r0_pc_0x10, .address = 0x102, .r0 = 0x114 },
@@ -819,6 +841,7 @@ test "a load address adds its offset in words to r13, or to r15 with bit 1 clear
         .{ .opcode = add_r0_sp_0x3fc, .address = 0x100, .r0 = 0x0300_82FE },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, row.address);
+        cpu.registers.cpsr.mode = .irq;
         cpu.registers.write(13, 0x0300_7F02);
         const cpsr_before = cpu.registers.cpsr;
 
@@ -836,7 +859,7 @@ const sub_sp_8: u16 = 0xB082;
 const sub_sp_0x1fc: u16 = 0xB0FF;
 
 // ARM DDI 0029E, 5.13.
-test "a stack pointer adjustment adds or subtracts its offset in words, leaving the flags as they were" {
+test "a stack pointer adjustment adds or subtracts its offset in words on the current mode's r13, leaving the flags as they were" {
     for ([_]struct { opcode: u16, r13_before: u32, r13: u32 }{
         .{ .opcode = add_sp_8, .r13_before = 0x0300_7F00, .r13 = 0x0300_7F08 },
         .{ .opcode = add_sp_0x1fc, .r13_before = 0x0300_7F00, .r13 = 0x0300_80FC },
@@ -844,6 +867,7 @@ test "a stack pointer adjustment adds or subtracts its offset in words, leaving 
         .{ .opcode = sub_sp_0x1fc, .r13_before = 0x0000_0100, .r13 = 0xFFFF_FF04 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr.mode = .irq;
         cpu.registers.write(13, row.r13_before);
         const cpsr_before = cpu.registers.cpsr;
 
