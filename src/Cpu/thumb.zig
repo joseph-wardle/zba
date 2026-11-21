@@ -7,6 +7,8 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
+        .long_branch_prefix => |instruction| longBranchPrefix(cpu, instruction),
+        .long_branch_suffix => |instruction| longBranchSuffix(cpu, bus, instruction),
         .not_implemented => std.debug.panic("Thumb encoding 0x{x:0>4} is not implemented", .{opcode}),
     }
 }
@@ -15,6 +17,8 @@ const Instruction = union(enum) {
     branch_exchange: BranchExchange,
     conditional_branch: ConditionalBranch,
     branch: Branch,
+    long_branch_prefix: LongBranchPrefix,
+    long_branch_suffix: LongBranchSuffix,
     not_implemented,
 };
 
@@ -32,6 +36,8 @@ fn decode(opcode: u16) Instruction {
             };
         },
         0b11100 => return .{ .branch = @fromBackingInt(opcode) },
+        0b11110 => return .{ .long_branch_prefix = @fromBackingInt(opcode) },
+        0b11111 => return .{ .long_branch_suffix = @fromBackingInt(opcode) },
         else => return .not_implemented,
     }
 }
@@ -72,6 +78,29 @@ fn branch(cpu: *Cpu, bus: anytype, instruction: Branch) void {
     cpu.jump(bus, cpu.registers.read(15) +% @as(u32, @bitCast(@as(i32, instruction.offset) << 1)));
 }
 
+const LongBranchPrefix = packed struct(u16) {
+    offset: i11,
+    format: u5,
+};
+
+// ARM DDI 0029E, 5.19.
+fn longBranchPrefix(cpu: *Cpu, instruction: LongBranchPrefix) void {
+    cpu.registers.write(14, cpu.registers.read(15) +% @as(u32, @bitCast(@as(i32, instruction.offset) << 12)));
+}
+
+const LongBranchSuffix = packed struct(u16) {
+    offset: u11,
+    format: u5,
+};
+
+// ARM DDI 0029E, 5.19.
+fn longBranchSuffix(cpu: *Cpu, bus: anytype, instruction: LongBranchSuffix) void {
+    const return_address = cpu.registers.read(15) -% 2;
+    const target = cpu.registers.read(14) +% (@as(u32, instruction.offset) << 1);
+    cpu.registers.write(14, return_address | 1);
+    cpu.jump(bus, target);
+}
+
 const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
 const RecordingBus = @import("RecordingBus.zig");
@@ -96,6 +125,8 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "1101111x", .not_implemented },
     .{ "1101xxxx", .conditional_branch },
     .{ "11100xxx", .branch },
+    .{ "11110xxx", .long_branch_prefix },
+    .{ "11111xxx", .long_branch_suffix },
 };
 
 fn selects(pattern: *const [8]u8, bits: u8) bool {
@@ -275,4 +306,79 @@ test "a branch offset is a signed count of halfwords from two instructions ahead
 test "a branch target wraps around the address space in both directions" {
     try expectBranchTarget(0xFFFF_FFEC, .{ .opcode = 0xE7F0, .address = 0x8 });
     try expectBranchTarget(0, .{ .opcode = 0xE006, .address = 0xFFFF_FFF0 });
+}
+
+const bl_prefix_0x1000: u16 = 0xF001;
+const bl_prefix_minus_0x1000: u16 = 0xF7FF;
+const bl_suffix_0x1c: u16 = 0xF80E;
+const bl_suffix_0xffe: u16 = 0xFFFF;
+
+// ARM DDI 0029G, Table 6-2.
+test "a long branch prefix takes one sequential fetch, leaving its offset from two instructions ahead in r14" {
+    var cpu = aboutToExecute(bl_prefix_0x1000, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x1104, cpu.registers.read(14));
+    try expectEqual(0x104, cpu.registers.read(15));
+}
+
+test "a long branch prefix offset is a signed count of 4096 bytes" {
+    var cpu = aboutToExecute(bl_prefix_minus_0x1000, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0xFFFF_F104, cpu.registers.read(14));
+}
+
+// ARM DDI 0029G, Table 6-2.
+test "a long branch suffix refills the pipeline from r14 plus its offset, leaving the following instruction's address with bit 0 set in the current mode's r14" {
+    var cpu = aboutToExecute(bl_suffix_0x1c, 0x102);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(14, 0x1104);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x106, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x1120, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1122, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x1122, cpu.registers.read(15));
+    try expectEqual(0x105, cpu.registers.read(14));
+    try expectEqual(0, cpu.registers.readIn(.user, 14));
+}
+
+test "a long branch suffix offset is an unsigned count of halfwords" {
+    var cpu = aboutToExecute(bl_suffix_0xffe, 0x102);
+    cpu.registers.write(14, 0x1000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x1FFE, bus.recorded()[1].fetch.address);
+}
+
+// ARM DDI 0029E, 5.19.
+test "a long branch prefix and its suffix together branch with link" {
+    var cpu = aboutToExecute(bl_prefix_0x1000, 0x100);
+    cpu.fetched = bl_suffix_0x1c;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x106, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x1120, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x1122, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x105, cpu.registers.read(14));
 }
