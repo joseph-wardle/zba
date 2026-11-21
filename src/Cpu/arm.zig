@@ -2,6 +2,7 @@ const std = @import("std");
 const Cpu = @import("../Cpu.zig");
 const ProgramStatus = @import("Registers.zig").ProgramStatus;
 const arithmetic = @import("arithmetic.zig");
+const Condition = @import("condition.zig").Condition;
 
 pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
     const condition: Condition = @fromBackingInt(@as(u4, @intCast(opcode >> 28)));
@@ -9,6 +10,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
 
     switch (decode(opcode)) {
         .branch => |instruction| branch(cpu, bus, instruction),
+        .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .data_processing => |instruction| dataProcessing(cpu, bus, instruction),
         .multiply => |instruction| multiply(cpu, bus, instruction),
         .multiply_long => |instruction| multiplyLong(cpu, bus, instruction),
@@ -26,6 +28,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
 
 const Instruction = union(enum) {
     branch: Branch,
+    branch_exchange: BranchExchange,
     data_processing: DataProcessing,
     multiply: Multiply,
     multiply_long: MultiplyLong,
@@ -49,6 +52,7 @@ fn decode(opcode: u32) Instruction {
             if (opcode & 0x0FB0_00F0 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_00F0 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
+            if (opcode & 0x0FF0_00F0 == 0x0120_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
@@ -176,7 +180,7 @@ fn dataProcessing(cpu: *Cpu, bus: anytype, instruction: DataProcessing) void {
         cpu.registers.cpsr.zero = result.value == 0;
         cpu.registers.cpsr.carry = result.carry;
         cpu.registers.cpsr.overflow = result.overflow;
-        if (instruction.destination == 15) cpu.registers.cpsr = cpu.registers.readSpsr();
+        if (instruction.destination == 15) cpu.writeStatusKeepingPipeline(cpu.registers.readSpsr());
     }
 
     if (instruction.operation.discardsResult()) return;
@@ -489,6 +493,19 @@ fn branch(cpu: *Cpu, bus: anytype, opcode: Branch) void {
     cpu.jump(bus, pc +% @as(u32, @bitCast(@as(i32, opcode.offset) << 2)));
 }
 
+const BranchExchange = packed struct(u32) {
+    register: u4,
+    format: u24,
+    condition: Condition,
+};
+
+// ARM DDI 0029E, 4.3.
+fn branchExchange(cpu: *Cpu, bus: anytype, instruction: BranchExchange) void {
+    const target = cpu.registers.read(instruction.register);
+    cpu.registers.cpsr.thumb = target & 1 != 0;
+    cpu.jump(bus, target);
+}
+
 const ReadStatus = packed struct(u32) {
     format_low: u12,
     destination: u4,
@@ -539,7 +556,7 @@ fn writeStatus(cpu: *Cpu, instruction: WriteStatus) void {
             // ARM DDI 0029E, 4.6.1.
             if (cpu.registers.cpsr.mode == .user) written_bits &= 0xFF00_0000;
             const kept = @backingInt(cpu.registers.cpsr) & ~written_bits;
-            cpu.registers.cpsr = .fromWord(kept | (source & written_bits));
+            cpu.writeStatusKeepingPipeline(.fromWord(kept | (source & written_bits)));
         },
         .spsr => {
             const kept = @backingInt(cpu.registers.readSpsr()) & ~written_bits;
@@ -553,46 +570,6 @@ fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
     bus.internal();
     cpu.enterException(bus, .undefined_instruction);
 }
-
-const Condition = enum(u4) {
-    equal,
-    not_equal,
-    unsigned_higher_or_same,
-    unsigned_lower,
-    negative,
-    positive_or_zero,
-    overflow,
-    no_overflow,
-    unsigned_higher,
-    unsigned_lower_or_same,
-    greater_or_equal,
-    less_than,
-    greater_than,
-    less_than_or_equal,
-    always,
-    reserved,
-
-    fn holds(condition: Condition, flags: ProgramStatus) bool {
-        return switch (condition) {
-            .equal => flags.zero,
-            .not_equal => !flags.zero,
-            .unsigned_higher_or_same => flags.carry,
-            .unsigned_lower => !flags.carry,
-            .negative => flags.negative,
-            .positive_or_zero => !flags.negative,
-            .overflow => flags.overflow,
-            .no_overflow => !flags.overflow,
-            .unsigned_higher => flags.carry and !flags.zero,
-            .unsigned_lower_or_same => !flags.carry or flags.zero,
-            .greater_or_equal => flags.negative == flags.overflow,
-            .less_than => flags.negative != flags.overflow,
-            .greater_than => !flags.zero and flags.negative == flags.overflow,
-            .less_than_or_equal => flags.zero or flags.negative != flags.overflow,
-            .always => true,
-            .reserved => false,
-        };
-    }
-};
 
 const expectEqual = std.testing.expectEqual;
 const expectEqualSlices = std.testing.expectEqualSlices;
@@ -643,43 +620,6 @@ test "a condition is judged against the CPSR flags, not the current mode's SPSR"
     }, bus.recorded());
 }
 
-// ARM DDI 0029E, Table 4-2.
-test "each documented condition holds for exactly the documented flag combinations" {
-    const holds_for_nzcv_0000_to_1111 = [15]*const [16]u8{
-        "....xxxx....xxxx",
-        "xxxx....xxxx....",
-        "..xx..xx..xx..xx",
-        "xx..xx..xx..xx..",
-        "........xxxxxxxx",
-        "xxxxxxxx........",
-        ".x.x.x.x.x.x.x.x",
-        "x.x.x.x.x.x.x.x.",
-        "..xx......xx....",
-        "xx..xxxxxx..xxxx",
-        "x.x.x.x..x.x.x.x",
-        ".x.x.x.xx.x.x.x.",
-        "x.x......x.x....",
-        ".x.xxxxxx.x.xxxx",
-        "xxxxxxxxxxxxxxxx",
-    };
-
-    for (holds_for_nzcv_0000_to_1111, 0..) |row, code| {
-        const condition: Condition = @fromBackingInt(@as(u4, @intCast(code)));
-
-        for (row, 0..) |mark, nzcv| {
-            const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
-            try expectEqual(mark == 'x', condition.holds(flags));
-        }
-    }
-}
-
-test "the reserved condition holds for no flag combination" {
-    for (0..16) |nzcv| {
-        const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
-        try expectEqual(false, Condition.reserved.holds(flags));
-    }
-}
-
 const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
@@ -692,6 +632,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00010x00 0000", .read_status },
     .{ "00010x10 0000", .write_status },
     .{ "00110x10 xxxx", .write_status },
+    .{ "00010010 0001", .branch_exchange },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
     .{ "011xxxxx xxx1", .undefined },
@@ -806,6 +747,55 @@ test "the link address and the pipeline refill wrap around the address space" {
     }, bus.recorded());
     try expectEqual(0xFFFF_FFFC, cpu.registers.read(14));
     try expectEqual(0, cpu.registers.read(15));
+}
+
+const bx_r0: u32 = 0xE12F_FF10;
+const bx_pc: u32 = 0xE12F_FF1F;
+
+// ARM DDI 0029G, Table 6-3.
+test "a branch and exchange to an odd address enters Thumb state and refills the pipeline with halfwords" {
+    var cpu = aboutToExecute(bx_r0, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_0093);
+    cpu.registers.write(0, 0x201);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x6000_00B3, @backingInt(cpu.registers.cpsr));
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x202, cpu.registers.read(15));
+    try expectEqual(0, cpu.registers.read(14));
+}
+
+test "a branch and exchange to an even address stays in ARM state, whatever bit 1 holds" {
+    var cpu = aboutToExecute(bx_r0, 0x100);
+    cpu.registers.write(0, 0x202);
+    const cpsr_before = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(cpsr_before, cpu.registers.cpsr);
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x206, cpu.registers.read(15));
+}
+
+test "a branch and exchange through r15 goes two instructions ahead" {
+    var cpu = aboutToExecute(bx_pc, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x108, bus.recorded()[1].fetch.address);
+    try expectEqual(false, cpu.registers.cpsr.thumb);
 }
 
 const adds_r0_r1_r2: u32 = 0xE091_0002;
@@ -1126,6 +1116,23 @@ test "with the S bit and destination r15, the current mode's SPSR becomes the CP
     }, bus.recorded());
 }
 
+test "with the S bit and destination r15, an SPSR in Thumb state refills the pipeline with halfword fetches" {
+    var cpu = aboutToExecute(subs_pc_r14_4, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(14, 0x204);
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x202, cpu.registers.read(15));
+}
+
 // ARM DDI 0029E, 4.5.4.
 test "without the S bit, destination r15 leaves the CPSR as it was" {
     var cpu = aboutToExecute(mov_pc_r2, 0x100);
@@ -1171,6 +1178,21 @@ test "a test operation with destination r15 makes the SPSR the CPSR without refi
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x108, cpu.registers.read(15));
+}
+
+test "a test operation with destination r15 that sets the T bit refills nothing and leaves r15 a halfword past the last fetch" {
+    var cpu = aboutToExecute(teqp_r1_r2, 0x100);
+    cpu.registers.cpsr.mode = .supervisor;
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(ProgramStatus.fromWord(0x0000_0030), cpu.registers.cpsr);
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x10A, cpu.registers.read(15));
 }
 
 const mul_r0_r1_r2: u32 = 0xE000_0291;
@@ -2719,6 +2741,21 @@ test "a block load of r15 with the S bit loads the current mode's registers, the
     }, bus.recorded());
 }
 
+test "a block load of r15 with the S bit and an SPSR in Thumb state refills the pipeline with halfword fetches" {
+    var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0300_7F00, 0x200 } };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded()[4..]);
+    try expectEqual(0x202, cpu.registers.read(15));
+}
+
 const ldmia_r0_list_r13_pc: u32 = 0xE890_A000;
 
 // ARM DDI 0029E, 4.11.4.
@@ -3214,7 +3251,7 @@ test "a status register write from r15 writes the instruction's address plus 8" 
     try expectEqual(0x9000_0010, @backingInt(cpu.registers.cpsr));
 }
 
-test "a write that sets the CPSR T bit sets it without refilling the pipeline" {
+test "a write that sets the CPSR T bit refills nothing and leaves r15 a halfword past the last fetch" {
     var cpu = aboutToExecute(msr_cpsr_all_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x0000_001F);
     cpu.registers.write(0, 0x0000_003F);
@@ -3224,6 +3261,6 @@ test "a write that sets the CPSR T bit sets it without refilling the pipeline" {
 
     try expectEqual(true, cpu.registers.cpsr.thumb);
     try expectEqual(1, bus.recorded().len);
-    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(0x10A, cpu.registers.read(15));
     try expectEqual(~@as(u32, 0x104), cpu.decoded);
 }

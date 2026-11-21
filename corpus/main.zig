@@ -3,16 +3,10 @@ const Cpu = @import("Cpu");
 const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
-    "arm_bx",
     "thumb_add_cmp_mov_hi",
     "thumb_add_sp_or_pc",
     "thumb_add_sub",
     "thumb_add_sub_sp",
-    "thumb_b",
-    "thumb_bcc",
-    "thumb_bl_blx_prefix",
-    "thumb_bl_suffix",
-    "thumb_bx",
     "thumb_data_proc",
     "thumb_ldm_stm",
     "thumb_ldr_pc_rel",
@@ -176,7 +170,6 @@ const cpsr_at = 31;
 const decoded_at = 37;
 const fetched_at = 38;
 const next_fetch_at = 39;
-const corpus_r15_lead = 4;
 
 const exception_banks = .{
     .{ .mode = .fiq, .first_register = 8, .registers_at = 16, .spsr_at = 32 },
@@ -196,7 +189,6 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     };
 
     for (0..15) |number| cpu.registers.writeIn(.user, @intCast(number), word(state, number));
-    cpu.registers.writeIn(.user, 15, word(state, 15) -% corpus_r15_lead);
 
     inline for (exception_banks) |bank| {
         cpu.registers.cpsr.mode = bank.mode;
@@ -207,7 +199,12 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
     }
 
     cpu.registers.cpsr = .fromWord(word(state, cpsr_at));
+    cpu.registers.write(15, word(state, 15) -% corpusR15Lead(&cpu));
     return cpu;
+}
+
+fn corpusR15Lead(cpu: *const Cpu) u32 {
+    return if (cpu.registers.cpsr.thumb) 2 else 4;
 }
 
 fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !void {
@@ -215,7 +212,7 @@ fn writeStateDifferences(writer: *std.Io.Writer, expected: Cpu, actual: Cpu) !vo
         const number: u4 = @intCast(index);
         try writeWordDifference(writer, "r{d} (user)", .{number}, expected.registers.readIn(.user, number), actual.registers.readIn(.user, number));
     }
-    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.readIn(.user, 15) +% corpus_r15_lead, actual.registers.readIn(.user, 15) +% corpus_r15_lead);
+    try writeWordDifference(writer, "r15 (user)", .{}, expected.registers.read(15) +% corpusR15Lead(&expected), actual.registers.read(15) +% corpusR15Lead(&actual));
 
     var expected_registers = expected.registers;
     var actual_registers = actual.registers;
@@ -272,6 +269,14 @@ test "identical states have no differences" {
     try expectEqualStrings("", writer.buffered());
 }
 
+test "r15 is loaded four behind the corpus value in ARM state and two behind in Thumb state" {
+    const arm_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x10 } });
+    const thumb_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x30 } });
+
+    try std.testing.expectEqual(0x104, cpuFromState(&arm_state).registers.read(15));
+    try std.testing.expectEqual(0x106, cpuFromState(&thumb_state).registers.read(15));
+}
+
 test "a differing register is reported by its number and the mode that owns it" {
     const expected = stateWith(&.{.{ .index = 24, .value = 0x962763CC }});
     const actual = stateWith(&.{.{ .index = 24, .value = 0x6EF35A2B }});
@@ -281,6 +286,17 @@ test "a differing register is reported by its number and the mode that owns it" 
     try writeStateDifferences(&writer, cpuFromState(&expected), cpuFromState(&actual));
 
     try expectEqualStrings("    r14 (supervisor): expected 962763cc, found 6ef35a2b\n", writer.buffered());
+}
+
+test "a differing r15 in Thumb state is reported as the corpus values" {
+    const expected = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x30 } });
+    const actual = stateWith(&.{ .{ .index = 15, .value = 0x10A }, .{ .index = cpsr_at, .value = 0x30 } });
+
+    var buffer: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try writeStateDifferences(&writer, cpuFromState(&expected), cpuFromState(&actual));
+
+    try expectEqualStrings("    r15 (user): expected 00000108, found 0000010a\n", writer.buffered());
 }
 
 test "every kind of state difference is reported" {
