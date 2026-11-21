@@ -33,18 +33,27 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     const opcode = cpu.decoded;
     cpu.decoded = cpu.fetched;
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
-    const fetch_address = cpu.registers.read(15) +% 4;
+    const fetch_address = cpu.registers.read(15) +% cpu.instructionWidth();
     cpu.registers.write(15, fetch_address);
     cpu.fetched = cpu.fetchOpcode(bus, fetch_address, cpu.next_fetch);
     cpu.next_fetch = .sequential;
 
-    if (take_interrupt) cpu.enterException(bus, .interrupt) else arm.execute(cpu, bus, opcode);
+    if (take_interrupt) {
+        cpu.enterException(bus, .interrupt);
+    } else if (cpu.registers.cpsr.thumb) {
+        @panic("Thumb instructions are not implemented");
+    } else {
+        arm.execute(cpu, bus, opcode);
+    }
 }
 
+// ARM DDI 0029E, 3.7.
 pub fn jump(cpu: *Cpu, bus: anytype, target: u32) void {
-    cpu.decoded = cpu.fetchOpcode(bus, target, .nonsequential);
-    cpu.fetched = cpu.fetchOpcode(bus, target +% 4, .sequential);
-    cpu.registers.write(15, target +% 4);
+    const first = if (cpu.registers.cpsr.thumb) target & ~@as(u32, 1) else target;
+    const second = first +% cpu.instructionWidth();
+    cpu.decoded = cpu.fetchOpcode(bus, first, .nonsequential);
+    cpu.fetched = cpu.fetchOpcode(bus, second, .sequential);
+    cpu.registers.write(15, second);
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
 }
 
@@ -68,9 +77,15 @@ pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
     cpu.jump(bus, entry.vector);
 }
 
+fn instructionWidth(cpu: *const Cpu) u32 {
+    return if (cpu.registers.cpsr.thumb) 2 else 4;
+}
+
 fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
-    if (cpu.registers.cpsr.thumb) @panic("Thumb state is not implemented");
-    return bus.fetch(u32, address & ~@as(u32, 0b11), access);
+    return if (cpu.registers.cpsr.thumb)
+        bus.fetch(u16, address & ~@as(u32, 0b1), access)
+    else
+        bus.fetch(u32, address & ~@as(u32, 0b11), access);
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -148,6 +163,40 @@ test "the program counter wraps at the top of the address space" {
     cpu.step(&bus);
 
     try expectEqual(0, cpu.registers.read(15));
+}
+
+// ARM DDI 0029G, Table 6-2.
+test "a jump in Thumb state fills the pipeline with two halfword fetches" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.registers.cpsr.thumb = true;
+
+    var bus: RecordingBus = .{};
+    cpu.jump(&bus, 0x200);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x202, cpu.registers.read(15));
+    try expectEqual(0xFDFF, cpu.decoded);
+    try expectEqual(0xFDFD, cpu.fetched);
+}
+
+// ARM DDI 0029E, 3.7.
+test "a jump in Thumb state clears bit 0 of its target and keeps bit 1" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.registers.cpsr.thumb = true;
+
+    var bus: RecordingBus = .{};
+    cpu.jump(&bus, 0x203);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x204, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x204, cpu.registers.read(15));
 }
 
 const mov_r0_1: u32 = 0xE3A0_0001;

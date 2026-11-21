@@ -1050,6 +1050,23 @@ test "with the S bit and destination r15, the current mode's SPSR becomes the CP
     }, bus.recorded());
 }
 
+test "with the S bit and destination r15, an SPSR in Thumb state refills the pipeline with halfword fetches" {
+    var cpu = aboutToExecute(subs_pc_r14_4, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.write(14, 0x204);
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x202, cpu.registers.read(15));
+}
+
 // ARM DDI 0029E, 4.5.4.
 test "without the S bit, destination r15 leaves the CPSR as it was" {
     var cpu = aboutToExecute(mov_pc_r2, 0x100);
@@ -2641,6 +2658,21 @@ test "a block load of r15 with the S bit loads the current mode's registers, the
         .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
         .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
     }, bus.recorded());
+}
+
+test "a block load of r15 with the S bit and an SPSR in Thumb state refills the pipeline with halfword fetches" {
+    var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
+    cpu.registers.cpsr.mode = .irq;
+    cpu.registers.writeSpsr(.fromWord(0x0000_0030));
+
+    var bus: RecordingBus = .{ .read_data = &.{ 0x0300_7F00, 0x200 } };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+    }, bus.recorded()[4..]);
+    try expectEqual(0x202, cpu.registers.read(15));
 }
 
 const ldmia_r0_list_r13_pc: u32 = 0xE890_A000;
