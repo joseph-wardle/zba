@@ -1,9 +1,11 @@
 const std = @import("std");
 const Cpu = @import("../Cpu.zig");
+const arithmetic = @import("arithmetic.zig");
 const Condition = @import("condition.zig").Condition;
 
 pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
     switch (decode(opcode)) {
+        .shift_by_immediate => |instruction| shiftByImmediate(cpu, instruction),
         .branch_exchange => |instruction| branchExchange(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
@@ -14,6 +16,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
 }
 
 const Instruction = union(enum) {
+    shift_by_immediate: ShiftByImmediate,
     branch_exchange: BranchExchange,
     conditional_branch: ConditionalBranch,
     branch: Branch,
@@ -24,6 +27,7 @@ const Instruction = union(enum) {
 
 fn decode(opcode: u16) Instruction {
     switch (@as(u5, @truncate(opcode >> 11))) {
+        0b00000, 0b00001, 0b00010 => return .{ .shift_by_immediate = @fromBackingInt(opcode) },
         0b01000 => {
             if (opcode & 0xFF00 == 0x4700) return .{ .branch_exchange = @fromBackingInt(opcode) };
             return .not_implemented;
@@ -40,6 +44,30 @@ fn decode(opcode: u16) Instruction {
         0b11111 => return .{ .long_branch_suffix = @fromBackingInt(opcode) },
         else => return .not_implemented,
     }
+}
+
+const ShiftByImmediate = packed struct(u16) {
+    destination: u3,
+    source: u3,
+    amount: u5,
+    kind: arithmetic.Shift,
+    format: u3,
+};
+
+// ARM DDI 0029E, 5.1.
+fn shiftByImmediate(cpu: *Cpu, instruction: ShiftByImmediate) void {
+    const flags = cpu.registers.cpsr;
+    const source = cpu.registers.read(instruction.source);
+    const shifted = arithmetic.shiftByEncodedAmount(instruction.kind, source, instruction.amount, flags.carry);
+    writeConditionFlags(cpu, .{ .value = shifted.value, .carry = shifted.carry, .overflow = flags.overflow });
+    cpu.registers.write(instruction.destination, shifted.value);
+}
+
+fn writeConditionFlags(cpu: *Cpu, result: arithmetic.Sum) void {
+    cpu.registers.cpsr.negative = result.value >> 31 != 0;
+    cpu.registers.cpsr.zero = result.value == 0;
+    cpu.registers.cpsr.carry = result.carry;
+    cpu.registers.cpsr.overflow = result.overflow;
 }
 
 const BranchExchange = packed struct(u16) {
@@ -121,6 +149,8 @@ fn aboutToExecute(opcode: u16, address: u32) Cpu {
 const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
+    .{ "00011xxx", .not_implemented },
+    .{ "000xxxxx", .shift_by_immediate },
     .{ "01000111", .branch_exchange },
     .{ "1101111x", .not_implemented },
     .{ "1101xxxx", .conditional_branch },
@@ -148,6 +178,65 @@ test "every encoding decodes to the first class whose pattern selects it, or to 
         } else .not_implemented;
         try expectEqual(expected, @as(InstructionClass, decode(opcode)));
     }
+}
+
+fn flagsOf(cpu: Cpu) u4 {
+    return @intCast(@backingInt(cpu.registers.cpsr) >> 28);
+}
+
+const lsl_r0_r2_0: u16 = 0x0010;
+const lsl_r0_r2_4: u16 = 0x0110;
+const lsr_r0_r2_32: u16 = 0x0810;
+const lsr_r0_r2_4: u16 = 0x0910;
+const asr_r0_r2_32: u16 = 0x1010;
+const asr_r0_r2_4: u16 = 0x1110;
+
+// ARM DDI 0029G, Table 6-4.
+test "a shift by an immediate takes one sequential fetch" {
+    var cpu = aboutToExecute(lsl_r0_r2_4, 0x100);
+    cpu.registers.write(2, 0x34);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x340, cpu.registers.read(0));
+    try expectEqual(0x104, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029E, 5.1 and 4.5.2.
+test "each shift by an encoded amount sets negative, zero and carry from its result" {
+    for ([_]struct { opcode: u16, r2: u32, r0: u32, nzcv: u4 }{
+        .{ .opcode = lsl_r0_r2_4, .r2 = 0x1000_0012, .r0 = 0x0000_0120, .nzcv = 0b0010 },
+        .{ .opcode = lsr_r0_r2_4, .r2 = 0x8000_0010, .r0 = 0x0800_0001, .nzcv = 0b0000 },
+        .{ .opcode = asr_r0_r2_4, .r2 = 0x8000_0018, .r0 = 0xF800_0001, .nzcv = 0b1010 },
+        .{ .opcode = lsl_r0_r2_0, .r2 = 0x0000_0000, .r0 = 0x0000_0000, .nzcv = 0b0110 },
+        .{ .opcode = lsr_r0_r2_32, .r2 = 0x8000_0000, .r0 = 0x0000_0000, .nzcv = 0b0110 },
+        .{ .opcode = asr_r0_r2_32, .r2 = 0x8000_0000, .r0 = 0xFFFF_FFFF, .nzcv = 0b1010 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(2, row.r2);
+        cpu.registers.cpsr.carry = true;
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(row.nzcv, flagsOf(cpu));
+    }
+}
+
+test "a shift by an immediate leaves the overflow flag as it was" {
+    var cpu = aboutToExecute(lsl_r0_r2_4, 0x100);
+    cpu.registers.cpsr.overflow = true;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0b0101, flagsOf(cpu));
 }
 
 const bx_r0: u16 = 0x4700;

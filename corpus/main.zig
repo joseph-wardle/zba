@@ -18,7 +18,6 @@ const skipped = [_][]const u8{
     "thumb_ldrh_strh_reg_offset",
     "thumb_ldrsb_strb_reg_offset",
     "thumb_ldrsh_ldrsb_reg_offset",
-    "thumb_lsl_lsr_asr",
     "thumb_mov_cmp_add_sub",
     "thumb_push_pop",
     "thumb_swi",
