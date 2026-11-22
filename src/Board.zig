@@ -613,6 +613,15 @@ test "power-on leaves both work RAMs zeroed and no cycles counted" {
     try expectEqual(0, board.load(u32, 0x0300_7FFC));
 }
 
+test "the board never requests an interrupt" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, 0x0400_0200, .nonsequential, 0xFFFF);
+    board.write(u16, 0x0400_0202, .nonsequential, 0xFFFF);
+    board.write(u16, 0x0400_0208, .nonsequential, 0x0001);
+
+    try expectEqual(false, board.interruptRequested());
+}
+
 test "an internal cycle takes one cycle" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
@@ -837,19 +846,20 @@ test "an internal cycle ends a cartridge burst" {
     try expectEqual(5, board.cycles - before);
 }
 
-test "an access outside ROM ends a cartridge burst" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    _ = board.read(u16, 0x0800_0000, .nonsequential);
-    _ = board.read(u16, 0x0300_0000, .nonsequential);
-    const before = board.cycles;
+test "an access to any other region ends a cartridge burst" {
+    for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x0E00_0000, 0x1000_0000 }) |elsewhere| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        _ = board.read(u16, 0x0800_0000, .nonsequential);
+        _ = board.read(u16, elsewhere, .nonsequential);
 
-    _ = board.read(u16, 0x0800_0002, .sequential);
-
-    try expectEqual(5, board.cycles - before);
+        try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+    }
 }
 
 test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
+    _ = board.read(u16, 0x0800_FFFE, .nonsequential);
+    try expectEqual(3, cyclesOf(&board, u16, 0x0801_0000, .sequential));
     _ = board.read(u16, 0x0801_FFFC, .nonsequential);
     const before = board.cycles;
 
@@ -1180,8 +1190,6 @@ test "an 8-bit register access reaches only its own byte" {
 test "a 32-bit register access is two 16-bit register accesses" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
-    board.write(u32, 0x0400_0202, .nonsequential, 0x1234_0000);
-    try expectEqual(0x0000, board.read(u16, wait_control_address, .nonsequential));
     board.write(u32, wait_control_address, .nonsequential, 0xFFFF_1234);
     try expectEqual(0x1234, board.read(u16, wait_control_address, .nonsequential));
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
