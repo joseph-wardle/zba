@@ -26,7 +26,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .branch => |instruction| branch(cpu, bus, instruction),
         .long_branch_prefix => |instruction| longBranchPrefix(cpu, instruction),
         .long_branch_suffix => |instruction| longBranchSuffix(cpu, bus, instruction),
-        .not_implemented => std.debug.panic("Thumb encoding 0x{x:0>4} is not implemented", .{opcode}),
+        .undefined => undefinedInstruction(cpu, bus),
     }
 }
 
@@ -50,7 +50,7 @@ const Instruction = union(enum) {
     branch: Branch,
     long_branch_prefix: LongBranchPrefix,
     long_branch_suffix: LongBranchSuffix,
-    not_implemented,
+    undefined,
 };
 
 fn decode(opcode: u16) Instruction {
@@ -71,21 +71,21 @@ fn decode(opcode: u16) Instruction {
         0b10110, 0b10111 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
             if (opcode & 0x0600 == 0x0400) return .{ .push_pop = @fromBackingInt(opcode) };
-            return .not_implemented;
+            return .undefined;
         },
         0b11000, 0b11001 => return .{ .multiple_transfer = @fromBackingInt(opcode) },
         0b11010, 0b11011 => {
             const instruction: ConditionalBranch = @fromBackingInt(opcode);
             return switch (instruction.condition) {
-                .always => .not_implemented,
+                .always => .undefined,
                 .reserved => .software_interrupt,
                 else => .{ .conditional_branch = instruction },
             };
         },
         0b11100 => return .{ .branch = @fromBackingInt(opcode) },
+        0b11101 => return .undefined,
         0b11110 => return .{ .long_branch_prefix = @fromBackingInt(opcode) },
         0b11111 => return .{ .long_branch_suffix = @fromBackingInt(opcode) },
-        else => return .not_implemented,
     }
 }
 
@@ -450,6 +450,12 @@ fn multipleTransfer(cpu: *Cpu, bus: anytype, instruction: MultipleTransfer) void
     });
 }
 
+// ARM DDI 0029G, Table 6-21.
+fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
+    bus.internal();
+    cpu.enterException(bus, .undefined_instruction);
+}
+
 const ConditionalBranch = packed struct(u16) {
     offset: i8,
     condition: Condition,
@@ -528,11 +534,17 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1011x10x", .push_pop },
+    .{ "10110001", .undefined },
+    .{ "1011001x", .undefined },
+    .{ "1011011x", .undefined },
+    .{ "101110xx", .undefined },
+    .{ "1011111x", .undefined },
     .{ "1100xxxx", .multiple_transfer },
-    .{ "11011110", .not_implemented },
+    .{ "11011110", .undefined },
     .{ "11011111", .software_interrupt },
     .{ "1101xxxx", .conditional_branch },
     .{ "11100xxx", .branch },
+    .{ "11101xxx", .undefined },
     .{ "11110xxx", .long_branch_prefix },
     .{ "11111xxx", .long_branch_suffix },
 };
@@ -546,14 +558,14 @@ fn selects(pattern: *const [8]u8, bits: u8) bool {
 }
 
 // ARM DDI 0029E, Figure 5-1.
-test "every encoding decodes to the first class whose pattern selects it, or to none" {
+test "every encoding decodes to the first class whose pattern selects it" {
     for (0..0x100) |index| {
         const bits: u8 = @intCast(index);
         const opcode = @as(u16, bits) << 8;
 
         const expected: InstructionClass = for (classes_by_bits_15_to_8) |class| {
             if (selects(class[0], bits)) break class[1];
-        } else .not_implemented;
+        } else unreachable;
         try expectEqual(expected, @as(InstructionClass, decode(opcode)));
     }
 }
@@ -1544,6 +1556,45 @@ test "a software interrupt enters Supervisor mode in ARM state with IRQs disable
 
         try expectEqual(row.after, @backingInt(cpu.registers.cpsr));
     }
+}
+
+const undefined_in_the_stack_group: u16 = 0xB100;
+const undefined_with_condition_14: u16 = 0xDE00;
+const undefined_after_branch: u16 = 0xE800;
+
+// ARM DDI 0029G, Table 6-21.
+test "an undefined instruction follows its fetch with an internal cycle, then refills the pipeline from address 4 with words" {
+    for ([_]u16{ undefined_in_the_stack_group, undefined_with_condition_14, undefined_after_branch }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x4, .width = 32, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x8, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(0x8, cpu.registers.read(15));
+        try expectEqual(.sequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029G, 2.8.2, Table 2-3 and Table 2-4.
+test "an undefined instruction enters Undefined mode in ARM state with IRQs disabled, leaving the following instruction's address in r14 and the interrupted CPSR in the SPSR" {
+    var cpu = aboutToExecute(undefined_with_condition_14, 0x100);
+    cpu.registers.cpsr = .fromWord(0xF000_0030);
+    cpu.registers.write(14, 0x1234_5678);
+    const interrupted = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0xF000_009B, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x102, cpu.registers.read(14));
+    try expectEqual(interrupted, cpu.registers.readSpsr());
+    try expectEqual(0x1234_5678, cpu.registers.readIn(.user, 14));
 }
 
 const b_0x120_from_0x100: u16 = 0xE00E;

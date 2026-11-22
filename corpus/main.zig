@@ -7,6 +7,7 @@ const skipped = [_][]const u8{
     "thumb_ldm_stm",
     // Leaves bit 0 of r15 set when an empty register list loads an odd word.
     "thumb_push_pop",
+    // Takes condition 14 as a branch that is always taken, not as an undefined instruction.
     "thumb_undefined_bcc",
 };
 
