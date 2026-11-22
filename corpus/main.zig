@@ -4,9 +4,7 @@ const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
     "thumb_ldm_stm",
-    "thumb_ldr_str_imm_offset",
     "thumb_ldr_str_sp_rel",
-    "thumb_ldrb_strb_imm_offset",
     "thumb_ldrh_strh_imm_offset",
     "thumb_push_pop",
     "thumb_swi",

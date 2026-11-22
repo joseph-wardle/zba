@@ -13,6 +13,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .high_register_operation => |instruction| highRegisterOperation(cpu, bus, instruction),
         .pc_relative_load => |instruction| pcRelativeLoad(cpu, bus, instruction),
         .register_offset_transfer => |instruction| registerOffsetTransfer(cpu, bus, instruction),
+        .immediate_offset_transfer => |instruction| immediateOffsetTransfer(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
@@ -31,6 +32,7 @@ const Instruction = union(enum) {
     high_register_operation: HighRegisterOperation,
     pc_relative_load: PcRelativeLoad,
     register_offset_transfer: RegisterOffsetTransfer,
+    immediate_offset_transfer: ImmediateOffsetTransfer,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
@@ -51,6 +53,7 @@ fn decode(opcode: u16) Instruction {
         },
         0b01001 => return .{ .pc_relative_load = @fromBackingInt(opcode) },
         0b01010, 0b01011 => return .{ .register_offset_transfer = @fromBackingInt(opcode) },
+        0b01100, 0b01101, 0b01110, 0b01111 => return .{ .immediate_offset_transfer = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
         0b10110 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
@@ -281,6 +284,28 @@ fn registerOffsetTransfer(cpu: *Cpu, bus: anytype, instruction: RegisterOffsetTr
     }
 }
 
+const ImmediateOffsetTransfer = packed struct(u16) {
+    register: u3,
+    base: u3,
+    offset: u5,
+    load: bool,
+    byte: bool,
+    format: u3,
+};
+
+// ARM DDI 0029E, 5.9.
+fn immediateOffsetTransfer(cpu: *Cpu, bus: anytype, instruction: ImmediateOffsetTransfer) void {
+    const offset = if (instruction.byte) instruction.offset else @as(u32, instruction.offset) << 2;
+    const address = cpu.registers.read(instruction.base) +% offset;
+    if (instruction.load) {
+        load(cpu, bus, if (instruction.byte) .byte else .word, address, instruction.register);
+    } else if (instruction.byte) {
+        store(cpu, bus, u8, address, instruction.register);
+    } else {
+        store(cpu, bus, u32, address, instruction.register);
+    }
+}
+
 const Loaded = enum { word, halfword, byte, signed_halfword, signed_byte };
 
 fn load(cpu: *Cpu, bus: anytype, kind: Loaded, address: u32, destination: u4) void {
@@ -401,6 +426,7 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "010001xx", .high_register_operation },
     .{ "01001xxx", .pc_relative_load },
     .{ "0101xxxx", .register_offset_transfer },
+    .{ "011xxxxx", .immediate_offset_transfer },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
@@ -1014,6 +1040,34 @@ test "each load with a register offset reads at r1 plus r2 and extends or rotate
         }, bus.recorded());
         try expectEqual(row.r0, cpu.registers.read(0));
         try expectEqual(.sequential, cpu.next_fetch);
+    }
+}
+
+const str_r0_r1_5: u16 = 0x6148;
+const ldr_r0_r1_5: u16 = 0x6948;
+const ldr_r0_r1_31: u16 = 0x6FC8;
+const strb_r0_r1_5: u16 = 0x7148;
+const ldrb_r0_r1_5: u16 = 0x7948;
+const ldrb_r0_r1_31: u16 = 0x7FC8;
+
+// ARM DDI 0029E, 5.9.
+test "a transfer with an immediate offset counts the offset from r1 in words for a word and in bytes for a byte" {
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
+        .{ .opcode = str_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } } },
+        .{ .opcode = ldr_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential } } },
+        .{ .opcode = ldr_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_007C, .width = 32, .access = .nonsequential } } },
+        .{ .opcode = strb_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential, .value = 0x78 } } },
+        .{ .opcode = ldrb_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential } } },
+        .{ .opcode = ldrb_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_001F, .width = 8, .access = .nonsequential } } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x1234_5678);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
+        cpu.step(&bus);
+
+        try expectEqual(row.access, bus.recorded()[1]);
     }
 }
 
