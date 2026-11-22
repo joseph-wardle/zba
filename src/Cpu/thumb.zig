@@ -14,6 +14,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .pc_relative_load => |instruction| pcRelativeLoad(cpu, bus, instruction),
         .register_offset_transfer => |instruction| registerOffsetTransfer(cpu, bus, instruction),
         .immediate_offset_transfer => |instruction| immediateOffsetTransfer(cpu, bus, instruction),
+        .halfword_transfer => |instruction| halfwordTransfer(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
@@ -33,6 +34,7 @@ const Instruction = union(enum) {
     pc_relative_load: PcRelativeLoad,
     register_offset_transfer: RegisterOffsetTransfer,
     immediate_offset_transfer: ImmediateOffsetTransfer,
+    halfword_transfer: HalfwordTransfer,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
@@ -54,6 +56,7 @@ fn decode(opcode: u16) Instruction {
         0b01001 => return .{ .pc_relative_load = @fromBackingInt(opcode) },
         0b01010, 0b01011 => return .{ .register_offset_transfer = @fromBackingInt(opcode) },
         0b01100, 0b01101, 0b01110, 0b01111 => return .{ .immediate_offset_transfer = @fromBackingInt(opcode) },
+        0b10000, 0b10001 => return .{ .halfword_transfer = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
         0b10110 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
@@ -306,6 +309,24 @@ fn immediateOffsetTransfer(cpu: *Cpu, bus: anytype, instruction: ImmediateOffset
     }
 }
 
+const HalfwordTransfer = packed struct(u16) {
+    register: u3,
+    base: u3,
+    offset: u5,
+    load: bool,
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.10.
+fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void {
+    const address = cpu.registers.read(instruction.base) +% (@as(u32, instruction.offset) << 1);
+    if (instruction.load) {
+        load(cpu, bus, .halfword, address, instruction.register);
+    } else {
+        store(cpu, bus, u16, address, instruction.register);
+    }
+}
+
 const Loaded = enum { word, halfword, byte, signed_halfword, signed_byte };
 
 fn load(cpu: *Cpu, bus: anytype, kind: Loaded, address: u32, destination: u4) void {
@@ -427,6 +448,7 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "01001xxx", .pc_relative_load },
     .{ "0101xxxx", .register_offset_transfer },
     .{ "011xxxxx", .immediate_offset_transfer },
+    .{ "1000xxxx", .halfword_transfer },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
@@ -1065,6 +1087,28 @@ test "a transfer with an immediate offset counts the offset from r1 in words for
         cpu.registers.write(1, 0x0300_0000);
 
         var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
+        cpu.step(&bus);
+
+        try expectEqual(row.access, bus.recorded()[1]);
+    }
+}
+
+const strh_r0_r1_5: u16 = 0x8148;
+const ldrh_r0_r1_5: u16 = 0x8948;
+const ldrh_r0_r1_31: u16 = 0x8FC8;
+
+// ARM DDI 0029E, 5.10.
+test "a halfword transfer counts its offset from r1 in halfwords" {
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
+        .{ .opcode = strh_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential, .value = 0x5678 } } },
+        .{ .opcode = ldrh_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential } } },
+        .{ .opcode = ldrh_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_003E, .width = 16, .access = .nonsequential } } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x1234_5678);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x80F1} };
         cpu.step(&bus);
 
         try expectEqual(row.access, bus.recorded()[1]);
