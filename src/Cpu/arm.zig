@@ -20,6 +20,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .block_transfer => |instruction| blockTransfer(cpu, bus, instruction),
         .read_status => |instruction| readStatus(cpu, instruction),
         .write_status => |instruction| writeStatus(cpu, instruction),
+        .register_copy => |instruction| registerCopy(cpu, bus, instruction),
         .software_interrupt => cpu.enterException(bus, .software_interrupt),
         .undefined => undefinedInstruction(cpu, bus),
         .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
@@ -38,6 +39,7 @@ const Instruction = union(enum) {
     block_transfer: BlockTransfer,
     read_status: ReadStatus,
     write_status: WriteStatus,
+    register_copy: RegisterCopy,
     software_interrupt,
     undefined,
     not_implemented,
@@ -52,6 +54,7 @@ fn decode(opcode: u32) Instruction {
             if (opcode & 0x0FB0_0010 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0010 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
+            if (opcode & 0x0FB0_0000 == 0x0300_0000) return .{ .register_copy = @fromBackingInt(opcode) };
             if (opcode & 0x0FF0_00F0 == 0x0120_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
@@ -563,6 +566,23 @@ fn writeStatus(cpu: *Cpu, instruction: WriteStatus) void {
     }
 }
 
+const RegisterCopy = packed struct(u32) {
+    format_low: u12,
+    destination: u4,
+    source: u4,
+    format: u8,
+    condition: Condition,
+};
+
+fn registerCopy(cpu: *Cpu, bus: anytype, instruction: RegisterCopy) void {
+    const value = cpu.registers.read(instruction.source);
+    if (instruction.destination == 15) {
+        cpu.jump(bus, value);
+    } else {
+        cpu.registers.write(instruction.destination, value);
+    }
+}
+
 // ARM DDI 0029G, Table 6-21.
 fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
     bus.internal();
@@ -628,6 +648,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00010x00 xxx0", .read_status },
     .{ "00010x10 xxx0", .write_status },
     .{ "00110x10 xxxx", .write_status },
+    .{ "00110x00 xxxx", .register_copy },
     .{ "00010010 0001", .branch_exchange },
     .{ "00x10xx0 xxxx", .not_implemented },
     .{ "00xxxxxx xxxx", .data_processing },
@@ -3379,4 +3400,69 @@ test "a write that sets the CPSR T bit refills nothing and leaves r15 a halfword
     try expectEqual(1, bus.recorded().len);
     try expectEqual(0x10A, cpu.registers.read(15));
     try expectEqual(~@as(u32, 0x104), cpu.decoded);
+}
+
+const copy_r1_to_r0: u32 = 0xE301_0000;
+const copy_r0_to_r3_with_bit_22_and_the_immediate_set: u32 = 0xE340_31F2;
+const copy_pc_to_r0: u32 = 0xE30F_0000;
+const copy_r1_to_pc: u32 = 0xE301_F000;
+
+// png183 gba-tests, arm/psr/psr2.asm, tests 17 and 18.
+test "a status register write from an immediate with bit 21 clear is a register copy: Rn into Rd in one sequential fetch" {
+    var cpu = aboutToExecute(copy_r1_to_r0, 0x100);
+    cpu.registers.cpsr = .fromWord(0x6000_001F);
+    cpu.registers.write(1, 0x1234_5678);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x6000_001F, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x108, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// png183 gba-tests, arm/psr/psr2.asm, tests 19 and 20.
+test "a register copy ignores its immediate and bit 22" {
+    var cpu = aboutToExecute(copy_r0_to_r3_with_bit_22_and_the_immediate_set, 0x100);
+    cpu.registers.write(0, 0xFE);
+    cpu.registers.write(1, 1);
+    cpu.registers.write(2, 42);
+
+    var expected = cpu.registers;
+    expected.write(3, 0xFE);
+    expected.write(15, 0x108);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(expected, cpu.registers);
+}
+
+// png183 gba-tests, arm/psr/psr2.asm, test 16.
+test "r15 as the source of a register copy reads as the instruction's address plus 8" {
+    var cpu = aboutToExecute(copy_pc_to_r0, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x108, cpu.registers.read(0));
+}
+
+test "a register copy into r15 refills the pipeline from the copied value" {
+    var cpu = aboutToExecute(copy_r1_to_pc, 0x100);
+    cpu.registers.write(1, 0x0300_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x0300_0004, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x0300_0004, cpu.registers.read(15));
 }
