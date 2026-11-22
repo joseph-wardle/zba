@@ -952,6 +952,21 @@ test "in User mode a branch and exchange writes the T bit but not the control by
     }
 }
 
+const bx_lr_with_mask_0001: u32 = 0xE121_FF1E;
+
+test "a branch and exchange that changes mode goes to the Rm of the mode it left" {
+    var cpu = aboutToExecute(bx_lr_with_mask_0001, 0x100);
+    cpu.registers.cpsr = .fromWord(0x0000_001F);
+    cpu.registers.write(14, 0x0300_0011);
+    cpu.registers.writeIn(.fiq, 14, 0x0400_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x0300_0010, bus.recorded()[1].fetch.address);
+}
+
 const bx_r0_writing_the_spsr: u32 = 0xE16F_FF10;
 const bx_r0_writing_the_spsr_with_mask_1000: u32 = 0xE168_FF10;
 
