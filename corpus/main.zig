@@ -3,18 +3,11 @@ const Cpu = @import("Cpu");
 const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
+    // The corpus leaves bit 0 of r15 set when an empty register list loads an odd word.
     "thumb_ldm_stm",
-    "thumb_ldr_pc_rel",
-    "thumb_ldr_str_imm_offset",
-    "thumb_ldr_str_reg_offset",
-    "thumb_ldr_str_sp_rel",
-    "thumb_ldrb_strb_imm_offset",
-    "thumb_ldrh_strh_imm_offset",
-    "thumb_ldrh_strh_reg_offset",
-    "thumb_ldrsb_strb_reg_offset",
-    "thumb_ldrsh_ldrsb_reg_offset",
+    // The corpus leaves bit 0 of r15 set when an empty register list loads an odd word.
     "thumb_push_pop",
-    "thumb_swi",
+    // The corpus takes condition 14 as a branch that is always taken, not as an undefined instruction.
     "thumb_undefined_bcc",
 };
 

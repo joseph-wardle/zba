@@ -67,6 +67,10 @@ pub fn signedHalfwordAsLoaded(address: u32, datum: u16) u32 {
     return @bitCast(@as(i32, halfword >> places));
 }
 
+pub fn signExtended(byte: u8) u32 {
+    return @bitCast(@as(i32, @as(i8, @bitCast(byte))));
+}
+
 pub const Signedness = enum(u1) { unsigned, signed };
 
 pub const Product = struct { value: u32, carry: bool, cycles: u3 };
@@ -311,6 +315,11 @@ test "a halfword loaded from an odd address is rotated right eight places as a w
 test "a signed halfword loaded from an odd address is the sign-extended high byte" {
     try expectEqual(0xFFFF_FF80, signedHalfwordAsLoaded(0x0300_0001, 0x80F1));
     try expectEqual(0x0000_007F, signedHalfwordAsLoaded(0x0300_0003, 0x7F81));
+}
+
+test "a byte is extended with its sign" {
+    try expectEqual(0x0000_007F, signExtended(0x7F));
+    try expectEqual(0xFFFF_FF80, signExtended(0x80));
 }
 
 // ARM DDI 0029E, 4.7.
