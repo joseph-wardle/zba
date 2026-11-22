@@ -49,8 +49,8 @@ fn decode(opcode: u32) Instruction {
             if (opcode & 0x0F80_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
             if (opcode & 0x0F80_00F0 == 0x0080_0090) return .{ .multiply_long = @fromBackingInt(opcode) };
             if (opcode & 0x0F00_00F0 == 0x0100_0090) return .{ .swap = @fromBackingInt(opcode) };
-            if (opcode & 0x0FB0_00F0 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
-            if (opcode & 0x0FB0_00F0 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
+            if (opcode & 0x0FB0_0010 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
+            if (opcode & 0x0FB0_0010 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FF0_00F0 == 0x0120_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
 
@@ -537,10 +537,11 @@ const WriteStatus = packed struct(u32) {
 
 fn writeStatus(cpu: *Cpu, instruction: WriteStatus) void {
     const immediate: RotatedImmediate = @bitCast(instruction.operand);
+    const shifted: ShiftedRegister = @bitCast(instruction.operand);
     const source = if (instruction.immediate)
         arithmetic.shift(.rotate_right, immediate.value, 2 * @as(u8, immediate.half_rotation), cpu.registers.cpsr.carry).value
     else
-        cpu.registers.read(@truncate(instruction.operand));
+        arithmetic.shiftByEncodedAmount(shifted.kind, cpu.registers.read(shifted.register), shifted.amount, cpu.registers.cpsr.carry).value;
 
     var written_bits: u32 = 0;
     if (instruction.writes_bits_7_to_0) written_bits |= 0x0000_00FF;
@@ -624,8 +625,8 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00001xxx 1001", .multiply_long },
     .{ "0001xxxx 1001", .swap },
     .{ "000xxxxx 1xx1", .halfword_transfer },
-    .{ "00010x00 0000", .read_status },
-    .{ "00010x10 0000", .write_status },
+    .{ "00010x00 xxx0", .read_status },
+    .{ "00010x10 xxx0", .write_status },
     .{ "00110x10 xxxx", .write_status },
     .{ "00010010 0001", .branch_exchange },
     .{ "00x10xx0 xxxx", .not_implemented },
@@ -3161,6 +3162,22 @@ test "a status register read into r15 writes r15 without refilling the pipeline"
     try expectEqual(.sequential, cpu.next_fetch);
 }
 
+const mrs_r0_cpsr_with_bits_7_to_5_set: u32 = 0xE10F_00E0;
+
+// png183 gba-tests, arm/psr/psr2.asm, test 15.
+test "a status register read ignores bits 7 to 5" {
+    var cpu = aboutToExecute(mrs_r0_cpsr_with_bits_7_to_5_set, 0x100);
+    cpu.registers.cpsr = .fromWord(0xF000_001F);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0xF000_001F, cpu.registers.read(0));
+}
+
 const msr_cpsr_all_r0: u32 = 0xE129_F000;
 const msr_cpsr_flg_r0: u32 = 0xE128_F000;
 const msr_cpsr_flg_0xf0000000: u32 = 0xE328_F20F;
@@ -3310,6 +3327,44 @@ test "a status register write from r15 writes the instruction's address plus 8" 
     cpu.step(&bus);
 
     try expectEqual(0x9000_0010, @backingInt(cpu.registers.cpsr));
+}
+
+const msr_cpsr_flg_r2_lsl_31: u32 = 0xE128_FF82;
+const msr_cpsr_flg_r2_ror_2: u32 = 0xE128_F162;
+const msr_cpsr_flg_r2_rrx: u32 = 0xE128_F062;
+const msr_cpsr_ctl_r2_lsl_1: u32 = 0xE121_F082;
+
+// png183 gba-tests, arm/psr/psr2.asm, tests 9 to 11.
+test "a status register write from a register shifts it by an encoded amount" {
+    for ([_]struct { opcode: u32, r2: u32, cpsr: u32, written: u32 }{
+        .{ .opcode = msr_cpsr_flg_r2_lsl_31, .r2 = 0x0000_0001, .cpsr = 0x0000_001F, .written = 0x8000_001F },
+        .{ .opcode = msr_cpsr_flg_r2_ror_2, .r2 = 0x0000_0001, .cpsr = 0x0000_001F, .written = 0x4000_001F },
+        .{ .opcode = msr_cpsr_flg_r2_rrx, .r2 = 0xF000_0000, .cpsr = 0x0000_001F, .written = 0x7800_001F },
+        .{ .opcode = msr_cpsr_flg_r2_rrx, .r2 = 0x0000_0000, .cpsr = 0x2000_001F, .written = 0x8000_001F },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(row.cpsr);
+        cpu.registers.write(2, row.r2);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(row.written, @backingInt(cpu.registers.cpsr));
+    }
+}
+
+test "the shift in a status register write leaves the carry flag as it was" {
+    var cpu = aboutToExecute(msr_cpsr_ctl_r2_lsl_1, 0x100);
+    cpu.registers.cpsr = .fromWord(0x0000_001F);
+    cpu.registers.write(2, 0x8000_0008);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0000_0010, @backingInt(cpu.registers.cpsr));
 }
 
 test "a write that sets the CPSR T bit refills nothing and leaves r15 a halfword past the last fetch" {
