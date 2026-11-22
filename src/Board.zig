@@ -3,12 +3,16 @@ const Cpu = @import("Cpu.zig");
 const Board = @This();
 
 cycles: u64,
+rom: []const u8,
+cartridge_mid_burst: bool,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
-pub fn powerOn() Board {
+pub fn powerOn(rom: []const u8) Board {
     return .{
         .cycles = 0,
+        .rom = rom,
+        .cartridge_mid_burst = false,
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -18,18 +22,21 @@ pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Acces
     return board.read(Word, address, access);
 }
 
-pub fn read(board: *Board, comptime Data: type, address: u32, _: Cpu.Access) Data {
-    for (0..accessCycles(Data, address)) |_| board.tick();
-    return board.load(Data, address);
+pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
+    const aligned = alignedFor(Data, address);
+    board.spendAccessCycles(Data, aligned, access);
+    return board.load(Data, aligned);
 }
 
-pub fn write(board: *Board, comptime Data: type, address: u32, _: Cpu.Access, value: Data) void {
-    for (0..accessCycles(Data, address)) |_| board.tick();
-    board.store(Data, address, value);
+pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
+    const aligned = alignedFor(Data, address);
+    board.spendAccessCycles(Data, aligned, access);
+    board.store(Data, aligned, value);
 }
 
 pub fn internal(board: *Board) void {
     board.tick();
+    board.cartridge_mid_burst = false;
 }
 
 pub fn lock(_: *Board) void {}
@@ -42,6 +49,15 @@ pub fn interruptRequested(_: *const Board) bool {
 
 fn tick(board: *Board) void {
     board.cycles += 1;
+}
+
+fn alignedFor(comptime Data: type, address: u32) u32 {
+    return address & ~@as(u32, @sizeOf(Data) - 1);
+}
+
+fn spendAccessCycles(board: *Board, comptime Data: type, aligned: u32, access: Cpu.Access) void {
+    for (0..board.accessCycles(Data, aligned, access)) |_| board.tick();
+    board.cartridge_mid_burst = Region.of(aligned) == .rom;
 }
 
 const Region = enum {
@@ -72,26 +88,46 @@ const Region = enum {
     }
 };
 
-fn accessCycles(comptime Data: type, address: u32) u32 {
-    return switch (Region.of(address)) {
+const rom_range_size = 32 * 1024 * 1024;
+const rom_burst_size = 128 * 1024;
+const rom_nonsequential_cycles = 5;
+const rom_sequential_cycles = [3]u32{ 3, 5, 9 };
+
+fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: Cpu.Access) u32 {
+    return switch (Region.of(aligned)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .on_chip_ram => 1,
-        .bios, .io, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => 1,
+        .rom => {
+            const continues_burst = access == .sequential and board.cartridge_mid_burst and aligned % rom_burst_size != 0;
+            const sequential = rom_sequential_cycles[(aligned - 0x0800_0000) / rom_range_size];
+            const first = if (continues_burst) sequential else rom_nonsequential_cycles;
+            return if (Data == u32) first + sequential else first;
+        },
+        .bios, .io, .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => 1,
     };
 }
 
-fn load(board: *const Board, comptime Data: type, address: u32) Data {
-    const aligned = address & ~@as(u32, @sizeOf(Data) - 1);
-    return switch (Region.of(address)) {
+fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
+    return switch (Region.of(aligned)) {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),
-        .bios, .io, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => 0,
+        .rom => {
+            var bytes: [@sizeOf(Data)]u8 = undefined;
+            for (&bytes, aligned % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
+            return std.mem.readInt(Data, &bytes, .little);
+        },
+        .bios, .io, .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => 0,
     };
 }
 
-fn store(board: *Board, comptime Data: type, address: u32, value: Data) void {
-    const aligned = address & ~@as(u32, @sizeOf(Data) - 1);
-    switch (Region.of(address)) {
+fn romByte(board: *const Board, offset: usize) u8 {
+    if (offset < board.rom.len) return board.rom[offset];
+    const address_lines: u16 = @truncate(offset / 2);
+    return @truncate(address_lines >> @intCast(8 * (offset % 2)));
+}
+
+fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
+    switch (Region.of(aligned)) {
         .on_board_ram => std.mem.writeInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], value, .little),
         .on_chip_ram => std.mem.writeInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], value, .little),
         .bios, .io, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => {},
@@ -101,7 +137,7 @@ fn store(board: *Board, comptime Data: type, address: u32, value: Data) void {
 const expectEqual = std.testing.expectEqual;
 
 test "power-on leaves both work RAMs zeroed and no cycles counted" {
-    const board: Board = .powerOn();
+    const board: Board = .powerOn(&.{});
 
     try expectEqual(0, board.cycles);
     try expectEqual(0, board.load(u32, 0x0203_FFFC));
@@ -109,7 +145,7 @@ test "power-on leaves both work RAMs zeroed and no cycles counted" {
 }
 
 test "an internal cycle takes one cycle" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.internal();
 
@@ -117,7 +153,7 @@ test "an internal cycle takes one cycle" {
 }
 
 test "an on-board RAM access takes three cycles per 16-bit bus access" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     _ = board.read(u8, 0x0200_0000, .nonsequential);
     try expectEqual(3, board.cycles);
@@ -134,7 +170,7 @@ test "an on-board RAM access takes three cycles per 16-bit bus access" {
 }
 
 test "an on-chip RAM access takes one cycle at any width" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     _ = board.read(u8, 0x0300_0000, .nonsequential);
     _ = board.read(u16, 0x0300_0000, .sequential);
@@ -147,7 +183,7 @@ test "an on-chip RAM access takes one cycle at any width" {
 }
 
 test "work RAM holds data little-endian" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u32, 0x0200_0010, .nonsequential, 0x4433_2211);
     board.write(u32, 0x0300_0010, .nonsequential, 0x8877_6655);
@@ -159,7 +195,7 @@ test "work RAM holds data little-endian" {
 }
 
 test "a narrow write leaves the neighbouring bytes alone" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
     board.write(u32, 0x0200_0000, .nonsequential, 0xFFFF_FFFF);
     board.write(u32, 0x0300_0000, .nonsequential, 0xFFFF_FFFF);
 
@@ -171,7 +207,7 @@ test "a narrow write leaves the neighbouring bytes alone" {
 }
 
 test "on-board RAM repeats every 256 KB through its whole region" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u32, 0x0200_0000, .nonsequential, 0x1234_5678);
     board.write(u32, 0x02FF_FFFC, .nonsequential, 0x9ABC_DEF0);
@@ -181,7 +217,7 @@ test "on-board RAM repeats every 256 KB through its whole region" {
 }
 
 test "on-chip RAM repeats every 32 KB through its whole region" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u32, 0x0300_0000, .nonsequential, 0x1234_5678);
     board.write(u32, 0x03FF_FFFC, .nonsequential, 0x9ABC_DEF0);
@@ -191,7 +227,7 @@ test "on-chip RAM repeats every 32 KB through its whole region" {
 }
 
 test "the two work RAMs are separate memories" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u32, 0x0200_0000, .nonsequential, 0x1234_5678);
 
@@ -199,7 +235,7 @@ test "the two work RAMs are separate memories" {
 }
 
 test "a 32-bit access ignores the low two address bits" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u32, 0x0200_0007, .nonsequential, 0x1234_5678);
     board.write(u32, 0x0300_0007, .nonsequential, 0x9ABC_DEF0);
@@ -210,7 +246,7 @@ test "a 32-bit access ignores the low two address bits" {
 }
 
 test "a 16-bit access ignores the low address bit" {
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
 
     board.write(u16, 0x0200_0003, .nonsequential, 0x1234);
     board.write(u16, 0x0300_0003, .nonsequential, 0x5678);
@@ -222,7 +258,7 @@ test "a 16-bit access ignores the low address bit" {
 test "the CPU runs a program in on-board RAM that stores to on-chip RAM" {
     const mov_r0_0x03000000: u32 = 0xE3A0_0403;
     const str_r0_at_r0: u32 = 0xE580_0000;
-    var board: Board = .powerOn();
+    var board: Board = .powerOn(&.{});
     board.store(u32, 0x0200_0000, mov_r0_0x03000000);
     board.store(u32, 0x0200_0004, str_r0_at_r0);
     var cpu: Cpu = .powerOn(&board);
@@ -237,4 +273,146 @@ test "the CPU runs a program in on-board RAM that stores to on-chip RAM" {
     cpu.step(&board);
     try expectEqual(25, board.cycles - before_jump);
     try expectEqual(0x0300_0000, board.load(u32, 0x0300_0000));
+}
+
+test "the ROM image appears in all three of its address ranges" {
+    var board: Board = .powerOn(&.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 });
+
+    try expectEqual(0x4433_2211, board.read(u32, 0x0800_0000, .nonsequential));
+    try expectEqual(0x8877, board.read(u16, 0x0A00_0006, .nonsequential));
+    try expectEqual(0x66, board.read(u8, 0x0C00_0005, .nonsequential));
+}
+
+test "ROM beyond the image reads as its halfword address, and the image is not repeated" {
+    var board: Board = .powerOn(&.{ 0x11, 0x22, 0x33, 0x44 });
+
+    try expectEqual(0x0002, board.read(u16, 0x0800_0004, .nonsequential));
+    try expectEqual(0x0003_0002, board.read(u32, 0x0800_0004, .nonsequential));
+    try expectEqual(0x5678, board.read(u16, 0x0802_ACF0, .nonsequential));
+    try expectEqual(0x78, board.read(u8, 0x0802_ACF0, .nonsequential));
+    try expectEqual(0x56, board.read(u8, 0x0802_ACF1, .nonsequential));
+    try expectEqual(0xFFFF, board.read(u16, 0x09FF_FFFE, .nonsequential));
+    try expectEqual(0x0000_FFFF, board.read(u32, 0x0801_FFFC, .nonsequential) >> 16);
+    try expectEqual(0x0001_0000, board.read(u32, 0x0A02_0000, .nonsequential));
+}
+
+test "an access that straddles the end of the ROM image takes each byte from its own side" {
+    var board: Board = .powerOn(&.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+
+    try expectEqual(0x0003_6655, board.read(u32, 0x0800_0004, .nonsequential));
+}
+
+test "a write to ROM changes nothing" {
+    var board: Board = .powerOn(&.{ 0x11, 0x22, 0x33, 0x44 });
+
+    board.write(u32, 0x0800_0000, .nonsequential, 0xFFFF_FFFF);
+    board.write(u16, 0x0800_0004, .nonsequential, 0xFFFF);
+
+    try expectEqual(0x4433_2211, board.read(u32, 0x0800_0000, .nonsequential));
+    try expectEqual(0x0002, board.read(u16, 0x0800_0004, .nonsequential));
+}
+
+test "a nonsequential ROM access takes five cycles in every range" {
+    var board: Board = .powerOn(&.{});
+
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    try expectEqual(5, board.cycles);
+    _ = board.read(u8, 0x0A00_0000, .nonsequential);
+    try expectEqual(10, board.cycles);
+    board.write(u16, 0x0C00_0000, .nonsequential, 0);
+    try expectEqual(15, board.cycles);
+}
+
+test "a sequential ROM access takes three, five or nine cycles by range" {
+    var board: Board = .powerOn(&.{});
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    const after_first = board.cycles;
+
+    _ = board.read(u16, 0x0800_0002, .sequential);
+    try expectEqual(3, board.cycles - after_first);
+    _ = board.read(u8, 0x0BFF_FFFF, .sequential);
+    try expectEqual(8, board.cycles - after_first);
+    board.write(u16, 0x0DFF_FFFE, .sequential, 0);
+    try expectEqual(17, board.cycles - after_first);
+}
+
+test "a 32-bit ROM access is two bus accesses, the second always sequential" {
+    var board: Board = .powerOn(&.{});
+
+    _ = board.read(u32, 0x0800_0000, .nonsequential);
+    try expectEqual(8, board.cycles);
+    _ = board.read(u32, 0x0800_0004, .sequential);
+    try expectEqual(14, board.cycles);
+    _ = board.read(u32, 0x0A00_0000, .nonsequential);
+    try expectEqual(24, board.cycles);
+    _ = board.read(u32, 0x0C00_0004, .sequential);
+    try expectEqual(42, board.cycles);
+}
+
+test "the first ROM access after power-on is timed as nonsequential whatever the CPU claims" {
+    var board: Board = .powerOn(&.{});
+
+    _ = board.read(u16, 0x0800_0002, .sequential);
+
+    try expectEqual(5, board.cycles);
+}
+
+test "an internal cycle ends a cartridge burst" {
+    var board: Board = .powerOn(&.{});
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    const before = board.cycles;
+
+    _ = board.read(u16, 0x0800_0002, .sequential);
+
+    try expectEqual(5, board.cycles - before);
+}
+
+test "an access outside ROM ends a cartridge burst" {
+    var board: Board = .powerOn(&.{});
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    _ = board.read(u16, 0x0300_0000, .nonsequential);
+    const before = board.cycles;
+
+    _ = board.read(u16, 0x0800_0002, .sequential);
+
+    try expectEqual(5, board.cycles - before);
+}
+
+test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
+    var board: Board = .powerOn(&.{});
+    _ = board.read(u16, 0x0801_FFFC, .nonsequential);
+    const before = board.cycles;
+
+    _ = board.read(u16, 0x0801_FFFE, .sequential);
+    try expectEqual(3, board.cycles - before);
+    _ = board.read(u16, 0x0802_0001, .sequential);
+    try expectEqual(8, board.cycles - before);
+    _ = board.read(u32, 0x0802_0004, .sequential);
+    try expectEqual(14, board.cycles - before);
+}
+
+test "the CPU runs a program in ROM, and its fetch after an internal cycle is timed as nonsequential" {
+    const mov_r0_3: u32 = 0xE3A0_0003;
+    const mul_r1_r0_r0: u32 = 0xE001_0090;
+    var rom: [12]u8 = undefined;
+    std.mem.writeInt(u32, rom[0..4], mov_r0_3, .little);
+    std.mem.writeInt(u32, rom[4..8], mul_r1_r0_r0, .little);
+    std.mem.writeInt(u32, rom[8..12], mov_r0_3, .little);
+    var board: Board = .powerOn(&rom);
+    var cpu: Cpu = .powerOn(&board);
+
+    const before_jump = board.cycles;
+    cpu.jump(&board, 0x0800_0000);
+    try expectEqual(8 + 6, board.cycles - before_jump);
+
+    cpu.step(&board);
+    try expectEqual(14 + 6, board.cycles - before_jump);
+
+    cpu.step(&board);
+    try expectEqual(20 + 6 + 1, board.cycles - before_jump);
+    try expectEqual(9, cpu.registers.read(1));
+
+    cpu.step(&board);
+    try expectEqual(27 + 8, board.cycles - before_jump);
 }
