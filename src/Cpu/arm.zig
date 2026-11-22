@@ -46,9 +46,9 @@ const Instruction = union(enum) {
 fn decode(opcode: u32) Instruction {
     switch (@as(u3, @truncate(opcode >> 25))) {
         0b000, 0b001 => {
-            if (opcode & 0x0FC0_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
+            if (opcode & 0x0F80_00F0 == 0x0000_0090) return .{ .multiply = @fromBackingInt(opcode) };
             if (opcode & 0x0F80_00F0 == 0x0080_0090) return .{ .multiply_long = @fromBackingInt(opcode) };
-            if (opcode & 0x0FB0_00F0 == 0x0100_0090) return .{ .swap = @fromBackingInt(opcode) };
+            if (opcode & 0x0F00_00F0 == 0x0100_0090) return .{ .swap = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_00F0 == 0x0100_0000) return .{ .read_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_00F0 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
@@ -619,12 +619,12 @@ test "a condition is judged against the CPSR flags, not the current mode's SPSR"
 const InstructionClass = std.meta.Tag(Instruction);
 
 const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionClass }{
-    .{ "000000xx 1001", .multiply },
+    .{ "00000xxx 1001", .multiply },
     .{ "00001xxx 1001", .multiply_long },
-    .{ "00010x00 1001", .swap },
+    .{ "0001xxxx 1001", .swap },
     .{ "000xxxxx 1011", .halfword_transfer },
     .{ "000xxxx1 11x1", .halfword_transfer },
-    .{ "000xxxxx 1xx1", .not_implemented },
+    .{ "000xxxx0 11x1", .not_implemented },
     .{ "00010x00 0000", .read_status },
     .{ "00010x10 0000", .write_status },
     .{ "00110x10 xxxx", .write_status },
@@ -1253,6 +1253,24 @@ test "a multiply without the accumulate bit ignores Rn" {
     cpu.step(&bus);
 
     try expectEqual(15, cpu.registers.read(0));
+}
+
+const mul_r0_r1_r0_with_bit_22_set: u32 = 0xE040_0091;
+
+// png183 gba-tests, arm/multiply.asm, tests 334 to 336.
+test "a multiply ignores bit 22" {
+    var cpu = aboutToExecute(mul_r0_r1_r0_with_bit_22_set, 0x100);
+    cpu.registers.write(0, 0xFFFF_FFFC);
+    cpu.registers.write(1, 8);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0xFFFF_FFE0, cpu.registers.read(0));
 }
 
 // ARM DDI 0029E, 4.7 and 4.7.2.
@@ -2316,6 +2334,29 @@ test "a swap ignores bits 11 to 8" {
 
     try expectEqual(0x0300_0000, bus.recorded()[2].read.address);
     try expectEqual(0x1234_5678, cpu.registers.read(0));
+}
+
+const swpb_r1_r0_at_r11_with_bits_23_21_and_20_set: u32 = 0xE1FB_1090;
+
+// png183 gba-tests, arm/data_swap.asm, tests 457 and 458.
+test "a swap ignores bits 23, 21 and 20" {
+    var cpu = aboutToExecute(swpb_r1_r0_at_r11_with_bits_23_21_and_20_set, 0x100);
+    cpu.registers.write(0, 0x11);
+    cpu.registers.write(11, 0x0300_0000);
+
+    var bus: RecordingBus = .{ .read_data = &.{0x7F} };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .lock,
+        .{ .read = .{ .address = 0x0300_0000, .width = 8, .access = .nonsequential } },
+        .{ .write = .{ .address = 0x0300_0000, .width = 8, .access = .nonsequential, .value = 0x11 } },
+        .unlock,
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x7F, cpu.registers.read(1));
+    try expectEqual(0x0300_0000, cpu.registers.read(11));
 }
 
 const swp_r0_r2_at_pc: u32 = 0xE10F_0092;
