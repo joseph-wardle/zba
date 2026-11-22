@@ -11,6 +11,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .immediate_operation => |instruction| immediateOperation(cpu, instruction),
         .alu_operation => |instruction| aluOperation(cpu, bus, instruction),
         .high_register_operation => |instruction| highRegisterOperation(cpu, bus, instruction),
+        .pc_relative_load => |instruction| pcRelativeLoad(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
@@ -27,6 +28,7 @@ const Instruction = union(enum) {
     immediate_operation: ImmediateOperation,
     alu_operation: AluOperation,
     high_register_operation: HighRegisterOperation,
+    pc_relative_load: PcRelativeLoad,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
@@ -45,6 +47,7 @@ fn decode(opcode: u16) Instruction {
             if (opcode & 0x0400 == 0) return .{ .alu_operation = @fromBackingInt(opcode) };
             return .{ .high_register_operation = @fromBackingInt(opcode) };
         },
+        0b01001 => return .{ .pc_relative_load = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
         0b10110 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
@@ -231,6 +234,24 @@ fn highRegisterOperation(cpu: *Cpu, bus: anytype, instruction: HighRegisterOpera
     }
 }
 
+const PcRelativeLoad = packed struct(u16) {
+    offset: u8,
+    destination: u3,
+    format: u5,
+};
+
+// ARM DDI 0029E, 5.6.
+fn pcRelativeLoad(cpu: *Cpu, bus: anytype, instruction: PcRelativeLoad) void {
+    const base = cpu.registers.read(15) & ~@as(u32, 2);
+    load(cpu, bus, base +% (@as(u32, instruction.offset) << 2), instruction.destination);
+}
+
+fn load(cpu: *Cpu, bus: anytype, address: u32, destination: u4) void {
+    const value = bus.read(u32, address, .nonsequential);
+    bus.internal();
+    cpu.registers.write(destination, value);
+}
+
 const LoadAddress = packed struct(u16) {
     offset: u8,
     destination: u3,
@@ -330,6 +351,7 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "001xxxxx", .immediate_operation },
     .{ "010000xx", .alu_operation },
     .{ "010001xx", .high_register_operation },
+    .{ "01001xxx", .pc_relative_load },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
@@ -845,6 +867,43 @@ test "a branch and exchange ignores bit 7 and bits 2 to 0" {
 
     try expectEqual(0x200, bus.recorded()[1].fetch.address);
     try expectEqual(0, cpu.registers.read(14));
+}
+
+const ldr_r0_pc_0x10: u16 = 0x4804;
+const ldr_r0_pc_0x3fc: u16 = 0x48FF;
+
+// ARM DDI 0029G, Table 6-9.
+test "a PC-relative load follows its fetch with a nonsequential read and an internal cycle" {
+    var cpu = aboutToExecute(ldr_r0_pc_0x10, 0x100);
+
+    var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .read = .{ .address = 0x114, .width = 32, .access = .nonsequential } },
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x104, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029E, 5.6.
+test "a PC-relative load reads the word at its offset in words from r15 with bit 1 clear" {
+    for ([_]struct { opcode: u16, address: u32, read_from: u32 }{
+        .{ .opcode = ldr_r0_pc_0x10, .address = 0x100, .read_from = 0x114 },
+        .{ .opcode = ldr_r0_pc_0x10, .address = 0x102, .read_from = 0x114 },
+        .{ .opcode = ldr_r0_pc_0x3fc, .address = 0x100, .read_from = 0x500 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, row.address);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
+        cpu.step(&bus);
+
+        try expectEqual(row.read_from, bus.recorded()[1].read.address);
+        try expectEqual(0x1234_5678, cpu.registers.read(0));
+    }
 }
 
 const add_r0_pc_0x10: u16 = 0xA004;
