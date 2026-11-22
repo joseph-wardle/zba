@@ -450,12 +450,6 @@ fn multipleTransfer(cpu: *Cpu, bus: anytype, instruction: MultipleTransfer) void
     });
 }
 
-// ARM DDI 0029G, Table 6-21.
-fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
-    bus.internal();
-    cpu.enterException(bus, .undefined_instruction);
-}
-
 const ConditionalBranch = packed struct(u16) {
     offset: i8,
     condition: Condition,
@@ -499,6 +493,12 @@ fn longBranchSuffix(cpu: *Cpu, bus: anytype, instruction: LongBranchSuffix) void
     const target = cpu.registers.read(14) +% (@as(u32, instruction.offset) << 1);
     cpu.registers.write(14, return_address | 1);
     cpu.jump(bus, target);
+}
+
+// ARM DDI 0029G, Table 6-21.
+fn undefinedInstruction(cpu: *Cpu, bus: anytype) void {
+    bus.internal();
+    cpu.enterException(bus, .undefined_instruction);
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -1397,9 +1397,18 @@ test "a multiple store writes its list from the base upwards and the base past t
 
 // ARM DDI 0029E, 5.15 and 4.11.6.
 test "a multiple load reads its list from the base upwards and writes the base past the block, unless the base is in the list" {
-    for ([_]struct { opcode: u16, read_data: []const u32, r1: u32 }{
-        .{ .opcode = ldmia_r1_list_r0, .read_data = &.{0x11}, .r1 = 0x0300_0004 },
-        .{ .opcode = ldmia_r1_list_r0_r1, .read_data = &.{ 0x11, 0x22 }, .r1 = 0x22 },
+    for ([_]struct { opcode: u16, read_data: []const u32, cycles: []const RecordingBus.Cycle, r1: u32 }{
+        .{ .opcode = ldmia_r1_list_r0, .read_data = &.{0x11}, .r1 = 0x0300_0004, .cycles = &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+            .internal,
+        } },
+        .{ .opcode = ldmia_r1_list_r0_r1, .read_data = &.{ 0x11, 0x22 }, .r1 = 0x22, .cycles = &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } },
+            .{ .read = .{ .address = 0x0300_0004, .width = 32, .access = .sequential } },
+            .internal,
+        } },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(1, 0x0300_0000);
@@ -1407,10 +1416,10 @@ test "a multiple load reads its list from the base upwards and writes the base p
         var bus: RecordingBus = .{ .read_data = row.read_data };
         cpu.step(&bus);
 
-        try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } }, bus.recorded()[1]);
-        try expectEqual(RecordingBus.Cycle.internal, bus.recorded()[bus.recorded().len - 1]);
+        try expectEqualSlices(RecordingBus.Cycle, row.cycles, bus.recorded());
         try expectEqual(0x11, cpu.registers.read(0));
         try expectEqual(row.r1, cpu.registers.read(1));
+        try expectEqual(.sequential, cpu.next_fetch);
     }
 }
 
