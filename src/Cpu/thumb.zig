@@ -1057,12 +1057,12 @@ test "a branch and exchange ignores bit 7 and bits 2 to 0" {
     try expectEqual(0, cpu.registers.read(14));
 }
 
-const ldr_r0_pc_0x10: u16 = 0x4804;
-const ldr_r0_pc_0x3fc: u16 = 0x48FF;
+const ldr_r3_pc_0x10: u16 = 0x4B04;
+const ldr_r3_pc_0x3fc: u16 = 0x4BFF;
 
 // ARM DDI 0029G, Table 6-9.
 test "a PC-relative load follows its fetch with a nonsequential read and an internal cycle" {
-    var cpu = aboutToExecute(ldr_r0_pc_0x10, 0x100);
+    var cpu = aboutToExecute(ldr_r3_pc_0x10, 0x100);
 
     var bus: RecordingBus = .{ .read_data = &.{0x1234_5678} };
     cpu.step(&bus);
@@ -1072,7 +1072,7 @@ test "a PC-relative load follows its fetch with a nonsequential read and an inte
         .{ .read = .{ .address = 0x114, .width = 32, .access = .nonsequential } },
         .internal,
     }, bus.recorded());
-    try expectEqual(0x1234_5678, cpu.registers.read(0));
+    try expectEqual(0x1234_5678, cpu.registers.read(3));
     try expectEqual(0x104, cpu.registers.read(15));
     try expectEqual(.sequential, cpu.next_fetch);
 }
@@ -1080,9 +1080,9 @@ test "a PC-relative load follows its fetch with a nonsequential read and an inte
 // ARM DDI 0029E, 5.6.
 test "a PC-relative load reads the word at its offset in words from r15 with bit 1 clear" {
     for ([_]struct { opcode: u16, address: u32, read_from: u32 }{
-        .{ .opcode = ldr_r0_pc_0x10, .address = 0x100, .read_from = 0x114 },
-        .{ .opcode = ldr_r0_pc_0x10, .address = 0x102, .read_from = 0x114 },
-        .{ .opcode = ldr_r0_pc_0x3fc, .address = 0x100, .read_from = 0x500 },
+        .{ .opcode = ldr_r3_pc_0x10, .address = 0x100, .read_from = 0x114 },
+        .{ .opcode = ldr_r3_pc_0x10, .address = 0x102, .read_from = 0x114 },
+        .{ .opcode = ldr_r3_pc_0x3fc, .address = 0x100, .read_from = 0x500 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, row.address);
 
@@ -1090,7 +1090,7 @@ test "a PC-relative load reads the word at its offset in words from r15 with bit
         cpu.step(&bus);
 
         try expectEqual(row.read_from, bus.recorded()[1].read.address);
-        try expectEqual(0x1234_5678, cpu.registers.read(0));
+        try expectEqual(0x1234_5678, cpu.registers.read(3));
     }
 }
 
@@ -1164,23 +1164,24 @@ const ldrb_r0_r1_5: u16 = 0x7948;
 const ldrb_r0_r1_31: u16 = 0x7FC8;
 
 // ARM DDI 0029E, 5.9.
-test "a transfer with an immediate offset counts the offset from r1 in words for a word and in bytes for a byte" {
-    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
-        .{ .opcode = str_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } } },
-        .{ .opcode = ldr_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential } } },
-        .{ .opcode = ldr_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_007C, .width = 32, .access = .nonsequential } } },
-        .{ .opcode = strb_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential, .value = 0x78 } } },
-        .{ .opcode = ldrb_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential } } },
-        .{ .opcode = ldrb_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_001F, .width = 8, .access = .nonsequential } } },
+test "a transfer with an immediate offset counts the offset from r1 in words for a word and in bytes for a byte, which loads extended with zeros" {
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle, r0: u32 }{
+        .{ .opcode = str_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } }, .r0 = 0x1234_5678 },
+        .{ .opcode = ldr_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0014, .width = 32, .access = .nonsequential } }, .r0 = 0x4433_22F1 },
+        .{ .opcode = ldr_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_007C, .width = 32, .access = .nonsequential } }, .r0 = 0x4433_22F1 },
+        .{ .opcode = strb_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential, .value = 0x78 } }, .r0 = 0x1234_5678 },
+        .{ .opcode = ldrb_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_0005, .width = 8, .access = .nonsequential } }, .r0 = 0xF1 },
+        .{ .opcode = ldrb_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_001F, .width = 8, .access = .nonsequential } }, .r0 = 0xF1 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(0, 0x1234_5678);
         cpu.registers.write(1, 0x0300_0000);
 
-        var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
+        var bus: RecordingBus = .{ .read_data = &.{0x4433_22F1} };
         cpu.step(&bus);
 
         try expectEqual(row.access, bus.recorded()[1]);
+        try expectEqual(row.r0, cpu.registers.read(0));
     }
 }
 
@@ -1189,11 +1190,11 @@ const ldrh_r0_r1_5: u16 = 0x8948;
 const ldrh_r0_r1_31: u16 = 0x8FC8;
 
 // ARM DDI 0029E, 5.10.
-test "a halfword transfer counts its offset from r1 in halfwords" {
-    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
-        .{ .opcode = strh_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential, .value = 0x5678 } } },
-        .{ .opcode = ldrh_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential } } },
-        .{ .opcode = ldrh_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_003E, .width = 16, .access = .nonsequential } } },
+test "a halfword transfer counts its offset from r1 in halfwords and loads a halfword extended with zeros" {
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle, r0: u32 }{
+        .{ .opcode = strh_r0_r1_5, .access = .{ .write = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential, .value = 0x5678 } }, .r0 = 0x1234_5678 },
+        .{ .opcode = ldrh_r0_r1_5, .access = .{ .read = .{ .address = 0x0300_000A, .width = 16, .access = .nonsequential } }, .r0 = 0x80F1 },
+        .{ .opcode = ldrh_r0_r1_31, .access = .{ .read = .{ .address = 0x0300_003E, .width = 16, .access = .nonsequential } }, .r0 = 0x80F1 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.write(0, 0x1234_5678);
@@ -1203,31 +1204,33 @@ test "a halfword transfer counts its offset from r1 in halfwords" {
         cpu.step(&bus);
 
         try expectEqual(row.access, bus.recorded()[1]);
+        try expectEqual(row.r0, cpu.registers.read(0));
     }
 }
 
-const str_r0_sp_0x10: u16 = 0x9004;
-const ldr_r0_sp_0x10: u16 = 0x9804;
-const ldr_r0_sp_0x3fc: u16 = 0x98FF;
+const str_r3_sp_0x10: u16 = 0x9304;
+const ldr_r3_sp_0x10: u16 = 0x9B04;
+const ldr_r3_sp_0x3fc: u16 = 0x9BFF;
 
 // ARM DDI 0029E, 5.11.
 test "an SP-relative transfer counts its offset in words from the current mode's r13" {
-    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
-        .{ .opcode = str_r0_sp_0x10, .access = .{ .write = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } } },
-        .{ .opcode = ldr_r0_sp_0x10, .access = .{ .read = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential } } },
-        .{ .opcode = ldr_r0_sp_0x3fc, .access = .{ .read = .{ .address = 0x0300_82FC, .width = 32, .access = .nonsequential } } },
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle, r3: u32 }{
+        .{ .opcode = str_r3_sp_0x10, .access = .{ .write = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } }, .r3 = 0x1234_5678 },
+        .{ .opcode = ldr_r3_sp_0x10, .access = .{ .read = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential } }, .r3 = 0x4433_2211 },
+        .{ .opcode = ldr_r3_sp_0x3fc, .access = .{ .read = .{ .address = 0x0300_82FC, .width = 32, .access = .nonsequential } }, .r3 = 0x4433_2211 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.cpsr = .fromWord(0x0000_0030);
         cpu.registers.write(13, 0x0300_0000);
         cpu.registers.cpsr = .fromWord(0x0000_0032);
-        cpu.registers.write(0, 0x1234_5678);
+        cpu.registers.write(3, 0x1234_5678);
         cpu.registers.write(13, 0x0300_7F00);
 
         var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
         cpu.step(&bus);
 
         try expectEqual(row.access, bus.recorded()[1]);
+        try expectEqual(row.r3, cpu.registers.read(3));
     }
 }
 
@@ -1435,12 +1438,14 @@ test "a push or multiple store with an empty list stores the instruction's addre
     }
 }
 
-test "a pop or multiple load with an empty list loads r15 alone, less bit 0, in a block of 64 bytes" {
+test "a pop or multiple load with an empty list loads r15 alone, less bit 0, in a block of 64 bytes, leaving the CPSR as it was" {
     for ([_]struct { opcode: u16, base: u4 }{
         .{ .opcode = pop_empty_list, .base = 13 },
         .{ .opcode = ldmia_r1_empty_list, .base = 1 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_0033);
+        cpu.registers.writeSpsr(.fromWord(0xF000_0010));
         cpu.registers.write(row.base, 0x1000);
 
         var bus: RecordingBus = .{ .read_data = &.{0x201} };
@@ -1455,6 +1460,7 @@ test "a pop or multiple load with an empty list loads r15 alone, less bit 0, in 
         }, bus.recorded());
         try expectEqual(0x1040, cpu.registers.read(row.base));
         try expectEqual(0x202, cpu.registers.read(15));
+        try expectEqual(0x0000_0033, @backingInt(cpu.registers.cpsr));
     }
 }
 
