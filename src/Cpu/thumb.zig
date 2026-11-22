@@ -15,6 +15,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .register_offset_transfer => |instruction| registerOffsetTransfer(cpu, bus, instruction),
         .immediate_offset_transfer => |instruction| immediateOffsetTransfer(cpu, bus, instruction),
         .halfword_transfer => |instruction| halfwordTransfer(cpu, bus, instruction),
+        .sp_relative_transfer => |instruction| spRelativeTransfer(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
@@ -35,6 +36,7 @@ const Instruction = union(enum) {
     register_offset_transfer: RegisterOffsetTransfer,
     immediate_offset_transfer: ImmediateOffsetTransfer,
     halfword_transfer: HalfwordTransfer,
+    sp_relative_transfer: SpRelativeTransfer,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
@@ -57,6 +59,7 @@ fn decode(opcode: u16) Instruction {
         0b01010, 0b01011 => return .{ .register_offset_transfer = @fromBackingInt(opcode) },
         0b01100, 0b01101, 0b01110, 0b01111 => return .{ .immediate_offset_transfer = @fromBackingInt(opcode) },
         0b10000, 0b10001 => return .{ .halfword_transfer = @fromBackingInt(opcode) },
+        0b10010, 0b10011 => return .{ .sp_relative_transfer = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
         0b10110 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
@@ -327,6 +330,23 @@ fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void
     }
 }
 
+const SpRelativeTransfer = packed struct(u16) {
+    offset: u8,
+    register: u3,
+    load: bool,
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.11.
+fn spRelativeTransfer(cpu: *Cpu, bus: anytype, instruction: SpRelativeTransfer) void {
+    const address = cpu.registers.read(13) +% (@as(u32, instruction.offset) << 2);
+    if (instruction.load) {
+        load(cpu, bus, .word, address, instruction.register);
+    } else {
+        store(cpu, bus, u32, address, instruction.register);
+    }
+}
+
 const Loaded = enum { word, halfword, byte, signed_halfword, signed_byte };
 
 fn load(cpu: *Cpu, bus: anytype, kind: Loaded, address: u32, destination: u4) void {
@@ -449,6 +469,7 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "0101xxxx", .register_offset_transfer },
     .{ "011xxxxx", .immediate_offset_transfer },
     .{ "1000xxxx", .halfword_transfer },
+    .{ "1001xxxx", .sp_relative_transfer },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
@@ -1109,6 +1130,31 @@ test "a halfword transfer counts its offset from r1 in halfwords" {
         cpu.registers.write(1, 0x0300_0000);
 
         var bus: RecordingBus = .{ .read_data = &.{0x80F1} };
+        cpu.step(&bus);
+
+        try expectEqual(row.access, bus.recorded()[1]);
+    }
+}
+
+const str_r0_sp_0x10: u16 = 0x9004;
+const ldr_r0_sp_0x10: u16 = 0x9804;
+const ldr_r0_sp_0x3fc: u16 = 0x98FF;
+
+// ARM DDI 0029E, 5.11.
+test "an SP-relative transfer counts its offset in words from the current mode's r13" {
+    for ([_]struct { opcode: u16, access: RecordingBus.Cycle }{
+        .{ .opcode = str_r0_sp_0x10, .access = .{ .write = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential, .value = 0x1234_5678 } } },
+        .{ .opcode = ldr_r0_sp_0x10, .access = .{ .read = .{ .address = 0x0300_7F10, .width = 32, .access = .nonsequential } } },
+        .{ .opcode = ldr_r0_sp_0x3fc, .access = .{ .read = .{ .address = 0x0300_82FC, .width = 32, .access = .nonsequential } } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_0030);
+        cpu.registers.write(13, 0x0300_0000);
+        cpu.registers.cpsr = .fromWord(0x0000_0032);
+        cpu.registers.write(0, 0x1234_5678);
+        cpu.registers.write(13, 0x0300_7F00);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x4433_2211} };
         cpu.step(&bus);
 
         try expectEqual(row.access, bus.recorded()[1]);
