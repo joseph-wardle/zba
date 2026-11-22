@@ -407,7 +407,7 @@ fn swap(cpu: *Cpu, bus: anytype, instruction: Swap) void {
     if (instruction.destination == 15) cpu.jump(bus, value);
 }
 
-const BlockTransfer = packed struct(u32) {
+pub const BlockTransfer = packed struct(u32) {
     register_list: u16,
     base: u4,
     load: bool,
@@ -415,11 +415,11 @@ const BlockTransfer = packed struct(u32) {
     restore_status_or_user_bank: bool,
     ascending: bool,
     pre_indexed: bool,
-    format: u3,
-    condition: Condition,
+    format: u3 = 0b100,
+    condition: Condition = .always,
 };
 
-fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
+pub fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
     const list: u16 = if (instruction.register_list == 0) 1 << 15 else instruction.register_list;
     const size: u32 = if (instruction.register_list == 0) 64 else 4 * @as(u32, @popCount(list));
 
@@ -459,7 +459,7 @@ fn blockTransfer(cpu: *Cpu, bus: anytype, instruction: BlockTransfer) void {
             const value = if (stores_new_base)
                 written_back
             else if (number == 15)
-                readAfterFirstCycle(cpu, 15)
+                cpu.registers.read(15) +% cpu.instructionWidth()
             else
                 cpu.registers.readIn(bank, number);
             bus.write(u32, address, access, value);

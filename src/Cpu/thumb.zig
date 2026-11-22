@@ -1,6 +1,7 @@
 const std = @import("std");
 const Cpu = @import("../Cpu.zig");
 const arithmetic = @import("arithmetic.zig");
+const arm = @import("arm.zig");
 const Condition = @import("condition.zig").Condition;
 const ProgramStatus = @import("Registers.zig").ProgramStatus;
 
@@ -18,6 +19,8 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .sp_relative_transfer => |instruction| spRelativeTransfer(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
+        .push_pop => |instruction| pushPop(cpu, bus, instruction),
+        .multiple_transfer => |instruction| multipleTransfer(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
         .branch => |instruction| branch(cpu, bus, instruction),
         .long_branch_prefix => |instruction| longBranchPrefix(cpu, instruction),
@@ -39,6 +42,8 @@ const Instruction = union(enum) {
     sp_relative_transfer: SpRelativeTransfer,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
+    push_pop: PushPop,
+    multiple_transfer: MultipleTransfer,
     conditional_branch: ConditionalBranch,
     branch: Branch,
     long_branch_prefix: LongBranchPrefix,
@@ -61,10 +66,12 @@ fn decode(opcode: u16) Instruction {
         0b10000, 0b10001 => return .{ .halfword_transfer = @fromBackingInt(opcode) },
         0b10010, 0b10011 => return .{ .sp_relative_transfer = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
-        0b10110 => {
+        0b10110, 0b10111 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
+            if (opcode & 0x0600 == 0x0400) return .{ .push_pop = @fromBackingInt(opcode) };
             return .not_implemented;
         },
+        0b11000, 0b11001 => return .{ .multiple_transfer = @fromBackingInt(opcode) },
         0b11010, 0b11011 => {
             const instruction: ConditionalBranch = @fromBackingInt(opcode);
             return switch (instruction.condition) {
@@ -395,6 +402,51 @@ fn adjustStackPointer(cpu: *Cpu, instruction: AdjustStackPointer) void {
     cpu.registers.write(13, if (instruction.subtract) stack_pointer -% offset else stack_pointer +% offset);
 }
 
+const PushPop = packed struct(u16) {
+    register_list: u8,
+    with_link_or_program_counter: bool,
+    format_low: u2,
+    load: bool,
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.14.
+fn pushPop(cpu: *Cpu, bus: anytype, instruction: PushPop) void {
+    const link_or_program_counter: u16 = if (instruction.load) 1 << 15 else 1 << 14;
+    arm.blockTransfer(cpu, bus, .{
+        .register_list = if (instruction.with_link_or_program_counter)
+            instruction.register_list | link_or_program_counter
+        else
+            instruction.register_list,
+        .base = 13,
+        .load = instruction.load,
+        .write_back = true,
+        .restore_status_or_user_bank = false,
+        .ascending = instruction.load,
+        .pre_indexed = !instruction.load,
+    });
+}
+
+const MultipleTransfer = packed struct(u16) {
+    register_list: u8,
+    base: u3,
+    load: bool,
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.15.
+fn multipleTransfer(cpu: *Cpu, bus: anytype, instruction: MultipleTransfer) void {
+    arm.blockTransfer(cpu, bus, .{
+        .register_list = instruction.register_list,
+        .base = instruction.base,
+        .load = instruction.load,
+        .write_back = true,
+        .restore_status_or_user_bank = false,
+        .ascending = true,
+        .pre_indexed = false,
+    });
+}
+
 const ConditionalBranch = packed struct(u16) {
     offset: i8,
     condition: Condition,
@@ -472,6 +524,8 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "1001xxxx", .sp_relative_transfer },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
+    .{ "1011x10x", .push_pop },
+    .{ "1100xxxx", .multiple_transfer },
     .{ "1101111x", .not_implemented },
     .{ "1101xxxx", .conditional_branch },
     .{ "11100xxx", .branch },
@@ -1211,6 +1265,180 @@ test "a stack pointer adjustment adds or subtracts its offset in words on the cu
 
         try expectEqual(row.r13, cpu.registers.read(13));
         try expectEqual(cpsr_before, cpu.registers.cpsr);
+    }
+}
+
+const push_r0: u16 = 0xB401;
+const push_r0_lr: u16 = 0xB501;
+const pop_r0: u16 = 0xBC01;
+const pop_r0_pc: u16 = 0xBD01;
+
+// ARM DDI 0029E, 5.14, and ARM DDI 0029G, Table 6-13.
+test "a push stores its list, then r14 if asked, below the current mode's r13 and moves r13 down to the block" {
+    for ([_]struct { opcode: u16, r13: u32, writes: []const RecordingBus.Cycle }{
+        .{ .opcode = push_r0, .r13 = 0x0300_7EFC, .writes = &.{
+            .{ .write = .{ .address = 0x0300_7EFC, .width = 32, .access = .nonsequential, .value = 0x11 } },
+        } },
+        .{ .opcode = push_r0_lr, .r13 = 0x0300_7EF8, .writes = &.{
+            .{ .write = .{ .address = 0x0300_7EF8, .width = 32, .access = .nonsequential, .value = 0x11 } },
+            .{ .write = .{ .address = 0x0300_7EFC, .width = 32, .access = .sequential, .value = 0x22 } },
+        } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_0030);
+        cpu.registers.write(13, 0x0300_0000);
+        cpu.registers.cpsr = .fromWord(0x0000_0032);
+        cpu.registers.write(0, 0x11);
+        cpu.registers.write(13, 0x0300_7F00);
+        cpu.registers.write(14, 0x22);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(RecordingBus.Cycle{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } }, bus.recorded()[0]);
+        try expectEqualSlices(RecordingBus.Cycle, row.writes, bus.recorded()[1..]);
+        try expectEqual(row.r13, cpu.registers.read(13));
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029E, 5.14, and ARM DDI 0029G, Table 6-12.
+test "a pop loads its list from the current mode's r13 upwards and moves r13 past the block" {
+    var cpu = aboutToExecute(pop_r0, 0x100);
+    cpu.registers.cpsr = .fromWord(0x0000_0030);
+    cpu.registers.write(13, 0x0300_0000);
+    cpu.registers.cpsr = .fromWord(0x0000_0032);
+    cpu.registers.write(13, 0x0300_7EFC);
+
+    var bus: RecordingBus = .{ .read_data = &.{0x11} };
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .read = .{ .address = 0x0300_7EFC, .width = 32, .access = .nonsequential } },
+        .internal,
+    }, bus.recorded());
+    try expectEqual(0x11, cpu.registers.read(0));
+    try expectEqual(0x0300_7F00, cpu.registers.read(13));
+    try expectEqual(0x104, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029E, 5.14.
+test "a pop of r15 refills the pipeline from the loaded value less bit 0, staying in Thumb state whatever bit 0 was" {
+    for ([_]u32{ 0x200, 0x201 }) |loaded| {
+        var cpu = aboutToExecute(pop_r0_pc, 0x100);
+        cpu.registers.write(13, 0x0300_7EF8);
+
+        var bus: RecordingBus = .{ .read_data = &.{ 0x11, loaded } };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .read = .{ .address = 0x0300_7EF8, .width = 32, .access = .nonsequential } },
+            .{ .read = .{ .address = 0x0300_7EFC, .width = 32, .access = .sequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(0x11, cpu.registers.read(0));
+        try expectEqual(0x0300_7F00, cpu.registers.read(13));
+        try expectEqual(true, cpu.registers.cpsr.thumb);
+    }
+}
+
+const stmia_r1_list_r0_r1: u16 = 0xC103;
+const stmia_r1_list_r1_r2: u16 = 0xC106;
+const ldmia_r1_list_r0: u16 = 0xC901;
+const ldmia_r1_list_r0_r1: u16 = 0xC903;
+
+// ARM DDI 0029E, 5.15 and 4.11.6.
+test "a multiple store writes its list from the base upwards and the base past the block, storing the base unchanged only when it is first in the list" {
+    for ([_]struct { opcode: u16, stored: [2]u32 }{
+        .{ .opcode = stmia_r1_list_r0_r1, .stored = .{ 0x11, 0x0300_0008 } },
+        .{ .opcode = stmia_r1_list_r1_r2, .stored = .{ 0x0300_0000, 0x22 } },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x11);
+        cpu.registers.write(1, 0x0300_0000);
+        cpu.registers.write(2, 0x22);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .write = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential, .value = row.stored[0] } },
+            .{ .write = .{ .address = 0x0300_0004, .width = 32, .access = .sequential, .value = row.stored[1] } },
+        }, bus.recorded());
+        try expectEqual(0x0300_0008, cpu.registers.read(1));
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029E, 5.15 and 4.11.6.
+test "a multiple load reads its list from the base upwards and writes the base past the block, unless the base is in the list" {
+    for ([_]struct { opcode: u16, read_data: []const u32, r1: u32 }{
+        .{ .opcode = ldmia_r1_list_r0, .read_data = &.{0x11}, .r1 = 0x0300_0004 },
+        .{ .opcode = ldmia_r1_list_r0_r1, .read_data = &.{ 0x11, 0x22 }, .r1 = 0x22 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0000);
+
+        var bus: RecordingBus = .{ .read_data = row.read_data };
+        cpu.step(&bus);
+
+        try expectEqual(RecordingBus.Cycle{ .read = .{ .address = 0x0300_0000, .width = 32, .access = .nonsequential } }, bus.recorded()[1]);
+        try expectEqual(RecordingBus.Cycle.internal, bus.recorded()[bus.recorded().len - 1]);
+        try expectEqual(0x11, cpu.registers.read(0));
+        try expectEqual(row.r1, cpu.registers.read(1));
+    }
+}
+
+const push_empty_list: u16 = 0xB400;
+const pop_empty_list: u16 = 0xBC00;
+const stmia_r1_empty_list: u16 = 0xC100;
+const ldmia_r1_empty_list: u16 = 0xC900;
+
+test "a push or multiple store with an empty list stores the instruction's address plus 6 alone, in a block of 64 bytes" {
+    for ([_]struct { opcode: u16, base: u4, address: u32, written_back: u32 }{
+        .{ .opcode = push_empty_list, .base = 13, .address = 0x0FC0, .written_back = 0x0FC0 },
+        .{ .opcode = stmia_r1_empty_list, .base = 1, .address = 0x1000, .written_back = 0x1040 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(row.base, 0x1000);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .write = .{ .address = row.address, .width = 32, .access = .nonsequential, .value = 0x106 } },
+        }, bus.recorded());
+        try expectEqual(row.written_back, cpu.registers.read(row.base));
+    }
+}
+
+test "a pop or multiple load with an empty list loads r15 alone, less bit 0, in a block of 64 bytes" {
+    for ([_]struct { opcode: u16, base: u4 }{
+        .{ .opcode = pop_empty_list, .base = 13 },
+        .{ .opcode = ldmia_r1_empty_list, .base = 1 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(row.base, 0x1000);
+
+        var bus: RecordingBus = .{ .read_data = &.{0x201} };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .read = .{ .address = 0x1000, .width = 32, .access = .nonsequential } },
+            .internal,
+            .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(0x1040, cpu.registers.read(row.base));
+        try expectEqual(0x202, cpu.registers.read(15));
     }
 }
 

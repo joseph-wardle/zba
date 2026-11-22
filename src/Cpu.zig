@@ -88,7 +88,7 @@ pub fn enterException(cpu: *Cpu, bus: anytype, exception: Exception) void {
     cpu.jump(bus, entry.vector);
 }
 
-fn instructionWidth(cpu: *const Cpu) u32 {
+pub fn instructionWidth(cpu: *const Cpu) u32 {
     return if (cpu.registers.cpsr.thumb) 2 else 4;
 }
 

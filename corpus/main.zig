@@ -3,7 +3,9 @@ const Cpu = @import("Cpu");
 const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
+    // Leaves bit 0 of r15 set when an empty register list loads an odd word.
     "thumb_ldm_stm",
+    // Leaves bit 0 of r15 set when an empty register list loads an odd word.
     "thumb_push_pop",
     "thumb_swi",
     "thumb_undefined_bcc",
