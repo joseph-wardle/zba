@@ -23,7 +23,6 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u32) void {
         .register_copy => |instruction| registerCopy(cpu, bus, instruction),
         .software_interrupt => cpu.enterException(bus, .software_interrupt),
         .undefined => undefinedInstruction(cpu, bus),
-        .not_implemented => std.debug.panic("ARM encoding 0x{x:0>8} is not implemented", .{opcode}),
     }
 }
 
@@ -42,7 +41,6 @@ const Instruction = union(enum) {
     register_copy: RegisterCopy,
     software_interrupt,
     undefined,
-    not_implemented,
 };
 
 fn decode(opcode: u32) Instruction {
@@ -55,15 +53,13 @@ fn decode(opcode: u32) Instruction {
             if (opcode & 0x0FB0_0010 == 0x0120_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0320_0000) return .{ .write_status = @fromBackingInt(opcode) };
             if (opcode & 0x0FB0_0000 == 0x0300_0000) return .{ .register_copy = @fromBackingInt(opcode) };
-            if (opcode & 0x0FF0_00F0 == 0x0120_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
+            if (opcode & 0x0F90_0090 == 0x0100_0010) return .{ .branch_exchange = @fromBackingInt(opcode) };
 
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
 
             const is_halfword_transfer = !instruction.immediate and operand.by_register and operand.zero != 0;
-            const is_compare_without_flags = instruction.operation.discardsResult() and !instruction.set_flags;
             if (is_halfword_transfer) return .{ .halfword_transfer = @fromBackingInt(opcode) };
-            if (is_compare_without_flags) return .not_implemented;
             return .{ .data_processing = instruction };
         },
         0b010, 0b011 => {
@@ -493,45 +489,96 @@ fn branch(cpu: *Cpu, bus: anytype, opcode: Branch) void {
     cpu.jump(bus, pc +% @as(u32, @bitCast(@as(i32, opcode.offset) << 2)));
 }
 
+const StatusRegister = enum(u1) { cpsr, spsr };
+
+const StatusBytes = packed struct(u4) {
+    bits_7_to_0: bool,
+    bits_15_to_8: bool,
+    bits_23_to_16: bool,
+    bits_31_to_24: bool,
+
+    fn mask(bytes: StatusBytes) u32 {
+        var bits: u32 = 0;
+        if (bytes.bits_7_to_0) bits |= 0x0000_00FF;
+        if (bytes.bits_15_to_8) bits |= 0x0000_FF00;
+        if (bytes.bits_23_to_16) bits |= 0x00FF_0000;
+        if (bytes.bits_31_to_24) bits |= 0xFF00_0000;
+        return bits;
+    }
+};
+
+fn readStatusRegister(cpu: *const Cpu, register: StatusRegister) ProgramStatus {
+    return switch (register) {
+        .cpsr => cpu.registers.cpsr,
+        .spsr => cpu.registers.readSpsr(),
+    };
+}
+
+fn writeStatusRegister(cpu: *Cpu, register: StatusRegister, status: ProgramStatus) void {
+    switch (register) {
+        .cpsr => cpu.writeStatusKeepingPipeline(status),
+        .spsr => cpu.registers.writeSpsr(status),
+    }
+}
+
+fn writeStatusBytes(cpu: *Cpu, register: StatusRegister, bytes: StatusBytes, source: u32) void {
+    // ARM DDI 0029E, 4.6.1.
+    const is_user_cpsr = register == .cpsr and cpu.registers.cpsr.mode == .user;
+    const written_bits = if (is_user_cpsr) bytes.mask() & 0xFF00_0000 else bytes.mask();
+    const kept = @backingInt(readStatusRegister(cpu, register)) & ~written_bits;
+    writeStatusRegister(cpu, register, .fromWord(kept | (source & written_bits)));
+}
+
 const BranchExchange = packed struct(u32) {
-    register: u4,
-    format: u24,
+    source: u4,
+    format_low: u8,
+    destination: u4,
+    written: StatusBytes,
+    format_middle: u2,
+    status: StatusRegister,
+    format: u5,
     condition: Condition,
 };
 
 // ARM DDI 0029E, 4.3.
 fn branchExchange(cpu: *Cpu, bus: anytype, instruction: BranchExchange) void {
-    const target = cpu.registers.read(instruction.register);
-    cpu.registers.cpsr.thumb = target & 1 != 0;
-    cpu.jump(bus, target);
+    const value = cpu.registers.read(instruction.source);
+
+    const writes_only_the_thumb_bit = instruction.written.bits_7_to_0 and instruction.written.bits_31_to_24;
+    if (writes_only_the_thumb_bit) {
+        var status = readStatusRegister(cpu, instruction.status);
+        status.thumb = value & 1 != 0;
+        writeStatusRegister(cpu, instruction.status, status);
+    } else {
+        writeStatusBytes(cpu, instruction.status, instruction.written, value);
+    }
+
+    if (instruction.destination == 15) {
+        cpu.jump(bus, value);
+    } else {
+        cpu.registers.write(instruction.destination, value);
+    }
 }
 
 const ReadStatus = packed struct(u32) {
     format_low: u12,
     destination: u4,
     format_middle: u6,
-    source: enum(u1) { cpsr, spsr },
+    source: StatusRegister,
     format: u5,
     condition: Condition,
 };
 
 fn readStatus(cpu: *Cpu, instruction: ReadStatus) void {
-    const status = switch (instruction.source) {
-        .cpsr => cpu.registers.cpsr,
-        .spsr => cpu.registers.readSpsr(),
-    };
-    cpu.registers.write(instruction.destination, @backingInt(status));
+    cpu.registers.write(instruction.destination, @backingInt(readStatusRegister(cpu, instruction.source)));
 }
 
 const WriteStatus = packed struct(u32) {
     operand: u12,
     format_low: u4,
-    writes_bits_7_to_0: bool,
-    writes_bits_15_to_8: bool,
-    writes_bits_23_to_16: bool,
-    writes_bits_31_to_24: bool,
+    written: StatusBytes,
     format_middle: u2,
-    destination: enum(u1) { cpsr, spsr },
+    destination: StatusRegister,
     format_high: u2,
     immediate: bool,
     format: u2,
@@ -546,24 +593,7 @@ fn writeStatus(cpu: *Cpu, instruction: WriteStatus) void {
     else
         arithmetic.shiftByEncodedAmount(shifted.kind, cpu.registers.read(shifted.register), shifted.amount, cpu.registers.cpsr.carry).value;
 
-    var written_bits: u32 = 0;
-    if (instruction.writes_bits_7_to_0) written_bits |= 0x0000_00FF;
-    if (instruction.writes_bits_15_to_8) written_bits |= 0x0000_FF00;
-    if (instruction.writes_bits_23_to_16) written_bits |= 0x00FF_0000;
-    if (instruction.writes_bits_31_to_24) written_bits |= 0xFF00_0000;
-
-    switch (instruction.destination) {
-        .cpsr => {
-            // ARM DDI 0029E, 4.6.1.
-            if (cpu.registers.cpsr.mode == .user) written_bits &= 0xFF00_0000;
-            const kept = @backingInt(cpu.registers.cpsr) & ~written_bits;
-            cpu.writeStatusKeepingPipeline(.fromWord(kept | (source & written_bits)));
-        },
-        .spsr => {
-            const kept = @backingInt(cpu.registers.readSpsr()) & ~written_bits;
-            cpu.registers.writeSpsr(.fromWord(kept | (source & written_bits)));
-        },
-    }
+    writeStatusBytes(cpu, instruction.destination, instruction.written, source);
 }
 
 const RegisterCopy = packed struct(u32) {
@@ -649,8 +679,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00010x10 xxx0", .write_status },
     .{ "00110x10 xxxx", .write_status },
     .{ "00110x00 xxxx", .register_copy },
-    .{ "00010010 0001", .branch_exchange },
-    .{ "00x10xx0 xxxx", .not_implemented },
+    .{ "00010xx0 0xx1", .branch_exchange },
     .{ "00xxxxxx xxxx", .data_processing },
     .{ "011xxxxx xxx1", .undefined },
     .{ "01xxxxxx xxxx", .single_transfer },
@@ -673,14 +702,14 @@ fn selects(pattern: []const u8, bits: u12) bool {
 }
 
 // ARM DDI 0029E, Figure 4-1.
-test "every encoding decodes to the first class whose pattern selects it, or to none" {
+test "every encoding decodes to the first class whose pattern selects it" {
     for (0..0x1000) |index| {
         const bits: u12 = @intCast(index);
         const opcode = @as(u32, bits >> 4) << 20 | @as(u32, bits & 0xF) << 4;
 
         const expected: InstructionClass = for (classes_by_bits_27_to_20_and_7_to_4) |class| {
             if (selects(class[0], bits)) break class[1];
-        } else .not_implemented;
+        } else unreachable;
         try expectEqual(expected, @as(InstructionClass, decode(opcode)));
     }
 }
@@ -813,6 +842,140 @@ test "a branch and exchange through r15 goes two instructions ahead" {
 
     try expectEqual(0x108, bus.recorded()[1].fetch.address);
     try expectEqual(false, cpu.registers.cpsr.thumb);
+}
+
+const bx_r0_with_bit_5_set: u32 = 0xE12F_FF30;
+const bx_r0_with_bit_6_set: u32 = 0xE12F_FF50;
+const bx_r0_with_bit_21_clear: u32 = 0xE10F_FF10;
+
+// png183 gba-tests, arm/branches.asm, tests 58, 59 and 79.
+test "a branch and exchange ignores bits 21, 6 and 5" {
+    for ([_]u32{ bx_r0_with_bit_5_set, bx_r0_with_bit_6_set, bx_r0_with_bit_21_clear }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.write(0, 0x0300_0001);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .fetch = .{ .address = 0x0300_0000, .width = 16, .access = .nonsequential } },
+            .{ .fetch = .{ .address = 0x0300_0002, .width = 16, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(true, cpu.registers.cpsr.thumb);
+    }
+}
+
+const bx_r0_into_r1: u32 = 0xE12F_1F10;
+const bx_r0_into_r1_with_no_mask_and_bit_21_clear: u32 = 0xE100_1F10;
+
+// png183 gba-tests, arm/branches.asm, tests 60 to 62.
+test "a branch and exchange with a destination other than r15 writes the register there and the T bit, refilling nothing" {
+    var cpu = aboutToExecute(bx_r0_into_r1, 0x100);
+    cpu.registers.write(0, 0x0300_0001);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0x0300_0001, cpu.registers.read(1));
+    try expectEqual(true, cpu.registers.cpsr.thumb);
+    try expectEqual(0x10A, cpu.registers.read(15));
+    try expectEqual(~@as(u32, 0x104), cpu.decoded);
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// png183 gba-tests, arm/branches.asm, test 78.
+test "a branch and exchange with an empty mask and a destination other than r15 only copies the register" {
+    var cpu = aboutToExecute(bx_r0_into_r1_with_no_mask_and_bit_21_clear, 0x100);
+    cpu.registers.write(0, 0xF000_00F1);
+
+    var expected = cpu.registers;
+    expected.write(1, 0xF000_00F1);
+    expected.write(15, 0x108);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(1, bus.recorded().len);
+    try expectEqual(expected, cpu.registers);
+}
+
+const bx_r0_with_mask_0000: u32 = 0xE120_FF10;
+const bx_r0_with_mask_0001: u32 = 0xE121_FF10;
+const bx_r0_with_mask_1000: u32 = 0xE128_FF10;
+const bx_r0_with_mask_1001: u32 = 0xE129_FF10;
+const bx_r0_with_mask_0110: u32 = 0xE126_FF10;
+
+// png183 gba-tests, arm/branches.asm, tests 63 to 74.
+test "a branch and exchange writes Rm to the CPSR bytes its mask selects, or only bit 0 to the T bit when the mask has bits 3 and 0" {
+    for ([_]struct { opcode: u32, r0: u32, cpsr: u32, target: u32, width: u16 }{
+        .{ .opcode = bx_r0_with_mask_1001, .r0 = 0xF300_00D1, .cpsr = 0x0000_003F, .target = 0xF300_00D0, .width = 16 },
+        .{ .opcode = bx_r0_with_mask_1001, .r0 = 0xF300_00F0, .cpsr = 0x0000_001F, .target = 0xF300_00F0, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0000, .r0 = 0xF300_0031, .cpsr = 0x0000_001F, .target = 0xF300_0030, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_1000, .r0 = 0xF300_0031, .cpsr = 0xF300_001F, .target = 0xF300_0030, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0001, .r0 = 0xF300_0031, .cpsr = 0x0000_0031, .target = 0xF300_0030, .width = 16 },
+        .{ .opcode = bx_r0_with_mask_0001, .r0 = 0xF300_0011, .cpsr = 0x0000_0011, .target = 0xF300_0010, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0110, .r0 = 0xF3A5_5A31, .cpsr = 0x00A5_5A1F, .target = 0xF3A5_5A30, .width = 32 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_001F);
+        cpu.registers.write(0, row.r0);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.cpsr, @backingInt(cpu.registers.cpsr));
+        try expectEqual(3, bus.recorded().len);
+        try expectEqual(
+            RecordingBus.Cycle{ .fetch = .{ .address = row.target, .width = row.width, .access = .nonsequential } },
+            bus.recorded()[1],
+        );
+    }
+}
+
+test "in User mode a branch and exchange writes the T bit but not the control byte" {
+    for ([_]struct { opcode: u32, r0: u32, cpsr: u32 }{
+        .{ .opcode = bx_r0, .r0 = 0x0300_0001, .cpsr = 0x0000_0030 },
+        .{ .opcode = bx_r0_with_mask_0001, .r0 = 0x0300_00F1, .cpsr = 0x0000_0010 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_0010);
+        cpu.registers.write(0, row.r0);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.cpsr, @backingInt(cpu.registers.cpsr));
+    }
+}
+
+const bx_r0_writing_the_spsr: u32 = 0xE16F_FF10;
+const bx_r0_writing_the_spsr_with_mask_1000: u32 = 0xE168_FF10;
+
+// png183 gba-tests, arm/branches.asm, tests 75 to 77.
+test "a branch and exchange with bit 22 set writes the SPSR instead and stays in ARM state" {
+    for ([_]struct { opcode: u32, spsr: u32 }{
+        .{ .opcode = bx_r0_writing_the_spsr, .spsr = 0x0000_0030 },
+        .{ .opcode = bx_r0_writing_the_spsr_with_mask_1000, .spsr = 0xF300_0010 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_0011);
+        cpu.registers.writeSpsr(.fromWord(0x0000_0010));
+        cpu.registers.write(0, 0xF300_0001);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.spsr, @backingInt(cpu.registers.readSpsr()));
+        try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
+        try expectEqual(
+            RecordingBus.Cycle{ .fetch = .{ .address = 0xF300_0000, .width = 32, .access = .nonsequential } },
+            bus.recorded()[1],
+        );
+    }
 }
 
 const adds_r0_r1_r2: u32 = 0xE091_0002;
