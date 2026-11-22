@@ -22,6 +22,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .push_pop => |instruction| pushPop(cpu, bus, instruction),
         .multiple_transfer => |instruction| multipleTransfer(cpu, bus, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
+        .software_interrupt => cpu.enterException(bus, .software_interrupt),
         .branch => |instruction| branch(cpu, bus, instruction),
         .long_branch_prefix => |instruction| longBranchPrefix(cpu, instruction),
         .long_branch_suffix => |instruction| longBranchSuffix(cpu, bus, instruction),
@@ -45,6 +46,7 @@ const Instruction = union(enum) {
     push_pop: PushPop,
     multiple_transfer: MultipleTransfer,
     conditional_branch: ConditionalBranch,
+    software_interrupt,
     branch: Branch,
     long_branch_prefix: LongBranchPrefix,
     long_branch_suffix: LongBranchSuffix,
@@ -75,7 +77,8 @@ fn decode(opcode: u16) Instruction {
         0b11010, 0b11011 => {
             const instruction: ConditionalBranch = @fromBackingInt(opcode);
             return switch (instruction.condition) {
-                .always, .reserved => .not_implemented,
+                .always => .not_implemented,
+                .reserved => .software_interrupt,
                 else => .{ .conditional_branch = instruction },
             };
         },
@@ -526,7 +529,8 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "10110000", .adjust_stack_pointer },
     .{ "1011x10x", .push_pop },
     .{ "1100xxxx", .multiple_transfer },
-    .{ "1101111x", .not_implemented },
+    .{ "11011110", .not_implemented },
+    .{ "11011111", .software_interrupt },
     .{ "1101xxxx", .conditional_branch },
     .{ "11100xxx", .branch },
     .{ "11110xxx", .long_branch_prefix },
@@ -1490,6 +1494,56 @@ test "a conditional branch offset is a signed count of halfwords from two instru
     try expectBranchTarget(0x100, .{ .opcode = 0xD0FE, .address = 0x100 });
     try expectBranchTarget(0x202, .{ .opcode = 0xD07F, .address = 0x100 });
     try expectBranchTarget(0x204, .{ .opcode = 0xD080, .address = 0x300 });
+}
+
+const swi_0x12: u16 = 0xDF12;
+
+// ARM DDI 0029G, Table 6-15.
+test "a software interrupt fetches once more, then refills the pipeline from address 8 with words" {
+    var cpu = aboutToExecute(swi_0x12, 0x100);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqualSlices(RecordingBus.Cycle, &.{
+        .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x8, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0xC, .width = 32, .access = .sequential } },
+    }, bus.recorded());
+    try expectEqual(0xC, cpu.registers.read(15));
+    try expectEqual(.sequential, cpu.next_fetch);
+}
+
+// ARM DDI 0029G, Table 2-3.
+test "a software interrupt leaves the following instruction's address in the Supervisor r14 and the interrupted CPSR, T bit set, in the Supervisor SPSR" {
+    var cpu = aboutToExecute(swi_0x12, 0x100);
+    cpu.registers.cpsr = .fromWord(0xA000_0030);
+    cpu.registers.write(14, 0x1234_5678);
+    const interrupted = cpu.registers.cpsr;
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(.supervisor, cpu.registers.cpsr.mode);
+    try expectEqual(0x102, cpu.registers.read(14));
+    try expectEqual(interrupted, cpu.registers.readSpsr());
+    try expectEqual(0x1234_5678, cpu.registers.readIn(.user, 14));
+}
+
+// ARM DDI 0029G, 2.8.2 and Table 2-4.
+test "a software interrupt enters Supervisor mode in ARM state with IRQs disabled and every other CPSR bit as it was" {
+    for ([_]struct { before: u32, after: u32 }{
+        .{ .before = 0xF000_0030, .after = 0xF000_0093 },
+        .{ .before = 0x0FFF_FF7F, .after = 0x0FFF_FFD3 },
+    }) |row| {
+        var cpu = aboutToExecute(swi_0x12, 0x100);
+        cpu.registers.cpsr = .fromWord(row.before);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(row.after, @backingInt(cpu.registers.cpsr));
+    }
 }
 
 const b_0x120_from_0x100: u16 = 0xE00E;
