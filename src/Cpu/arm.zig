@@ -355,7 +355,7 @@ fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void
         const value = switch (instruction.kind) {
             .multiply_or_swap => unreachable,
             .halfword => arithmetic.halfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
-            .signed_byte => signExtended(bus.read(u8, address, .nonsequential)),
+            .signed_byte => arithmetic.signExtended(bus.read(u8, address, .nonsequential)),
             .signed_halfword => arithmetic.signedHalfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
         };
         bus.internal();
@@ -373,10 +373,6 @@ fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void
             cpu.next_fetch = .nonsequential;
         }
     }
-}
-
-fn signExtended(byte: u8) u32 {
-    return @bitCast(@as(i32, @as(i8, @bitCast(byte))));
 }
 
 const Swap = packed struct(u32) {

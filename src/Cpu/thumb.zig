@@ -12,6 +12,7 @@ pub fn execute(cpu: *Cpu, bus: anytype, opcode: u16) void {
         .alu_operation => |instruction| aluOperation(cpu, bus, instruction),
         .high_register_operation => |instruction| highRegisterOperation(cpu, bus, instruction),
         .pc_relative_load => |instruction| pcRelativeLoad(cpu, bus, instruction),
+        .register_offset_transfer => |instruction| registerOffsetTransfer(cpu, bus, instruction),
         .load_address => |instruction| loadAddress(cpu, instruction),
         .adjust_stack_pointer => |instruction| adjustStackPointer(cpu, instruction),
         .conditional_branch => |instruction| conditionalBranch(cpu, bus, instruction),
@@ -29,6 +30,7 @@ const Instruction = union(enum) {
     alu_operation: AluOperation,
     high_register_operation: HighRegisterOperation,
     pc_relative_load: PcRelativeLoad,
+    register_offset_transfer: RegisterOffsetTransfer,
     load_address: LoadAddress,
     adjust_stack_pointer: AdjustStackPointer,
     conditional_branch: ConditionalBranch,
@@ -48,6 +50,7 @@ fn decode(opcode: u16) Instruction {
             return .{ .high_register_operation = @fromBackingInt(opcode) };
         },
         0b01001 => return .{ .pc_relative_load = @fromBackingInt(opcode) },
+        0b01010, 0b01011 => return .{ .register_offset_transfer = @fromBackingInt(opcode) },
         0b10100, 0b10101 => return .{ .load_address = @fromBackingInt(opcode) },
         0b10110 => {
             if (opcode & 0xFF00 == 0xB000) return .{ .adjust_stack_pointer = @fromBackingInt(opcode) };
@@ -243,13 +246,58 @@ const PcRelativeLoad = packed struct(u16) {
 // ARM DDI 0029E, 5.6.
 fn pcRelativeLoad(cpu: *Cpu, bus: anytype, instruction: PcRelativeLoad) void {
     const base = cpu.registers.read(15) & ~@as(u32, 2);
-    load(cpu, bus, base +% (@as(u32, instruction.offset) << 2), instruction.destination);
+    load(cpu, bus, .word, base +% (@as(u32, instruction.offset) << 2), instruction.destination);
 }
 
-fn load(cpu: *Cpu, bus: anytype, address: u32, destination: u4) void {
-    const value = bus.read(u32, address, .nonsequential);
+const RegisterOffsetTransfer = packed struct(u16) {
+    register: u3,
+    base: u3,
+    offset: u3,
+    operation: enum(u3) {
+        store_word,
+        store_halfword,
+        store_byte,
+        load_signed_byte,
+        load_word,
+        load_halfword,
+        load_byte,
+        load_signed_halfword,
+    },
+    format: u4,
+};
+
+// ARM DDI 0029E, 5.7 and 5.8.
+fn registerOffsetTransfer(cpu: *Cpu, bus: anytype, instruction: RegisterOffsetTransfer) void {
+    const address = cpu.registers.read(instruction.base) +% cpu.registers.read(instruction.offset);
+    switch (instruction.operation) {
+        .store_word => store(cpu, bus, u32, address, instruction.register),
+        .store_halfword => store(cpu, bus, u16, address, instruction.register),
+        .store_byte => store(cpu, bus, u8, address, instruction.register),
+        .load_signed_byte => load(cpu, bus, .signed_byte, address, instruction.register),
+        .load_word => load(cpu, bus, .word, address, instruction.register),
+        .load_halfword => load(cpu, bus, .halfword, address, instruction.register),
+        .load_byte => load(cpu, bus, .byte, address, instruction.register),
+        .load_signed_halfword => load(cpu, bus, .signed_halfword, address, instruction.register),
+    }
+}
+
+const Loaded = enum { word, halfword, byte, signed_halfword, signed_byte };
+
+fn load(cpu: *Cpu, bus: anytype, kind: Loaded, address: u32, destination: u4) void {
+    const value = switch (kind) {
+        .word => arithmetic.wordAsLoaded(address, bus.read(u32, address, .nonsequential)),
+        .halfword => arithmetic.halfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
+        .byte => bus.read(u8, address, .nonsequential),
+        .signed_halfword => arithmetic.signedHalfwordAsLoaded(address, bus.read(u16, address, .nonsequential)),
+        .signed_byte => arithmetic.signExtended(bus.read(u8, address, .nonsequential)),
+    };
     bus.internal();
     cpu.registers.write(destination, value);
+}
+
+fn store(cpu: *Cpu, bus: anytype, comptime Data: type, address: u32, source: u4) void {
+    bus.write(Data, address, .nonsequential, @truncate(cpu.registers.read(source)));
+    cpu.next_fetch = .nonsequential;
 }
 
 const LoadAddress = packed struct(u16) {
@@ -352,6 +400,7 @@ const classes_by_bits_15_to_8 = [_]struct { *const [8]u8, InstructionClass }{
     .{ "010000xx", .alu_operation },
     .{ "010001xx", .high_register_operation },
     .{ "01001xxx", .pc_relative_load },
+    .{ "0101xxxx", .register_offset_transfer },
     .{ "1010xxxx", .load_address },
     .{ "10110000", .adjust_stack_pointer },
     .{ "1101111x", .not_implemented },
@@ -903,6 +952,68 @@ test "a PC-relative load reads the word at its offset in words from r15 with bit
 
         try expectEqual(row.read_from, bus.recorded()[1].read.address);
         try expectEqual(0x1234_5678, cpu.registers.read(0));
+    }
+}
+
+const str_r0_r1_r2: u16 = 0x5088;
+const strh_r0_r1_r2: u16 = 0x5288;
+const strb_r0_r1_r2: u16 = 0x5488;
+const ldsb_r0_r1_r2: u16 = 0x5688;
+const ldr_r0_r1_r2: u16 = 0x5888;
+const ldrh_r0_r1_r2: u16 = 0x5A88;
+const ldrb_r0_r1_r2: u16 = 0x5C88;
+const ldsh_r0_r1_r2: u16 = 0x5E88;
+
+// ARM DDI 0029G, Table 6-10.
+test "each store with a register offset follows its fetch with a nonsequential write of the low bits of r0 at r1 plus r2, and the next fetch is nonsequential" {
+    for ([_]struct { opcode: u16, width: u16, value: u32 }{
+        .{ .opcode = str_r0_r1_r2, .width = 32, .value = 0x1234_5678 },
+        .{ .opcode = strh_r0_r1_r2, .width = 16, .value = 0x5678 },
+        .{ .opcode = strb_r0_r1_r2, .width = 8, .value = 0x78 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(0, 0x1234_5678);
+        cpu.registers.write(1, 0x0300_0000);
+        cpu.registers.write(2, 5);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .write = .{ .address = 0x0300_0005, .width = row.width, .access = .nonsequential, .value = row.value } },
+        }, bus.recorded());
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
+}
+
+// ARM DDI 0029E, 5.7, 5.8, 4.9.3 and 4.10.4.
+test "each load with a register offset reads at r1 plus r2 and extends or rotates what it read as the ARM load of that kind does" {
+    for ([_]struct { opcode: u16, r2: u32, width: u16, datum: u32, r0: u32 }{
+        .{ .opcode = ldr_r0_r1_r2, .r2 = 4, .width = 32, .datum = 0x4433_2211, .r0 = 0x4433_2211 },
+        .{ .opcode = ldr_r0_r1_r2, .r2 = 5, .width = 32, .datum = 0x4433_2211, .r0 = 0x1144_3322 },
+        .{ .opcode = ldrh_r0_r1_r2, .r2 = 4, .width = 16, .datum = 0x80F1, .r0 = 0x0000_80F1 },
+        .{ .opcode = ldrh_r0_r1_r2, .r2 = 5, .width = 16, .datum = 0x80F1, .r0 = 0xF100_0080 },
+        .{ .opcode = ldrb_r0_r1_r2, .r2 = 5, .width = 8, .datum = 0xF1, .r0 = 0x0000_00F1 },
+        .{ .opcode = ldsb_r0_r1_r2, .r2 = 5, .width = 8, .datum = 0xF1, .r0 = 0xFFFF_FFF1 },
+        .{ .opcode = ldsb_r0_r1_r2, .r2 = 5, .width = 8, .datum = 0x71, .r0 = 0x0000_0071 },
+        .{ .opcode = ldsh_r0_r1_r2, .r2 = 4, .width = 16, .datum = 0x80F1, .r0 = 0xFFFF_80F1 },
+        .{ .opcode = ldsh_r0_r1_r2, .r2 = 5, .width = 16, .datum = 0x80F1, .r0 = 0xFFFF_FF80 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(1, 0x0300_0000);
+        cpu.registers.write(2, row.r2);
+
+        var bus: RecordingBus = .{ .read_data = &.{row.datum} };
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x104, .width = 16, .access = .sequential } },
+            .{ .read = .{ .address = 0x0300_0000 + row.r2, .width = row.width, .access = .nonsequential } },
+            .internal,
+        }, bus.recorded());
+        try expectEqual(row.r0, cpu.registers.read(0));
+        try expectEqual(.sequential, cpu.next_fetch);
     }
 }
 
