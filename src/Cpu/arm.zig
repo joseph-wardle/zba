@@ -952,7 +952,24 @@ test "in User mode a branch and exchange writes the T bit but not the control by
     }
 }
 
+const bx_r0_with_mask_1011: u32 = 0xE12B_FF10;
+const bx_r0_with_mask_1101: u32 = 0xE12D_FF10;
+
+test "a branch and exchange whose mask has bits 3 and 0 writes only the T bit whatever the middle mask bits" {
+    for ([_]u32{ bx_r0_with_mask_1011, bx_r0_with_mask_1101 }) |opcode| {
+        var cpu = aboutToExecute(opcode, 0x100);
+        cpu.registers.cpsr = .fromWord(0x0000_001F);
+        cpu.registers.write(0, 0xF3A5_5AD1);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqual(0x0000_003F, @backingInt(cpu.registers.cpsr));
+    }
+}
+
 const bx_lr_with_mask_0001: u32 = 0xE121_FF1E;
+const bx_r0_into_lr_with_mask_0001: u32 = 0xE121_EF10;
 
 test "a branch and exchange that changes mode goes to the Rm of the mode it left" {
     var cpu = aboutToExecute(bx_lr_with_mask_0001, 0x100);
@@ -965,6 +982,20 @@ test "a branch and exchange that changes mode goes to the Rm of the mode it left
 
     try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
     try expectEqual(0x0300_0010, bus.recorded()[1].fetch.address);
+}
+
+test "a branch and exchange that changes mode writes Rd in the mode it enters" {
+    var cpu = aboutToExecute(bx_r0_into_lr_with_mask_0001, 0x100);
+    cpu.registers.cpsr = .fromWord(0x0000_001F);
+    cpu.registers.write(0, 0x0300_0011);
+    cpu.registers.write(14, 0x0400_0000);
+
+    var bus: RecordingBus = .{};
+    cpu.step(&bus);
+
+    try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
+    try expectEqual(0x0300_0011, cpu.registers.readIn(.fiq, 14));
+    try expectEqual(0x0400_0000, cpu.registers.readIn(.system, 14));
 }
 
 const bx_r0_writing_the_spsr: u32 = 0xE16F_FF10;
@@ -3586,7 +3617,7 @@ const copy_pc_to_r0: u32 = 0xE30F_0000;
 const copy_r1_to_pc: u32 = 0xE301_F000;
 
 // png183 gba-tests, arm/psr/psr2.asm, tests 17 and 18.
-test "a status register write from an immediate with bit 21 clear is a register copy: Rn into Rd in one sequential fetch" {
+test "a register copy writes Rn into Rd in one sequential fetch" {
     var cpu = aboutToExecute(copy_r1_to_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x6000_001F);
     cpu.registers.write(1, 0x1234_5678);
