@@ -9,6 +9,7 @@ bios_latch: u32,
 rom: []const u8,
 cartridge_mid_burst: bool,
 bus_latch: u32,
+wait_control: WaitControl,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
@@ -21,6 +22,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .rom = rom,
         .cartridge_mid_burst = false,
         .bus_latch = 0,
+        .wait_control = @bitCast(@as(u16, 0)),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -90,7 +92,7 @@ const Region = enum {
             0x00 => if (address < bios_size) .bios else .unused,
             0x02 => .on_board_ram,
             0x03 => .on_chip_ram,
-            0x04 => .io,
+            0x04 => if (address < 0x0400_0400) .io else .unused,
             0x05 => .palette_ram,
             0x06 => .video_ram,
             0x07 => .object_attributes,
@@ -104,20 +106,25 @@ const Region = enum {
 const bios_size = 16 * 1024;
 const rom_range_size = 32 * 1024 * 1024;
 const rom_burst_size = 128 * 1024;
-const rom_nonsequential_cycles = 5;
-const rom_sequential_cycles = [3]u32{ 3, 5, 9 };
-const save_memory_cycles = 5;
+const first_access_cycles = [4]u32{ 5, 4, 3, 9 };
+const second_access_cycles = [3][2]u32{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
 fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: Cpu.Access) u32 {
     return switch (Region.of(aligned)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
-        .save_memory => save_memory_cycles,
+        .save_memory => first_access_cycles[board.wait_control.save_memory],
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
         .rom => {
             const continues_burst = access == .sequential and board.cartridge_mid_burst and aligned % rom_burst_size != 0;
-            const sequential = rom_sequential_cycles[(aligned - 0x0800_0000) / rom_range_size];
-            const first = if (continues_burst) sequential else rom_nonsequential_cycles;
+            const range = (aligned - 0x0800_0000) / rom_range_size;
+            const waits = switch (range) {
+                0 => board.wait_control.rom_0,
+                1 => board.wait_control.rom_1,
+                else => board.wait_control.rom_2,
+            };
+            const sequential = second_access_cycles[range][waits.second_access];
+            const first = if (continues_burst) sequential else first_access_cycles[waits.first_access];
             return if (Data == u32) first + sequential else first;
         },
     };
@@ -127,13 +134,19 @@ fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
     return switch (Region.of(aligned)) {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),
+        .io => switch (Data) {
+            u8 => @truncate(board.readRegister(alignedFor(u16, aligned)) >> @intCast(8 * (aligned % 2))),
+            u16 => board.readRegister(aligned),
+            u32 => @as(u32, board.readRegister(aligned + 2)) << 16 | board.readRegister(aligned),
+            else => comptime unreachable,
+        },
         .bios => @truncate(board.biosOutput(aligned) >> laneShift(aligned)),
         .rom => {
             var bytes: [@sizeOf(Data)]u8 = undefined;
             for (&bytes, aligned % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
             return std.mem.readInt(Data, &bytes, .little);
         },
-        .io, .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
+        .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
 
@@ -151,12 +164,12 @@ fn romByte(board: *const Board, offset: usize) u8 {
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
         .on_board_ram, .rom => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
-        .on_chip_ram => {
+        .on_chip_ram, .io => {
             const read_lanes = @as(u32, std.math.maxInt(Data)) << laneShift(aligned);
-            return board.bus_latch & ~read_lanes | @as(u32, data) << laneShift(aligned);
+            return (board.bus_latch & ~read_lanes) | (@as(u32, data) << laneShift(aligned));
         },
         .bios => board.bios_latch,
-        .io, .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => board.bus_latch,
+        .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => board.bus_latch,
     };
 }
 
@@ -172,9 +185,421 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
     switch (Region.of(aligned)) {
         .on_board_ram => std.mem.writeInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], value, .little),
         .on_chip_ram => std.mem.writeInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], value, .little),
-        .bios, .io, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => {},
+        .io => switch (Data) {
+            u8 => {
+                const shift: u4 = @intCast(8 * (aligned % 2));
+                board.writeRegister(alignedFor(u16, aligned), @as(u16, value) << shift, @as(u16, 0xFF) << shift);
+            },
+            u16 => board.writeRegister(aligned, value, 0xFFFF),
+            u32 => {
+                board.writeRegister(aligned, @truncate(value), 0xFFFF);
+                board.writeRegister(aligned + 2, @truncate(value >> 16), 0xFFFF);
+            },
+            else => comptime unreachable,
+        },
+        .bios, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => {},
     }
 }
+
+fn readRegister(board: *const Board, aligned: u32) u16 {
+    return switch (Register.at(aligned)) {
+        .wait_control => @bitCast(board.wait_control),
+        .display_control,
+        .green_swap,
+        .display_status,
+        .vertical_count,
+        .background_0_control,
+        .background_1_control,
+        .background_2_control,
+        .background_3_control,
+        .background_0_scroll_x,
+        .background_0_scroll_y,
+        .background_1_scroll_x,
+        .background_1_scroll_y,
+        .background_2_scroll_x,
+        .background_2_scroll_y,
+        .background_3_scroll_x,
+        .background_3_scroll_y,
+        .background_2_matrix_a,
+        .background_2_matrix_b,
+        .background_2_matrix_c,
+        .background_2_matrix_d,
+        .background_2_reference_x_low,
+        .background_2_reference_x_high,
+        .background_2_reference_y_low,
+        .background_2_reference_y_high,
+        .background_3_matrix_a,
+        .background_3_matrix_b,
+        .background_3_matrix_c,
+        .background_3_matrix_d,
+        .background_3_reference_x_low,
+        .background_3_reference_x_high,
+        .background_3_reference_y_low,
+        .background_3_reference_y_high,
+        .window_0_horizontal,
+        .window_1_horizontal,
+        .window_0_vertical,
+        .window_1_vertical,
+        .window_inside,
+        .window_outside,
+        .mosaic,
+        .blend_control,
+        .blend_alpha,
+        .blend_brightness,
+        .sound_1_sweep,
+        .sound_1_envelope,
+        .sound_1_frequency,
+        .sound_2_envelope,
+        .sound_2_frequency,
+        .sound_3_enable,
+        .sound_3_volume,
+        .sound_3_frequency,
+        .sound_4_envelope,
+        .sound_4_frequency,
+        .sound_volume,
+        .sound_mixing,
+        .sound_enable,
+        .sound_bias,
+        .wave_ram_0,
+        .wave_ram_1,
+        .wave_ram_2,
+        .wave_ram_3,
+        .wave_ram_4,
+        .wave_ram_5,
+        .wave_ram_6,
+        .wave_ram_7,
+        .sound_fifo_a_low,
+        .sound_fifo_a_high,
+        .sound_fifo_b_low,
+        .sound_fifo_b_high,
+        .dma_0_source_low,
+        .dma_0_source_high,
+        .dma_0_destination_low,
+        .dma_0_destination_high,
+        .dma_0_count,
+        .dma_0_control,
+        .dma_1_source_low,
+        .dma_1_source_high,
+        .dma_1_destination_low,
+        .dma_1_destination_high,
+        .dma_1_count,
+        .dma_1_control,
+        .dma_2_source_low,
+        .dma_2_source_high,
+        .dma_2_destination_low,
+        .dma_2_destination_high,
+        .dma_2_count,
+        .dma_2_control,
+        .dma_3_source_low,
+        .dma_3_source_high,
+        .dma_3_destination_low,
+        .dma_3_destination_high,
+        .dma_3_count,
+        .dma_3_control,
+        .timer_0_counter,
+        .timer_0_control,
+        .timer_1_counter,
+        .timer_1_control,
+        .timer_2_counter,
+        .timer_2_control,
+        .timer_3_counter,
+        .timer_3_control,
+        .serial_data_0,
+        .serial_data_1,
+        .serial_data_2,
+        .serial_data_3,
+        .serial_control,
+        .serial_send,
+        .key_input,
+        .key_control,
+        .serial_mode,
+        .joybus_control,
+        .joybus_receive_low,
+        .joybus_receive_high,
+        .joybus_transmit_low,
+        .joybus_transmit_high,
+        .joybus_status,
+        .interrupt_enable,
+        .interrupt_flags,
+        .interrupt_master_enable,
+        .post_boot_and_halt,
+        _,
+        => @truncate(board.bus_latch >> laneShift(aligned)),
+    };
+}
+
+fn writeRegister(board: *Board, aligned: u32, value: u16, lanes: u16) void {
+    switch (Register.at(aligned)) {
+        .wait_control => {
+            const kept: u16 = @bitCast(board.wait_control);
+            board.wait_control = @bitCast((kept & ~lanes) | (value & lanes));
+            board.wait_control.unused = 0;
+            board.wait_control.cartridge_is_cgb = false;
+        },
+        .display_control,
+        .green_swap,
+        .display_status,
+        .vertical_count,
+        .background_0_control,
+        .background_1_control,
+        .background_2_control,
+        .background_3_control,
+        .background_0_scroll_x,
+        .background_0_scroll_y,
+        .background_1_scroll_x,
+        .background_1_scroll_y,
+        .background_2_scroll_x,
+        .background_2_scroll_y,
+        .background_3_scroll_x,
+        .background_3_scroll_y,
+        .background_2_matrix_a,
+        .background_2_matrix_b,
+        .background_2_matrix_c,
+        .background_2_matrix_d,
+        .background_2_reference_x_low,
+        .background_2_reference_x_high,
+        .background_2_reference_y_low,
+        .background_2_reference_y_high,
+        .background_3_matrix_a,
+        .background_3_matrix_b,
+        .background_3_matrix_c,
+        .background_3_matrix_d,
+        .background_3_reference_x_low,
+        .background_3_reference_x_high,
+        .background_3_reference_y_low,
+        .background_3_reference_y_high,
+        .window_0_horizontal,
+        .window_1_horizontal,
+        .window_0_vertical,
+        .window_1_vertical,
+        .window_inside,
+        .window_outside,
+        .mosaic,
+        .blend_control,
+        .blend_alpha,
+        .blend_brightness,
+        .sound_1_sweep,
+        .sound_1_envelope,
+        .sound_1_frequency,
+        .sound_2_envelope,
+        .sound_2_frequency,
+        .sound_3_enable,
+        .sound_3_volume,
+        .sound_3_frequency,
+        .sound_4_envelope,
+        .sound_4_frequency,
+        .sound_volume,
+        .sound_mixing,
+        .sound_enable,
+        .sound_bias,
+        .wave_ram_0,
+        .wave_ram_1,
+        .wave_ram_2,
+        .wave_ram_3,
+        .wave_ram_4,
+        .wave_ram_5,
+        .wave_ram_6,
+        .wave_ram_7,
+        .sound_fifo_a_low,
+        .sound_fifo_a_high,
+        .sound_fifo_b_low,
+        .sound_fifo_b_high,
+        .dma_0_source_low,
+        .dma_0_source_high,
+        .dma_0_destination_low,
+        .dma_0_destination_high,
+        .dma_0_count,
+        .dma_0_control,
+        .dma_1_source_low,
+        .dma_1_source_high,
+        .dma_1_destination_low,
+        .dma_1_destination_high,
+        .dma_1_count,
+        .dma_1_control,
+        .dma_2_source_low,
+        .dma_2_source_high,
+        .dma_2_destination_low,
+        .dma_2_destination_high,
+        .dma_2_count,
+        .dma_2_control,
+        .dma_3_source_low,
+        .dma_3_source_high,
+        .dma_3_destination_low,
+        .dma_3_destination_high,
+        .dma_3_count,
+        .dma_3_control,
+        .timer_0_counter,
+        .timer_0_control,
+        .timer_1_counter,
+        .timer_1_control,
+        .timer_2_counter,
+        .timer_2_control,
+        .timer_3_counter,
+        .timer_3_control,
+        .serial_data_0,
+        .serial_data_1,
+        .serial_data_2,
+        .serial_data_3,
+        .serial_control,
+        .serial_send,
+        .key_input,
+        .key_control,
+        .serial_mode,
+        .joybus_control,
+        .joybus_receive_low,
+        .joybus_receive_high,
+        .joybus_transmit_low,
+        .joybus_transmit_high,
+        .joybus_status,
+        .interrupt_enable,
+        .interrupt_flags,
+        .interrupt_master_enable,
+        .post_boot_and_halt,
+        _,
+        => {},
+    }
+}
+
+const WaitControl = packed struct(u16) {
+    save_memory: u2,
+    rom_0: RomWaits,
+    rom_1: RomWaits,
+    rom_2: RomWaits,
+    clock_output: u2,
+    unused: u1,
+    prefetch_enabled: bool,
+    cartridge_is_cgb: bool,
+
+    const RomWaits = packed struct(u3) { first_access: u2, second_access: u1 };
+};
+
+const Register = enum(u10) {
+    display_control = 0x000,
+    green_swap = 0x002,
+    display_status = 0x004,
+    vertical_count = 0x006,
+    background_0_control = 0x008,
+    background_1_control = 0x00A,
+    background_2_control = 0x00C,
+    background_3_control = 0x00E,
+    background_0_scroll_x = 0x010,
+    background_0_scroll_y = 0x012,
+    background_1_scroll_x = 0x014,
+    background_1_scroll_y = 0x016,
+    background_2_scroll_x = 0x018,
+    background_2_scroll_y = 0x01A,
+    background_3_scroll_x = 0x01C,
+    background_3_scroll_y = 0x01E,
+    background_2_matrix_a = 0x020,
+    background_2_matrix_b = 0x022,
+    background_2_matrix_c = 0x024,
+    background_2_matrix_d = 0x026,
+    background_2_reference_x_low = 0x028,
+    background_2_reference_x_high = 0x02A,
+    background_2_reference_y_low = 0x02C,
+    background_2_reference_y_high = 0x02E,
+    background_3_matrix_a = 0x030,
+    background_3_matrix_b = 0x032,
+    background_3_matrix_c = 0x034,
+    background_3_matrix_d = 0x036,
+    background_3_reference_x_low = 0x038,
+    background_3_reference_x_high = 0x03A,
+    background_3_reference_y_low = 0x03C,
+    background_3_reference_y_high = 0x03E,
+    window_0_horizontal = 0x040,
+    window_1_horizontal = 0x042,
+    window_0_vertical = 0x044,
+    window_1_vertical = 0x046,
+    window_inside = 0x048,
+    window_outside = 0x04A,
+    mosaic = 0x04C,
+    blend_control = 0x050,
+    blend_alpha = 0x052,
+    blend_brightness = 0x054,
+    sound_1_sweep = 0x060,
+    sound_1_envelope = 0x062,
+    sound_1_frequency = 0x064,
+    sound_2_envelope = 0x068,
+    sound_2_frequency = 0x06C,
+    sound_3_enable = 0x070,
+    sound_3_volume = 0x072,
+    sound_3_frequency = 0x074,
+    sound_4_envelope = 0x078,
+    sound_4_frequency = 0x07C,
+    sound_volume = 0x080,
+    sound_mixing = 0x082,
+    sound_enable = 0x084,
+    sound_bias = 0x088,
+    wave_ram_0 = 0x090,
+    wave_ram_1 = 0x092,
+    wave_ram_2 = 0x094,
+    wave_ram_3 = 0x096,
+    wave_ram_4 = 0x098,
+    wave_ram_5 = 0x09A,
+    wave_ram_6 = 0x09C,
+    wave_ram_7 = 0x09E,
+    sound_fifo_a_low = 0x0A0,
+    sound_fifo_a_high = 0x0A2,
+    sound_fifo_b_low = 0x0A4,
+    sound_fifo_b_high = 0x0A6,
+    dma_0_source_low = 0x0B0,
+    dma_0_source_high = 0x0B2,
+    dma_0_destination_low = 0x0B4,
+    dma_0_destination_high = 0x0B6,
+    dma_0_count = 0x0B8,
+    dma_0_control = 0x0BA,
+    dma_1_source_low = 0x0BC,
+    dma_1_source_high = 0x0BE,
+    dma_1_destination_low = 0x0C0,
+    dma_1_destination_high = 0x0C2,
+    dma_1_count = 0x0C4,
+    dma_1_control = 0x0C6,
+    dma_2_source_low = 0x0C8,
+    dma_2_source_high = 0x0CA,
+    dma_2_destination_low = 0x0CC,
+    dma_2_destination_high = 0x0CE,
+    dma_2_count = 0x0D0,
+    dma_2_control = 0x0D2,
+    dma_3_source_low = 0x0D4,
+    dma_3_source_high = 0x0D6,
+    dma_3_destination_low = 0x0D8,
+    dma_3_destination_high = 0x0DA,
+    dma_3_count = 0x0DC,
+    dma_3_control = 0x0DE,
+    timer_0_counter = 0x100,
+    timer_0_control = 0x102,
+    timer_1_counter = 0x104,
+    timer_1_control = 0x106,
+    timer_2_counter = 0x108,
+    timer_2_control = 0x10A,
+    timer_3_counter = 0x10C,
+    timer_3_control = 0x10E,
+    serial_data_0 = 0x120,
+    serial_data_1 = 0x122,
+    serial_data_2 = 0x124,
+    serial_data_3 = 0x126,
+    serial_control = 0x128,
+    serial_send = 0x12A,
+    key_input = 0x130,
+    key_control = 0x132,
+    serial_mode = 0x134,
+    joybus_control = 0x140,
+    joybus_receive_low = 0x150,
+    joybus_receive_high = 0x152,
+    joybus_transmit_low = 0x154,
+    joybus_transmit_high = 0x156,
+    joybus_status = 0x158,
+    interrupt_enable = 0x200,
+    interrupt_flags = 0x202,
+    wait_control = 0x204,
+    interrupt_master_enable = 0x208,
+    post_boot_and_halt = 0x300,
+    _,
+
+    fn at(aligned: u32) Register {
+        return @fromBackingInt(@as(u10, @truncate(aligned)));
+    }
+};
 
 const expectEqual = std.testing.expectEqual;
 
@@ -726,4 +1151,166 @@ test "the CPU starts in the BIOS, and a program it hands over to reads back the 
     for (0..4) |_| cpu.step(&board);
 
     try expectEqual(0x2222_2222, cpu.registers.read(0));
+}
+
+const wait_control_address = 0x0400_0204;
+
+test "the wait-control register reads back what was written, except bits 13 and 15" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    try expectEqual(0x0000, board.read(u16, wait_control_address, .nonsequential));
+
+    board.write(u16, wait_control_address, .nonsequential, 0xFFFF);
+    try expectEqual(0x5FFF, board.read(u16, wait_control_address, .nonsequential));
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+    try expectEqual(0x4014, board.read(u16, wait_control_address, .nonsequential));
+}
+
+test "an 8-bit register access reaches only its own byte" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x1234);
+
+    board.write(u8, wait_control_address, .nonsequential, 0x56);
+    try expectEqual(0x1256, board.read(u16, wait_control_address, .nonsequential));
+    board.write(u8, wait_control_address + 1, .nonsequential, 0xFF);
+    try expectEqual(0x5F56, board.read(u16, wait_control_address, .nonsequential));
+    try expectEqual(0x56, board.read(u8, wait_control_address, .nonsequential));
+    try expectEqual(0x5F, board.read(u8, wait_control_address + 1, .nonsequential));
+}
+
+test "a 32-bit register access is two 16-bit register accesses" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u32, 0x0400_0202, .nonsequential, 0x1234_0000);
+    try expectEqual(0x0000, board.read(u16, wait_control_address, .nonsequential));
+    board.write(u32, wait_control_address, .nonsequential, 0xFFFF_1234);
+    try expectEqual(0x1234, board.read(u16, wait_control_address, .nonsequential));
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
+    try expectEqual(0xAAAA_1234, board.read(u32, wait_control_address, .nonsequential));
+}
+
+test "unbuilt registers and the gaps between registers read as the last value on the bus and drop writes" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x0400_0000, 0x0400_0200, 0x0400_0208, 0x0400_0300, 0x0400_020C, 0x0400_03FC }) |address| {
+        board.write(u32, address, .nonsequential, 0x1234_5678);
+        board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
+
+        try expectEqual(0x4433_2211, board.read(u32, address, .nonsequential));
+        try expectEqual(0x4433, board.read(u16, address + 2, .nonsequential));
+        try expectEqual(0x22, board.read(u8, address + 1, .nonsequential));
+    }
+}
+
+test "the registers are not repeated: the rest of their region reads as the last value on the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x0400_0604, 0x0400_0A04, 0x0401_0204, 0x04FF_0204 }) |address| {
+        board.write(u16, address, .nonsequential, 0x1234);
+        board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
+
+        try expectEqual(0x2211, board.read(u16, address, .nonsequential));
+    }
+    try expectEqual(0x0000, board.read(u16, wait_control_address, .nonsequential));
+}
+
+test "a register read replaces only the byte lanes it reads on the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x1234);
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
+
+    _ = board.read(u8, wait_control_address + 1, .nonsequential);
+    try expectEqual(0xAAAA_12AA, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u16, wait_control_address, .nonsequential);
+    try expectEqual(0xAAAA_1234, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "a register access takes one cycle at any width" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    _ = board.read(u8, wait_control_address, .nonsequential);
+    board.write(u16, wait_control_address, .nonsequential, 0);
+    _ = board.read(u32, wait_control_address, .nonsequential);
+    board.write(u32, 0x0400_0800, .nonsequential, 0);
+
+    try expectEqual(4, board.cycles);
+}
+
+fn cyclesOf(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) u64 {
+    const before = board.cycles;
+    _ = board.read(Data, address, access);
+    return board.cycles - before;
+}
+
+test "the wait-control register sets the first-access time of each ROM range separately" {
+    for ([_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 }, 0..) |range, index| {
+        for ([_]u64{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+            var board: Board = .powerOn(&zeroed_bios, &.{});
+            board.write(u16, wait_control_address, .nonsequential, @intCast(setting << @intCast(2 + 3 * index)));
+
+            try expectEqual(cycles, cyclesOf(&board, u16, range, .nonsequential));
+            try expectEqual(5, cyclesOf(&board, u16, range +% 0x0200_0000, .nonsequential));
+        }
+    }
+}
+
+test "the wait-control register sets the second-access time of each ROM range separately" {
+    for ([_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 }, [_]u64{ 3, 5, 9 }, 0..) |range, slow_cycles, index| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        _ = board.read(u16, range, .nonsequential);
+        try expectEqual(slow_cycles, cyclesOf(&board, u16, range + 2, .sequential));
+
+        board.write(u16, wait_control_address, .nonsequential, @as(u16, 0x0010) << @intCast(3 * index));
+        _ = board.read(u16, range, .nonsequential);
+        try expectEqual(2, cyclesOf(&board, u16, range + 2, .sequential));
+        try expectEqual(5 + 2, cyclesOf(&board, u32, range + 8, .nonsequential));
+
+        board.write(u16, wait_control_address, .nonsequential, ~(@as(u16, 0x0010) << @intCast(3 * index)));
+        _ = board.read(u16, range, .nonsequential);
+        try expectEqual(slow_cycles, cyclesOf(&board, u16, range + 2, .sequential));
+    }
+}
+
+test "the wait-control register sets the save memory access time" {
+    for ([_]u64{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        board.write(u16, wait_control_address, .nonsequential, @intCast(setting));
+
+        try expectEqual(cycles, cyclesOf(&board, u8, 0x0E00_0000, .nonsequential));
+    }
+}
+
+test "the prefetch enable bit is stored and changes no ROM timing" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4000);
+
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+
+    try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+    try expectEqual(0x4000, board.read(u16, wait_control_address, .nonsequential));
+}
+
+test "the CPU speeds up its own ROM fetches by writing the wait-control register" {
+    const program = [_]u32{
+        0xE3A0_0301, // mov r0, #0x04000000
+        0xE3A0_1018, // mov r1, #0x18
+        0xE280_0F81, // add r0, r0, #0x204
+        0xE1C0_10B0, // strh r1, [r0]
+        0xE3A0_1018,
+        0xE3A0_1018,
+    };
+    var rom: [4 * program.len]u8 = undefined;
+    for (program, 0..) |opcode, index| std.mem.writeInt(u32, rom[4 * index ..][0..4], opcode, .little);
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var cpu: Cpu = .powerOn(&board);
+    cpu.jump(&board, 0x0800_0000);
+    for (0..3) |_| cpu.step(&board);
+    const before_store = board.cycles;
+
+    cpu.step(&board);
+    try expectEqual(6 + 1, board.cycles - before_store);
+    cpu.step(&board);
+    try expectEqual(7 + 3 + 2, board.cycles - before_store);
+    cpu.step(&board);
+    try expectEqual(12 + 2 + 2, board.cycles - before_store);
 }
