@@ -13,6 +13,8 @@ wait_control: WaitControl,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
+const bios_size = 16 * 1024;
+
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
     return .{
         .cycles = 0,
@@ -22,7 +24,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .rom = rom,
         .cartridge_mid_burst = false,
         .bus_latch = 0,
-        .wait_control = @bitCast(@as(u16, 0)),
+        .wait_control = @fromBackingInt(0),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -35,7 +37,7 @@ pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Acces
 
 pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
     const aligned = alignedFor(Data, address);
-    board.spendAccessCycles(Data, aligned, access);
+    board.timeAccess(Data, aligned, access);
     const data = board.load(Data, aligned);
     if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
@@ -44,19 +46,19 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
 
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     const aligned = alignedFor(Data, address);
-    board.spendAccessCycles(Data, aligned, access);
+    board.timeAccess(Data, aligned, access);
     board.store(Data, aligned, value);
     board.bus_latch = onEveryLane(Data, value);
-}
-
-pub fn internal(board: *Board) void {
-    board.tick();
-    board.cartridge_mid_burst = false;
 }
 
 pub fn lock(_: *Board) void {}
 
 pub fn unlock(_: *Board) void {}
+
+pub fn internal(board: *Board) void {
+    board.tick();
+    board.cartridge_mid_burst = false;
+}
 
 pub fn interruptRequested(_: *const Board) bool {
     return false;
@@ -70,7 +72,7 @@ fn alignedFor(comptime Data: type, address: u32) u32 {
     return address & ~@as(u32, @sizeOf(Data) - 1);
 }
 
-fn spendAccessCycles(board: *Board, comptime Data: type, aligned: u32, access: Cpu.Access) void {
+fn timeAccess(board: *Board, comptime Data: type, aligned: u32, access: Cpu.Access) void {
     for (0..board.accessCycles(Data, aligned, access)) |_| board.tick();
     board.cartridge_mid_burst = Region.of(aligned) == .rom;
 }
@@ -103,12 +105,26 @@ const Region = enum {
     }
 };
 
-const bios_size = 16 * 1024;
+// GBATEK, "GBA System Control", WAITCNT.
+const WaitControl = packed struct(u16) {
+    save_memory: u2,
+    rom_0: RomWaits,
+    rom_1: RomWaits,
+    rom_2: RomWaits,
+    clock_output: u2,
+    unused: u1,
+    prefetch_enabled: bool,
+    cartridge_is_cgb: bool,
+
+    const RomWaits = packed struct(u3) { first_access: u2, second_access: u1 };
+};
+
 const rom_range_size = 32 * 1024 * 1024;
 const rom_burst_size = 128 * 1024;
 const first_access_cycles = [4]u32{ 5, 4, 3, 9 };
 const second_access_cycles = [3][2]u32{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
+// GBATEK, "GBA Memory Map" and "GBA System Control".
 fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: Cpu.Access) u32 {
     return switch (Region.of(aligned)) {
         .on_board_ram => if (Data == u32) 6 else 3,
@@ -123,9 +139,9 @@ fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: 
                 1 => board.wait_control.rom_1,
                 else => board.wait_control.rom_2,
             };
-            const sequential = second_access_cycles[range][waits.second_access];
-            const first = if (continues_burst) sequential else first_access_cycles[waits.first_access];
-            return if (Data == u32) first + sequential else first;
+            const sequential_cycles = second_access_cycles[range][waits.second_access];
+            const opening_cycles = if (continues_burst) sequential_cycles else first_access_cycles[waits.first_access];
+            return if (Data == u32) opening_cycles + sequential_cycles else opening_cycles;
         },
     };
 }
@@ -135,7 +151,7 @@ fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),
         .io => switch (Data) {
-            u8 => @truncate(board.readRegister(alignedFor(u16, aligned)) >> @intCast(8 * (aligned % 2))),
+            u8 => @truncate(board.readRegister(alignedFor(u16, aligned)) >> @intCast(8 * (aligned & 1))),
             u16 => board.readRegister(aligned),
             u32 => @as(u32, board.readRegister(aligned + 2)) << 16 | board.readRegister(aligned),
             else => comptime unreachable,
@@ -150,17 +166,20 @@ fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
     };
 }
 
+// GBATEK, "GBA Unpredictable Things", reading from BIOS memory.
 fn biosOutput(board: *const Board, aligned: u32) u32 {
     if (!board.executing_bios) return board.bios_latch;
     return std.mem.readInt(u32, board.bios[alignedFor(u32, aligned)..][0..4], .little);
 }
 
+// GBATEK, "GBA Unpredictable Things", reading from GamePak ROM when no cartridge is inserted.
 fn romByte(board: *const Board, offset: usize) u8 {
     if (offset < board.rom.len) return board.rom[offset];
     const address_lines: u16 = @truncate(offset / 2);
-    return @truncate(address_lines >> @intCast(8 * (offset % 2)));
+    return @truncate(address_lines >> @intCast(8 * (offset & 1)));
 }
 
+// GBATEK, "GBA Unpredictable Things", reading from unused memory.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
         .on_board_ram, .rom => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
@@ -168,13 +187,13 @@ fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Da
             const read_lanes = @as(u32, std.math.maxInt(Data)) << laneShift(aligned);
             return (board.bus_latch & ~read_lanes) | (@as(u32, data) << laneShift(aligned));
         },
-        .bios => board.bios_latch,
+        .bios => board.biosOutput(aligned),
         .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => board.bus_latch,
     };
 }
 
 fn laneShift(aligned: u32) u5 {
-    return @intCast(8 * (aligned % 4));
+    return @intCast(8 * (aligned & 3));
 }
 
 fn onEveryLane(comptime Data: type, value: Data) u32 {
@@ -187,7 +206,7 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
         .on_chip_ram => std.mem.writeInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], value, .little),
         .io => switch (Data) {
             u8 => {
-                const shift: u4 = @intCast(8 * (aligned % 2));
+                const shift: u4 = @intCast(8 * (aligned & 1));
                 board.writeRegister(alignedFor(u16, aligned), @as(u16, value) << shift, @as(u16, 0xFF) << shift);
             },
             u16 => board.writeRegister(aligned, value, 0xFFFF),
@@ -201,9 +220,140 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
     }
 }
 
+// GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
+const Register = enum(u10) {
+    display_control = 0x000,
+    green_swap = 0x002,
+    display_status = 0x004,
+    vertical_count = 0x006,
+    background_0_control = 0x008,
+    background_1_control = 0x00A,
+    background_2_control = 0x00C,
+    background_3_control = 0x00E,
+    background_0_scroll_x = 0x010,
+    background_0_scroll_y = 0x012,
+    background_1_scroll_x = 0x014,
+    background_1_scroll_y = 0x016,
+    background_2_scroll_x = 0x018,
+    background_2_scroll_y = 0x01A,
+    background_3_scroll_x = 0x01C,
+    background_3_scroll_y = 0x01E,
+    background_2_matrix_a = 0x020,
+    background_2_matrix_b = 0x022,
+    background_2_matrix_c = 0x024,
+    background_2_matrix_d = 0x026,
+    background_2_reference_x_low = 0x028,
+    background_2_reference_x_high = 0x02A,
+    background_2_reference_y_low = 0x02C,
+    background_2_reference_y_high = 0x02E,
+    background_3_matrix_a = 0x030,
+    background_3_matrix_b = 0x032,
+    background_3_matrix_c = 0x034,
+    background_3_matrix_d = 0x036,
+    background_3_reference_x_low = 0x038,
+    background_3_reference_x_high = 0x03A,
+    background_3_reference_y_low = 0x03C,
+    background_3_reference_y_high = 0x03E,
+    window_0_horizontal = 0x040,
+    window_1_horizontal = 0x042,
+    window_0_vertical = 0x044,
+    window_1_vertical = 0x046,
+    window_inside = 0x048,
+    window_outside = 0x04A,
+    mosaic = 0x04C,
+    blend_control = 0x050,
+    blend_alpha = 0x052,
+    blend_brightness = 0x054,
+    sound_1_sweep = 0x060,
+    sound_1_envelope = 0x062,
+    sound_1_frequency = 0x064,
+    sound_2_envelope = 0x068,
+    sound_2_frequency = 0x06C,
+    sound_3_enable = 0x070,
+    sound_3_volume = 0x072,
+    sound_3_frequency = 0x074,
+    sound_4_envelope = 0x078,
+    sound_4_frequency = 0x07C,
+    sound_volume = 0x080,
+    sound_mixing = 0x082,
+    sound_enable = 0x084,
+    sound_bias = 0x088,
+    wave_ram_0 = 0x090,
+    wave_ram_1 = 0x092,
+    wave_ram_2 = 0x094,
+    wave_ram_3 = 0x096,
+    wave_ram_4 = 0x098,
+    wave_ram_5 = 0x09A,
+    wave_ram_6 = 0x09C,
+    wave_ram_7 = 0x09E,
+    sound_fifo_a_low = 0x0A0,
+    sound_fifo_a_high = 0x0A2,
+    sound_fifo_b_low = 0x0A4,
+    sound_fifo_b_high = 0x0A6,
+    dma_0_source_low = 0x0B0,
+    dma_0_source_high = 0x0B2,
+    dma_0_destination_low = 0x0B4,
+    dma_0_destination_high = 0x0B6,
+    dma_0_count = 0x0B8,
+    dma_0_control = 0x0BA,
+    dma_1_source_low = 0x0BC,
+    dma_1_source_high = 0x0BE,
+    dma_1_destination_low = 0x0C0,
+    dma_1_destination_high = 0x0C2,
+    dma_1_count = 0x0C4,
+    dma_1_control = 0x0C6,
+    dma_2_source_low = 0x0C8,
+    dma_2_source_high = 0x0CA,
+    dma_2_destination_low = 0x0CC,
+    dma_2_destination_high = 0x0CE,
+    dma_2_count = 0x0D0,
+    dma_2_control = 0x0D2,
+    dma_3_source_low = 0x0D4,
+    dma_3_source_high = 0x0D6,
+    dma_3_destination_low = 0x0D8,
+    dma_3_destination_high = 0x0DA,
+    dma_3_count = 0x0DC,
+    dma_3_control = 0x0DE,
+    timer_0_counter = 0x100,
+    timer_0_control = 0x102,
+    timer_1_counter = 0x104,
+    timer_1_control = 0x106,
+    timer_2_counter = 0x108,
+    timer_2_control = 0x10A,
+    timer_3_counter = 0x10C,
+    timer_3_control = 0x10E,
+    serial_data_0 = 0x120,
+    serial_data_1 = 0x122,
+    serial_data_2 = 0x124,
+    serial_data_3 = 0x126,
+    serial_control = 0x128,
+    serial_send = 0x12A,
+    key_input = 0x130,
+    key_control = 0x132,
+    serial_mode = 0x134,
+    joybus_control = 0x140,
+    joybus_receive_low = 0x150,
+    joybus_receive_high = 0x152,
+    joybus_transmit_low = 0x154,
+    joybus_transmit_high = 0x156,
+    joybus_status = 0x158,
+    interrupt_enable = 0x200,
+    interrupt_flags = 0x202,
+    wait_control = 0x204,
+    beside_wait_control = 0x206,
+    interrupt_master_enable = 0x208,
+    post_boot_and_halt = 0x300,
+    _,
+
+    fn at(aligned: u32) Register {
+        return @fromBackingInt(@as(u10, @truncate(aligned)));
+    }
+};
+
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
-        .wait_control => @bitCast(board.wait_control),
+        .wait_control => @backingInt(board.wait_control),
+        .beside_wait_control => 0,
         .display_control,
         .green_swap,
         .display_status,
@@ -328,14 +478,15 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
     };
 }
 
-fn writeRegister(board: *Board, aligned: u32, value: u16, lanes: u16) void {
+fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
         .wait_control => {
-            const kept: u16 = @bitCast(board.wait_control);
-            board.wait_control = @bitCast((kept & ~lanes) | (value & lanes));
+            const kept = @backingInt(board.wait_control);
+            board.wait_control = @fromBackingInt((kept & ~mask) | (value & mask));
             board.wait_control.unused = 0;
             board.wait_control.cartridge_is_cgb = false;
         },
+        .beside_wait_control,
         .display_control,
         .green_swap,
         .display_status,
@@ -460,157 +611,29 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, lanes: u16) void {
     }
 }
 
-const WaitControl = packed struct(u16) {
-    save_memory: u2,
-    rom_0: RomWaits,
-    rom_1: RomWaits,
-    rom_2: RomWaits,
-    clock_output: u2,
-    unused: u1,
-    prefetch_enabled: bool,
-    cartridge_is_cgb: bool,
-
-    const RomWaits = packed struct(u3) { first_access: u2, second_access: u1 };
-};
-
-const Register = enum(u10) {
-    display_control = 0x000,
-    green_swap = 0x002,
-    display_status = 0x004,
-    vertical_count = 0x006,
-    background_0_control = 0x008,
-    background_1_control = 0x00A,
-    background_2_control = 0x00C,
-    background_3_control = 0x00E,
-    background_0_scroll_x = 0x010,
-    background_0_scroll_y = 0x012,
-    background_1_scroll_x = 0x014,
-    background_1_scroll_y = 0x016,
-    background_2_scroll_x = 0x018,
-    background_2_scroll_y = 0x01A,
-    background_3_scroll_x = 0x01C,
-    background_3_scroll_y = 0x01E,
-    background_2_matrix_a = 0x020,
-    background_2_matrix_b = 0x022,
-    background_2_matrix_c = 0x024,
-    background_2_matrix_d = 0x026,
-    background_2_reference_x_low = 0x028,
-    background_2_reference_x_high = 0x02A,
-    background_2_reference_y_low = 0x02C,
-    background_2_reference_y_high = 0x02E,
-    background_3_matrix_a = 0x030,
-    background_3_matrix_b = 0x032,
-    background_3_matrix_c = 0x034,
-    background_3_matrix_d = 0x036,
-    background_3_reference_x_low = 0x038,
-    background_3_reference_x_high = 0x03A,
-    background_3_reference_y_low = 0x03C,
-    background_3_reference_y_high = 0x03E,
-    window_0_horizontal = 0x040,
-    window_1_horizontal = 0x042,
-    window_0_vertical = 0x044,
-    window_1_vertical = 0x046,
-    window_inside = 0x048,
-    window_outside = 0x04A,
-    mosaic = 0x04C,
-    blend_control = 0x050,
-    blend_alpha = 0x052,
-    blend_brightness = 0x054,
-    sound_1_sweep = 0x060,
-    sound_1_envelope = 0x062,
-    sound_1_frequency = 0x064,
-    sound_2_envelope = 0x068,
-    sound_2_frequency = 0x06C,
-    sound_3_enable = 0x070,
-    sound_3_volume = 0x072,
-    sound_3_frequency = 0x074,
-    sound_4_envelope = 0x078,
-    sound_4_frequency = 0x07C,
-    sound_volume = 0x080,
-    sound_mixing = 0x082,
-    sound_enable = 0x084,
-    sound_bias = 0x088,
-    wave_ram_0 = 0x090,
-    wave_ram_1 = 0x092,
-    wave_ram_2 = 0x094,
-    wave_ram_3 = 0x096,
-    wave_ram_4 = 0x098,
-    wave_ram_5 = 0x09A,
-    wave_ram_6 = 0x09C,
-    wave_ram_7 = 0x09E,
-    sound_fifo_a_low = 0x0A0,
-    sound_fifo_a_high = 0x0A2,
-    sound_fifo_b_low = 0x0A4,
-    sound_fifo_b_high = 0x0A6,
-    dma_0_source_low = 0x0B0,
-    dma_0_source_high = 0x0B2,
-    dma_0_destination_low = 0x0B4,
-    dma_0_destination_high = 0x0B6,
-    dma_0_count = 0x0B8,
-    dma_0_control = 0x0BA,
-    dma_1_source_low = 0x0BC,
-    dma_1_source_high = 0x0BE,
-    dma_1_destination_low = 0x0C0,
-    dma_1_destination_high = 0x0C2,
-    dma_1_count = 0x0C4,
-    dma_1_control = 0x0C6,
-    dma_2_source_low = 0x0C8,
-    dma_2_source_high = 0x0CA,
-    dma_2_destination_low = 0x0CC,
-    dma_2_destination_high = 0x0CE,
-    dma_2_count = 0x0D0,
-    dma_2_control = 0x0D2,
-    dma_3_source_low = 0x0D4,
-    dma_3_source_high = 0x0D6,
-    dma_3_destination_low = 0x0D8,
-    dma_3_destination_high = 0x0DA,
-    dma_3_count = 0x0DC,
-    dma_3_control = 0x0DE,
-    timer_0_counter = 0x100,
-    timer_0_control = 0x102,
-    timer_1_counter = 0x104,
-    timer_1_control = 0x106,
-    timer_2_counter = 0x108,
-    timer_2_control = 0x10A,
-    timer_3_counter = 0x10C,
-    timer_3_control = 0x10E,
-    serial_data_0 = 0x120,
-    serial_data_1 = 0x122,
-    serial_data_2 = 0x124,
-    serial_data_3 = 0x126,
-    serial_control = 0x128,
-    serial_send = 0x12A,
-    key_input = 0x130,
-    key_control = 0x132,
-    serial_mode = 0x134,
-    joybus_control = 0x140,
-    joybus_receive_low = 0x150,
-    joybus_receive_high = 0x152,
-    joybus_transmit_low = 0x154,
-    joybus_transmit_high = 0x156,
-    joybus_status = 0x158,
-    interrupt_enable = 0x200,
-    interrupt_flags = 0x202,
-    wait_control = 0x204,
-    interrupt_master_enable = 0x208,
-    post_boot_and_halt = 0x300,
-    _,
-
-    fn at(aligned: u32) Register {
-        return @fromBackingInt(@as(u10, @truncate(aligned)));
-    }
-};
-
 const expectEqual = std.testing.expectEqual;
 
 const zeroed_bios: [bios_size]u8 = @splat(0);
+const wait_control_address = 0x0400_0204;
+
+fn imageHolding(comptime size: usize, words: []const u32) [size]u8 {
+    var image: [size]u8 = @splat(0);
+    for (words, 0..) |word, index| std.mem.writeInt(u32, image[4 * index ..][0..4], word, .little);
+    return image;
+}
+
+fn cyclesOf(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) u64 {
+    const before = board.cycles;
+    _ = board.read(Data, address, access);
+    return board.cycles - before;
+}
 
 test "power-on leaves both work RAMs zeroed and no cycles counted" {
     const board: Board = .powerOn(&zeroed_bios, &.{});
 
     try expectEqual(0, board.cycles);
-    try expectEqual(0, board.load(u32, 0x0203_FFFC));
-    try expectEqual(0, board.load(u32, 0x0300_7FFC));
+    try std.testing.expect(std.mem.allEqual(u8, &board.on_board_ram, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &board.on_chip_ram, 0));
 }
 
 test "the board never requests an interrupt" {
@@ -865,19 +888,18 @@ test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
 
     _ = board.read(u16, 0x0801_FFFE, .sequential);
     try expectEqual(3, board.cycles - before);
-    _ = board.read(u16, 0x0802_0001, .sequential);
+    _ = board.read(u16, 0x0802_0000, .sequential);
     try expectEqual(8, board.cycles - before);
     _ = board.read(u32, 0x0802_0004, .sequential);
     try expectEqual(14, board.cycles - before);
+    _ = board.read(u32, 0x0804_0000, .sequential);
+    try expectEqual(22, board.cycles - before);
 }
 
 test "the CPU runs a program in ROM, and its fetch after an internal cycle is timed as nonsequential" {
     const mov_r0_3: u32 = 0xE3A0_0003;
     const mul_r1_r0_r0: u32 = 0xE001_0090;
-    var rom: [12]u8 = undefined;
-    std.mem.writeInt(u32, rom[0..4], mov_r0_3, .little);
-    std.mem.writeInt(u32, rom[4..8], mul_r1_r0_r0, .little);
-    std.mem.writeInt(u32, rom[8..12], mov_r0_3, .little);
+    const rom = imageHolding(12, &.{ mov_r0_3, mul_r1_r0_r0, mov_r0_3 });
     var board: Board = .powerOn(&zeroed_bios, &rom);
     var cpu: Cpu = .powerOn(&board);
 
@@ -1026,11 +1048,7 @@ test "a save memory access takes five cycles" {
 test "the CPU loads its own prefetched opcode from an unused address" {
     const mov_r1_0x10000000: u32 = 0xE3A0_1201;
     const ldr_r0_at_r1: u32 = 0xE591_0000;
-    var rom: [16]u8 = undefined;
-    std.mem.writeInt(u32, rom[0..4], mov_r1_0x10000000, .little);
-    std.mem.writeInt(u32, rom[4..8], ldr_r0_at_r1, .little);
-    std.mem.writeInt(u32, rom[8..12], 0x1111_1111, .little);
-    std.mem.writeInt(u32, rom[12..16], 0x2222_2222, .little);
+    const rom = imageHolding(16, &.{ mov_r1_0x10000000, ldr_r0_at_r1, 0x1111_1111, 0x2222_2222 });
     var board: Board = .powerOn(&zeroed_bios, &rom);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0800_0000);
@@ -1041,14 +1059,8 @@ test "the CPU loads its own prefetched opcode from an unused address" {
     try expectEqual(0x2222_2222, cpu.registers.read(0));
 }
 
-fn biosHolding(words: []const u32) [bios_size]u8 {
-    var bios: [bios_size]u8 = @splat(0);
-    for (words, 0..) |word, index| std.mem.writeInt(u32, bios[4 * index ..][0..4], word, .little);
-    return bios;
-}
-
 test "an opcode fetch from the BIOS returns the image" {
-    const bios = biosHolding(&.{ 0x4433_2211, 0x8877_6655 });
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
 
     try expectEqual(0x8877_6655, board.fetch(u32, 0x0000_0004, .nonsequential));
@@ -1056,7 +1068,7 @@ test "an opcode fetch from the BIOS returns the image" {
 }
 
 test "a data read from the BIOS returns the image while the last opcode fetch was from the BIOS" {
-    const bios = biosHolding(&.{ 0x4433_2211, 0x8877_6655 });
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
     _ = board.fetch(u32, 0x0000_3FFC, .nonsequential);
 
@@ -1066,7 +1078,7 @@ test "a data read from the BIOS returns the image while the last opcode fetch wa
 }
 
 test "a data read from the BIOS after an opcode fetch from elsewhere returns the last word the BIOS gave" {
-    const bios = biosHolding(&.{ 0x4433_2211, 0x8877_6655 });
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
     try expectEqual(0, board.read(u32, 0x0000_0000, .nonsequential));
     _ = board.fetch(u32, 0x0000_0004, .nonsequential);
@@ -1079,13 +1091,13 @@ test "a data read from the BIOS after an opcode fetch from elsewhere returns the
 }
 
 test "an opcode fetch from beyond the BIOS image closes the BIOS to data reads" {
-    const bios = biosHolding(&.{0x4433_2211});
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
-    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    _ = board.fetch(u32, 0x0000_0004, .nonsequential);
     _ = board.fetch(u32, 0x0000_4000, .nonsequential);
     board.write(u32, 0x1000_0000, .nonsequential, 0);
 
-    try expectEqual(0x4433_2211, board.read(u32, 0x0000_0000, .nonsequential));
+    try expectEqual(0x8877_6655, board.read(u32, 0x0000_0000, .nonsequential));
     _ = board.fetch(u32, 0x0000_0008, .nonsequential);
     try expectEqual(0x4433_2211, board.read(u32, 0x0000_0000, .nonsequential));
     _ = board.fetch(u32, 0x0000_4000, .nonsequential);
@@ -1093,7 +1105,7 @@ test "an opcode fetch from beyond the BIOS image closes the BIOS to data reads" 
 }
 
 test "a data read the BIOS allows replaces the last word it gave" {
-    const bios = biosHolding(&.{ 0x4433_2211, 0x8877_6655 });
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     _ = board.read(u8, 0x0000_0005, .nonsequential);
@@ -1103,7 +1115,7 @@ test "a data read the BIOS allows replaces the last word it gave" {
 }
 
 test "a read from the BIOS leaves its whole word on the bus, allowed or not" {
-    const bios = biosHolding(&.{ 0x4433_2211, 0x8877_6655 });
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
 
     _ = board.fetch(u16, 0x0000_0002, .nonsequential);
@@ -1114,7 +1126,7 @@ test "a read from the BIOS leaves its whole word on the bus, allowed or not" {
 }
 
 test "a write to the BIOS changes nothing" {
-    const bios = biosHolding(&.{0x4433_2211});
+    const bios = imageHolding(bios_size, &.{0x4433_2211});
     var board: Board = .powerOn(&bios, &.{});
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
 
@@ -1126,7 +1138,7 @@ test "a write to the BIOS changes nothing" {
 }
 
 test "the BIOS is not repeated: the rest of its region reads as the last value on the bus" {
-    const bios = biosHolding(&.{0x4433_2211});
+    const bios = imageHolding(bios_size, &.{0x4433_2211});
     var board: Board = .powerOn(&bios, &.{});
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     board.write(u32, 0x0300_0000, .nonsequential, 0x8877_6655);
@@ -1151,10 +1163,8 @@ test "the CPU starts in the BIOS, and a program it hands over to reads back the 
     const bx_r1: u32 = 0xE12F_FF11;
     const mov_r1_0: u32 = 0xE3A0_1000;
     const ldr_r0_at_r1: u32 = 0xE591_0000;
-    const bios = biosHolding(&.{ mov_r1_0x08000000, bx_r1, 0x1111_1111, 0x2222_2222 });
-    var rom: [8]u8 = undefined;
-    std.mem.writeInt(u32, rom[0..4], mov_r1_0, .little);
-    std.mem.writeInt(u32, rom[4..8], ldr_r0_at_r1, .little);
+    const bios = imageHolding(bios_size, &.{ mov_r1_0x08000000, bx_r1, 0x1111_1111, 0x2222_2222 });
+    const rom = imageHolding(8, &.{ mov_r1_0, ldr_r0_at_r1 });
     var board: Board = .powerOn(&bios, &rom);
     var cpu: Cpu = .powerOn(&board);
 
@@ -1162,8 +1172,6 @@ test "the CPU starts in the BIOS, and a program it hands over to reads back the 
 
     try expectEqual(0x2222_2222, cpu.registers.read(0));
 }
-
-const wait_control_address = 0x0400_0204;
 
 test "the wait-control register reads back what was written, except bits 13 and 15" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
@@ -1193,7 +1201,17 @@ test "a 32-bit register access is two 16-bit register accesses" {
     board.write(u32, wait_control_address, .nonsequential, 0xFFFF_1234);
     try expectEqual(0x1234, board.read(u16, wait_control_address, .nonsequential));
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
-    try expectEqual(0xAAAA_1234, board.read(u32, wait_control_address, .nonsequential));
+    try expectEqual(0x0000_1234, board.read(u32, wait_control_address, .nonsequential));
+}
+
+test "the unused half beside the wait-control register reads as zero and drops writes" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u16, wait_control_address + 2, .nonsequential, 0xFFFF);
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
+
+    try expectEqual(0x0000, board.read(u16, wait_control_address + 2, .nonsequential));
+    try expectEqual(0x00, board.read(u8, wait_control_address + 3, .nonsequential));
 }
 
 test "unbuilt registers and the gaps between registers read as the last value on the bus and drop writes" {
@@ -1243,20 +1261,15 @@ test "a register access takes one cycle at any width" {
     try expectEqual(4, board.cycles);
 }
 
-fn cyclesOf(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) u64 {
-    const before = board.cycles;
-    _ = board.read(Data, address, access);
-    return board.cycles - before;
-}
-
 test "the wait-control register sets the first-access time of each ROM range separately" {
     for ([_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 }, 0..) |range, index| {
         for ([_]u64{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
             var board: Board = .powerOn(&zeroed_bios, &.{});
             board.write(u16, wait_control_address, .nonsequential, @intCast(setting << @intCast(2 + 3 * index)));
 
-            try expectEqual(cycles, cyclesOf(&board, u16, range, .nonsequential));
-            try expectEqual(5, cyclesOf(&board, u16, range +% 0x0200_0000, .nonsequential));
+            for ([_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 }) |probed| {
+                try expectEqual(if (probed == range) cycles else 5, cyclesOf(&board, u16, probed, .nonsequential));
+            }
         }
     }
 }
@@ -1287,7 +1300,7 @@ test "the wait-control register sets the save memory access time" {
     }
 }
 
-test "the prefetch enable bit is stored and changes no ROM timing" {
+test "the prefetch enable bit is stored, and ROM is still timed as with prefetch disabled" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u16, wait_control_address, .nonsequential, 0x4000);
 
@@ -1299,16 +1312,11 @@ test "the prefetch enable bit is stored and changes no ROM timing" {
 }
 
 test "the CPU speeds up its own ROM fetches by writing the wait-control register" {
-    const program = [_]u32{
-        0xE3A0_0301, // mov r0, #0x04000000
-        0xE3A0_1018, // mov r1, #0x18
-        0xE280_0F81, // add r0, r0, #0x204
-        0xE1C0_10B0, // strh r1, [r0]
-        0xE3A0_1018,
-        0xE3A0_1018,
-    };
-    var rom: [4 * program.len]u8 = undefined;
-    for (program, 0..) |opcode, index| std.mem.writeInt(u32, rom[4 * index ..][0..4], opcode, .little);
+    const mov_r0_0x04000000: u32 = 0xE3A0_0301;
+    const mov_r1_0x18: u32 = 0xE3A0_1018;
+    const add_r0_r0_0x204: u32 = 0xE280_0F81;
+    const strh_r1_at_r0: u32 = 0xE1C0_10B0;
+    const rom = imageHolding(24, &.{ mov_r0_0x04000000, mov_r1_0x18, add_r0_r0_0x204, strh_r1_at_r0, mov_r1_0x18, mov_r1_0x18 });
     var board: Board = .powerOn(&zeroed_bios, &rom);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0800_0000);
