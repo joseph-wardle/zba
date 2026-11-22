@@ -57,13 +57,9 @@ fn decode(opcode: u32) Instruction {
             const instruction: DataProcessing = @fromBackingInt(opcode);
             const operand: RegisterShiftedRegister = @bitCast(instruction.operand);
 
-            const is_multiply_swap_or_halfword_transfer = !instruction.immediate and operand.by_register and operand.zero != 0;
+            const is_halfword_transfer = !instruction.immediate and operand.by_register and operand.zero != 0;
             const is_compare_without_flags = instruction.operation.discardsResult() and !instruction.set_flags;
-            if (is_multiply_swap_or_halfword_transfer) {
-                const transfer: HalfwordTransfer = @fromBackingInt(opcode);
-                const is_halfword_transfer = transfer.kind == .halfword or (transfer.load and transfer.kind != .multiply_or_swap);
-                return if (is_halfword_transfer) .{ .halfword_transfer = transfer } else .not_implemented;
-            }
+            if (is_halfword_transfer) return .{ .halfword_transfer = @fromBackingInt(opcode) };
             if (is_compare_without_flags) return .not_implemented;
             return .{ .data_processing = instruction };
         },
@@ -364,7 +360,12 @@ fn halfwordTransfer(cpu: *Cpu, bus: anytype, instruction: HalfwordTransfer) void
         cpu.registers.write(instruction.register, value);
         if (instruction.register == 15 or (writes_back and instruction.base == 15)) cpu.jump(bus, cpu.registers.read(15));
     } else {
-        bus.write(u16, address, .nonsequential, @truncate(readAfterFirstCycle(cpu, instruction.register)));
+        const value = readAfterFirstCycle(cpu, instruction.register);
+        switch (instruction.kind) {
+            .multiply_or_swap => unreachable,
+            .halfword, .signed_halfword => bus.write(u16, address, .nonsequential, @truncate(value)),
+            .signed_byte => bus.write(u8, address, .nonsequential, @truncate(value)),
+        }
 
         if (writes_back) cpu.registers.write(instruction.base, written_back);
         if (writes_back and instruction.base == 15) {
@@ -622,9 +623,7 @@ const classes_by_bits_27_to_20_and_7_to_4 = [_]struct { []const u8, InstructionC
     .{ "00000xxx 1001", .multiply },
     .{ "00001xxx 1001", .multiply_long },
     .{ "0001xxxx 1001", .swap },
-    .{ "000xxxxx 1011", .halfword_transfer },
-    .{ "000xxxx1 11x1", .halfword_transfer },
-    .{ "000xxxx0 11x1", .not_implemented },
+    .{ "000xxxxx 1xx1", .halfword_transfer },
     .{ "00010x00 0000", .read_status },
     .{ "00010x10 0000", .write_status },
     .{ "00110x10 xxxx", .write_status },
@@ -1990,6 +1989,31 @@ test "a halfword store follows its fetch with a nonsequential write of the regis
     try expectEqual(0x0300_0000, cpu.registers.read(1));
     try expectEqual(0x108, cpu.registers.read(15));
     try expectEqual(.nonsequential, cpu.next_fetch);
+}
+
+const store_r2_at_r11_in_the_signed_byte_slot: u32 = 0xE1CB_20D0;
+const store_r2_at_r11_in_the_signed_halfword_slot: u32 = 0xE1CB_20F0;
+
+// png183 gba-tests, arm/halfword_transfer.asm, tests 422 to 426.
+test "a store in the signed byte slot writes a byte, and in the signed halfword slot a halfword" {
+    for ([_]struct { opcode: u32, width: u16, value: u32 }{
+        .{ .opcode = store_r2_at_r11_in_the_signed_byte_slot, .width = 8, .value = 0x78 },
+        .{ .opcode = store_r2_at_r11_in_the_signed_halfword_slot, .width = 16, .value = 0x5678 },
+    }) |row| {
+        var cpu = aboutToExecute(row.opcode, 0x100);
+        cpu.registers.write(2, 0x1234_5678);
+        cpu.registers.write(11, 0x0300_0000);
+
+        var bus: RecordingBus = .{};
+        cpu.step(&bus);
+
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+            .{ .write = .{ .address = 0x0300_0000, .width = row.width, .access = .nonsequential, .value = row.value } },
+        }, bus.recorded());
+        try expectEqual(0x0300_0000, cpu.registers.read(11));
+        try expectEqual(.nonsequential, cpu.next_fetch);
+    }
 }
 
 const ldrsb_r0_at_r1_plus_4: u32 = 0xE1D1_00D4;
