@@ -18,7 +18,7 @@ pub const Cycle = union(enum) {
 
 pub fn fetch(bus: *RecordingBus, comptime Word: type, address: u32, access: Access) Word {
     bus.record(.{ .fetch = .{ .address = address, .width = @bitSizeOf(Word), .access = access } });
-    return @truncate(~address);
+    return @truncate(~(address & ~@as(u32, @sizeOf(Word) - 1)));
 }
 
 pub fn read(bus: *RecordingBus, comptime Data: type, address: u32, access: Access) Data {

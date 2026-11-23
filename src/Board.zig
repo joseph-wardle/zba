@@ -736,6 +736,14 @@ test "an opcode fetch from the BIOS returns the image" {
     try expectEqual(0x4433, board.fetch(u16, 0x0000_0002, .nonsequential));
 }
 
+test "an opcode fetch ignores the address bits below its width" {
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
+    var board: Board = .powerOn(&bios, &.{});
+
+    try expectEqual(0x8877_6655, board.fetch(u32, 0x0000_0007, .nonsequential));
+    try expectEqual(0x4433, board.fetch(u16, 0x0000_0003, .nonsequential));
+}
+
 test "a data read from the BIOS returns the image while the last opcode fetch was from the BIOS" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});

@@ -46,7 +46,8 @@ pub const Divergence = struct {
 };
 
 pub fn fetch(bus: *ReplayBus, comptime Word: type, address: u32, access: Cpu.Access) Word {
-    return @truncate(bus.next(.{ .kind = .fetch, .width = @sizeOf(Word), .address = address, .access = access }));
+    const aligned = address & ~@as(u32, @sizeOf(Word) - 1);
+    return @truncate(bus.next(.{ .kind = .fetch, .width = @sizeOf(Word), .address = aligned, .access = access }));
 }
 
 pub fn read(bus: *ReplayBus, comptime Data: type, address: u32, access: Cpu.Access) Data {
@@ -122,6 +123,18 @@ test "cycles that follow the script are answered from it and leave no divergence
     try expectEqual(0xAAAA_AAAA, bus.fetch(u32, 0x100, .nonsequential));
     try expectEqual(0xBBBB_BBBB, bus.fetch(u32, 0x104, .sequential));
     try expectEqual(null, bus.divergence());
+}
+
+test "a fetch is compared at the address aligned to its width, as the corpus records it" {
+    var bus: ReplayBus = .{ .script = &two_fetches };
+
+    try expectEqual(0xAAAA_AAAA, bus.fetch(u32, 0x103, .nonsequential));
+    try expectEqual(0xBBBB, bus.fetch(u16, 0x105, .sequential));
+    try expectEqual(Divergence{
+        .position = 1,
+        .expected = .{ .kind = .fetch, .width = 4, .address = 0x104, .access = .sequential },
+        .actual = .{ .kind = .fetch, .width = 2, .address = 0x104, .access = .sequential },
+    }, bus.divergence().?);
 }
 
 test "an internal cycle is not scripted, and is the last cycle only until the next scripted one" {

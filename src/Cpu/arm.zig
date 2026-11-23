@@ -828,8 +828,8 @@ test "a branch and exchange to an even address stays in ARM state, whatever bit 
     try expectEqual(cpsr_before, cpu.registers.cpsr);
     try expectEqualSlices(RecordingBus.Cycle, &.{
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
-        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
-        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x202, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x206, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x206, cpu.registers.read(15));
 }
@@ -914,11 +914,11 @@ test "a branch and exchange writes Rm to the CPSR bytes its mask selects, or onl
     for ([_]struct { opcode: u32, r0: u32, cpsr: u32, target: u32, width: u16 }{
         .{ .opcode = bx_r0_with_mask_1001, .r0 = 0xF300_00D1, .cpsr = 0x0000_003F, .target = 0xF300_00D0, .width = 16 },
         .{ .opcode = bx_r0_with_mask_1001, .r0 = 0xF300_00F0, .cpsr = 0x0000_001F, .target = 0xF300_00F0, .width = 32 },
-        .{ .opcode = bx_r0_with_mask_0000, .r0 = 0xF300_0031, .cpsr = 0x0000_001F, .target = 0xF300_0030, .width = 32 },
-        .{ .opcode = bx_r0_with_mask_1000, .r0 = 0xF300_0031, .cpsr = 0xF300_001F, .target = 0xF300_0030, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0000, .r0 = 0xF300_0031, .cpsr = 0x0000_001F, .target = 0xF300_0031, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_1000, .r0 = 0xF300_0031, .cpsr = 0xF300_001F, .target = 0xF300_0031, .width = 32 },
         .{ .opcode = bx_r0_with_mask_0001, .r0 = 0xF300_0031, .cpsr = 0x0000_0031, .target = 0xF300_0030, .width = 16 },
-        .{ .opcode = bx_r0_with_mask_0001, .r0 = 0xF300_0011, .cpsr = 0x0000_0011, .target = 0xF300_0010, .width = 32 },
-        .{ .opcode = bx_r0_with_mask_0110, .r0 = 0xF3A5_5A31, .cpsr = 0x00A5_5A1F, .target = 0xF3A5_5A30, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0001, .r0 = 0xF300_0011, .cpsr = 0x0000_0011, .target = 0xF300_0011, .width = 32 },
+        .{ .opcode = bx_r0_with_mask_0110, .r0 = 0xF3A5_5A31, .cpsr = 0x00A5_5A1F, .target = 0xF3A5_5A31, .width = 32 },
     }) |row| {
         var cpu = aboutToExecute(row.opcode, 0x100);
         cpu.registers.cpsr = .fromWord(0x0000_001F);
@@ -981,7 +981,7 @@ test "a branch and exchange that changes mode goes to the Rm of the mode it left
     cpu.step(&bus);
 
     try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
-    try expectEqual(0x0300_0010, bus.recorded()[1].fetch.address);
+    try expectEqual(0x0300_0011, bus.recorded()[1].fetch.address);
 }
 
 test "a branch and exchange that changes mode writes Rd in the mode it enters" {
@@ -1018,7 +1018,7 @@ test "a branch and exchange with bit 22 set writes the SPSR instead and stays in
         try expectEqual(row.spsr, @backingInt(cpu.registers.readSpsr()));
         try expectEqual(0x0000_0011, @backingInt(cpu.registers.cpsr));
         try expectEqual(
-            RecordingBus.Cycle{ .fetch = .{ .address = 0xF300_0000, .width = 32, .access = .nonsequential } },
+            RecordingBus.Cycle{ .fetch = .{ .address = 0xF300_0001, .width = 32, .access = .nonsequential } },
             bus.recorded()[1],
         );
     }
@@ -1306,7 +1306,7 @@ test "r15 as the shift amount register reads as the instruction's address plus 8
 
 const mov_pc_r2: u32 = 0xE1A0_F002;
 
-test "r15 keeps the low bits of a result written to it, and the refill uses word addresses" {
+test "r15 keeps the low bits of a result written to it, and the refill passes them to the bus" {
     var cpu = aboutToExecute(mov_pc_r2, 0x100);
     cpu.registers.write(2, 0x203);
 
@@ -1315,8 +1315,8 @@ test "r15 keeps the low bits of a result written to it, and the refill uses word
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
         .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
-        .{ .fetch = .{ .address = 0x200, .width = 32, .access = .nonsequential } },
-        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x203, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x207, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x207, cpu.registers.read(15));
 }
