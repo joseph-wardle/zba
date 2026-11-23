@@ -93,7 +93,8 @@ pub fn instructionWidth(cpu: *const Cpu) u32 {
 }
 
 pub fn decodedAddress(cpu: *const Cpu) u32 {
-    return cpu.registers.read(15) -% cpu.instructionWidth();
+    const width = cpu.instructionWidth();
+    return (cpu.registers.read(15) -% width) & ~(width - 1);
 }
 
 fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
@@ -231,7 +232,7 @@ test "an opcode is fetched from the halfword address in Thumb state while r15 ke
     try expectEqual(0x205, cpu.registers.read(15));
 }
 
-test "the decoded instruction is one word behind r15 in ARM state" {
+test "the decoded address is that of the next instruction to execute in ARM state" {
     var bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&bus);
     try expectEqual(0, cpu.decodedAddress());
@@ -240,13 +241,24 @@ test "the decoded instruction is one word behind r15 in ARM state" {
     try expectEqual(4, cpu.decodedAddress());
 }
 
-test "the decoded instruction is one halfword behind r15 in Thumb state" {
+test "the decoded address is that of the next instruction to execute in Thumb state" {
     var bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&bus);
     cpu.registers.cpsr.thumb = true;
     cpu.jump(&bus, 0x200);
 
     try expectEqual(0x200, cpu.decodedAddress());
+}
+
+test "the decoded address is aligned while r15 keeps its low bits" {
+    var bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&bus);
+    cpu.jump(&bus, 0x203);
+    try expectEqual(0x200, cpu.decodedAddress());
+
+    cpu.registers.cpsr.thumb = true;
+    cpu.registers.write(15, 0x205);
+    try expectEqual(0x202, cpu.decodedAddress());
 }
 
 const mov_r0_1: u32 = 0xE3A0_0001;
