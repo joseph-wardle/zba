@@ -1,5 +1,6 @@
 const std = @import("std");
 const Cpu = @import("Cpu.zig");
+const CartridgeBus = @import("CartridgeBus.zig");
 const Timers = @import("Timers.zig");
 const Board = @This();
 
@@ -8,9 +9,8 @@ bios: *const [bios_size]u8,
 executing_bios: bool,
 bios_latch: u32,
 rom: []const u8,
-cartridge_mid_burst: bool,
+cartridge_bus: CartridgeBus,
 bus_latch: u32,
-wait_control: WaitControl,
 timers: Timers,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
@@ -24,9 +24,8 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .executing_bios = false,
         .bios_latch = 0,
         .rom = rom,
-        .cartridge_mid_burst = false,
+        .cartridge_bus = .powerOn(),
         .bus_latch = 0,
-        .wait_control = @fromBackingInt(0),
         .timers = .powerOn(),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
@@ -35,12 +34,16 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
 
 pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Access) Word {
     board.executing_bios = Region.of(address) == .bios;
-    return board.read(Word, address, access);
+    return board.readAs(.opcode, Word, address, access);
 }
 
 pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
+    return board.readAs(.data, Data, address, access);
+}
+
+fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
+    board.timeAccess(kind, Data, address, access);
     const aligned = alignedFor(Data, address);
-    board.timeAccess(Data, aligned, access);
     const data = board.load(Data, aligned);
     if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
@@ -48,8 +51,8 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
 }
 
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
+    board.timeAccess(.data, Data, address, access);
     const aligned = alignedFor(Data, address);
-    board.timeAccess(Data, aligned, access);
     board.store(Data, aligned, value);
     board.bus_latch = onEveryLane(Data, value);
 }
@@ -60,7 +63,6 @@ pub fn unlock(_: *Board) void {}
 
 pub fn internal(board: *Board) void {
     board.tick();
-    board.cartridge_mid_burst = false;
 }
 
 pub fn interruptRequested(_: *const Board) bool {
@@ -69,16 +71,12 @@ pub fn interruptRequested(_: *const Board) bool {
 
 fn tick(board: *Board) void {
     board.timers.tick(board.cycles);
+    board.cartridge_bus.tick();
     board.cycles += 1;
 }
 
 fn alignedFor(comptime Data: type, address: u32) u32 {
     return address & ~@as(u32, @sizeOf(Data) - 1);
-}
-
-fn timeAccess(board: *Board, comptime Data: type, aligned: u32, access: Cpu.Access) void {
-    for (0..board.accessCycles(Data, aligned, access)) |_| board.tick();
-    board.cartridge_mid_burst = Region.of(aligned) == .rom;
 }
 
 const Region = enum {
@@ -109,45 +107,17 @@ const Region = enum {
     }
 };
 
-// GBATEK, "GBA System Control", WAITCNT.
-const WaitControl = packed struct(u16) {
-    save_memory: u2,
-    rom_0: RomWaits,
-    rom_1: RomWaits,
-    rom_2: RomWaits,
-    clock_output: u2,
-    unused: u1,
-    prefetch_enabled: bool,
-    cartridge_is_cgb: bool,
-
-    const RomWaits = packed struct(u3) { first_access: u2, second_access: u1 };
-};
-
 const rom_range_size = 32 * 1024 * 1024;
-const rom_burst_size = 128 * 1024;
-const first_access_cycles = [4]u32{ 5, 4, 3, 9 };
-const second_access_cycles = [3][2]u32{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
-// GBATEK, "GBA Memory Map" and "GBA System Control".
-fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: Cpu.Access) u32 {
-    return switch (Region.of(aligned)) {
+// GBATEK, "GBA Memory Map".
+fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) void {
+    const cycles: u32 = switch (Region.of(address)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
-        .save_memory => first_access_cycles[board.wait_control.save_memory],
+        .rom, .save_memory => board.cartridge_bus.begin(kind, Data, address, access),
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
-        .rom => {
-            const continues_burst = access == .sequential and board.cartridge_mid_burst and aligned % rom_burst_size != 0;
-            const range = (aligned - 0x0800_0000) / rom_range_size;
-            const waits = switch (range) {
-                0 => board.wait_control.rom_0,
-                1 => board.wait_control.rom_1,
-                else => board.wait_control.rom_2,
-            };
-            const sequential_cycles = second_access_cycles[range][waits.second_access];
-            const opening_cycles = if (continues_burst) sequential_cycles else first_access_cycles[waits.first_access];
-            return if (Data == u32) opening_cycles + sequential_cycles else opening_cycles;
-        },
     };
+    for (0..cycles) |_| board.tick();
 }
 
 pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
@@ -254,7 +224,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .timer_2_control => board.timers.control(2),
         .timer_3_counter => board.timers.counter(3),
         .timer_3_control => board.timers.control(3),
-        .wait_control => @backingInt(board.wait_control),
+        .wait_control => board.cartridge_bus.waitControl(),
         .beside_wait_control => 0,
         else => @truncate(board.bus_latch >> laneShift(aligned)),
     };
@@ -270,12 +240,7 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
         .timer_2_control => board.timers.writeControl(2, value, mask),
         .timer_3_counter => board.timers.writeReload(3, value, mask),
         .timer_3_control => board.timers.writeControl(3, value, mask),
-        .wait_control => {
-            const kept = @backingInt(board.wait_control);
-            board.wait_control = @fromBackingInt((kept & ~mask) | (value & mask));
-            board.wait_control.unused = 0;
-            board.wait_control.cartridge_is_cgb = false;
-        },
+        .wait_control => board.cartridge_bus.writeWaitControl(value, mask),
         else => {},
     }
 }
@@ -736,6 +701,14 @@ test "an opcode fetch from the BIOS returns the image" {
     try expectEqual(0x4433, board.fetch(u16, 0x0000_0002, .nonsequential));
 }
 
+test "an opcode fetch ignores the address bits below its width" {
+    const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
+    var board: Board = .powerOn(&bios, &.{});
+
+    try expectEqual(0x8877_6655, board.fetch(u32, 0x0000_0007, .nonsequential));
+    try expectEqual(0x4433, board.fetch(u16, 0x0000_0003, .nonsequential));
+}
+
 test "a data read from the BIOS returns the image while the last opcode fetch was from the BIOS" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
@@ -969,17 +942,6 @@ test "the wait-control register sets the save memory access time" {
     }
 }
 
-test "the prefetch enable bit is stored, and ROM is still timed as with prefetch disabled" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u16, wait_control_address, .nonsequential, 0x4000);
-
-    _ = board.read(u16, 0x0800_0000, .nonsequential);
-    board.internal();
-
-    try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
-    try expectEqual(0x4000, board.read(u16, wait_control_address, .nonsequential));
-}
-
 test "the CPU speeds up its own ROM fetches by writing the wait-control register" {
     const mov_r0_0x04000000: u32 = 0xE3A0_0301;
     const mov_r1_0x18: u32 = 0xE3A0_1018;
@@ -1070,6 +1032,92 @@ fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
     cpu.jump(&board, 0x0300_0000);
     for (program) |_| cpu.step(&board);
     return cpu;
+}
+
+test "with prefetch enabled, an opcode fetch after idle cycles is served by the prefetcher in one cycle" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+    try expectEqual(0x4014, board.read(u16, wait_control_address, .nonsequential));
+
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    _ = board.read(u16, 0x0300_0000, .nonsequential);
+    const before = board.cycles;
+    _ = board.fetch(u16, 0x0800_0002, .sequential);
+
+    try expectEqual(1, board.cycles - before);
+}
+
+test "a data read at the address the prefetcher holds is not served by it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    board.internal();
+
+    try expectEqual(4, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+}
+
+test "a write at the address the prefetcher holds is a data access, and leaves no prefetcher" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    board.internal();
+    const before = board.cycles;
+    board.write(u16, 0x0800_0002, .sequential, 0);
+    try expectEqual(4, board.cycles - before);
+
+    board.internal();
+    try expectEqual(4, cyclesOf(&board, u16, 0x0800_0004, .sequential));
+}
+
+test "the prefetcher is given the fetch address with its low bits, and a 32-bit fetch with bit 1 set misses it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+
+    _ = board.fetch(u32, 0x0800_0002, .nonsequential);
+    board.internal();
+    board.internal();
+    const before = board.cycles;
+    _ = board.fetch(u32, 0x0800_0006, .sequential);
+
+    try expectEqual(4 + 2, board.cycles - before);
+}
+
+// alyosha-tas gba-tests, prefetcher/prefetcher_branch_thumb_arm_3, the first check.
+test "the CPU counts 0x4C timer cycles across a detour through Thumb code with prefetch enabled" {
+    const mov_r0_0: u32 = 0xE3A0_0000;
+    const str_r0_at_r3: u32 = 0xE583_0000;
+    const ldr_r0_at_r4: u32 = 0xE594_0000;
+    const ldr_r0_at_r3: u32 = 0xE593_0000;
+    const add_r2_pc_9: u32 = 0xE28F_2009;
+    const bx_r2: u32 = 0xE12F_FF12;
+    const thumb_mov_r0_r0_then_ldr_r0_at_r1: u32 = 0x6808_1C00;
+    const thumb_ldr_r0_at_r1_then_bx_pc: u32 = 0x4778_6808;
+    const timer_enabled_from_zero: u32 = 0x0080_0000;
+    const rom = imageHolding(0x5C, &.{
+        nop,                               mov_r0_0,                      str_r0_at_r3,            ldr_r0_at_r4,
+        str_r0_at_r3,                      nop,                           nop,                     nop,
+        add_r2_pc_9,                       bx_r2,                         nop,                     nop,
+        thumb_mov_r0_r0_then_ldr_r0_at_r1, thumb_ldr_r0_at_r1_then_bx_pc, nop,                     nop,
+        nop,                               nop,                           nop,                     ldr_r0_at_r3,
+        nop,                               nop,                           timer_enabled_from_zero,
+    });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+    var cpu: Cpu = .powerOn(&board);
+    cpu.registers.write(1, 0x0200_0000);
+    cpu.registers.write(3, timer_0_address);
+    cpu.registers.write(4, 0x0800_0058);
+    cpu.jump(&board, 0x0800_0000);
+
+    for (0..20) |_| cpu.step(&board);
+
+    try expectEqual(0x0800_0050, cpu.decodedAddress());
+    try expectEqual(0x0080_004C, cpu.registers.read(0));
 }
 
 test "the CPU starts and stops a timer and reads 3 and 8, as NBA's start-stop ROM does" {

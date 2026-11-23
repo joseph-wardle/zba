@@ -98,10 +98,7 @@ pub fn decodedAddress(cpu: *const Cpu) u32 {
 }
 
 fn fetchOpcode(cpu: *const Cpu, bus: anytype, address: u32, access: Access) u32 {
-    return if (cpu.registers.cpsr.thumb)
-        bus.fetch(u16, address & ~@as(u32, 0b1), access)
-    else
-        bus.fetch(u32, address & ~@as(u32, 0b11), access);
+    return if (cpu.registers.cpsr.thumb) bus.fetch(u16, address, access) else bus.fetch(u32, address, access);
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -160,14 +157,14 @@ test "a pending nonsequential fetch type applies to one fetch only" {
     }, bus.recorded()[4..]);
 }
 
-test "an opcode is fetched from the word address while r15 keeps its low bits" {
+test "an opcode fetch passes r15 to the bus with its low bits" {
     var bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&bus);
     cpu.registers.write(15, 0x203);
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .fetch = .{ .address = 0x204, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x207, .width = 32, .access = .sequential } },
     }, bus.recorded()[4..]);
     try expectEqual(0x207, cpu.registers.read(15));
 }
@@ -214,7 +211,7 @@ test "a jump in Thumb state clears bit 0 of its target and keeps bit 1" {
     try expectEqual(0x204, cpu.registers.read(15));
 }
 
-test "an opcode is fetched from the halfword address in Thumb state while r15 keeps bit 0" {
+test "an opcode fetch in Thumb state passes r15 to the bus with bit 0" {
     const bcs_with_carry_clear = 0xD200;
 
     var power_on_bus: RecordingBus = .{};
@@ -227,7 +224,7 @@ test "an opcode is fetched from the halfword address in Thumb state while r15 ke
     cpu.step(&bus);
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .fetch = .{ .address = 0x204, .width = 16, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x205, .width = 16, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(0x205, cpu.registers.read(15));
 }

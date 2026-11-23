@@ -1038,8 +1038,8 @@ test "a branch and exchange through r15 enters ARM state two instructions ahead,
 
     try expectEqualSlices(RecordingBus.Cycle, &.{
         .{ .fetch = .{ .address = 0x106, .width = 16, .access = .sequential } },
-        .{ .fetch = .{ .address = 0x104, .width = 32, .access = .nonsequential } },
-        .{ .fetch = .{ .address = 0x108, .width = 32, .access = .sequential } },
+        .{ .fetch = .{ .address = 0x106, .width = 32, .access = .nonsequential } },
+        .{ .fetch = .{ .address = 0x10A, .width = 32, .access = .sequential } },
     }, bus.recorded());
     try expectEqual(false, cpu.registers.cpsr.thumb);
     try expectEqual(0x10A, cpu.registers.read(15));
