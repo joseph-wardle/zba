@@ -2,7 +2,7 @@ const std = @import("std");
 const zba = @import("zba");
 
 const zeroed_bios: [16 * 1024]u8 = @splat(0);
-const emibios = @embedFile("emibios.bin")[0 .. 16 * 1024];
+const emibios: *const [16 * 1024]u8 = @embedFile("emibios.bin");
 const cycle_budget = 10_000_000;
 
 // GBATEK, "BIOS Reset Functions", SoftReset.

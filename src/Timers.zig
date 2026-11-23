@@ -63,10 +63,11 @@ pub fn tick(timers: *Timers, cycle: u64) void {
         timer.counter +%= @intFromBool(counts);
         lower_overflowed = counts and timer.counter == 0;
         if (lower_overflowed) timer.counter = in_force.reload;
+        // NBA hw-test, "timer/tick-before-reload": a starting timer counts before it loads.
         if (timer.starting) timer.counter = in_force.reload;
 
+        timer.starting = timer.written.control.enabled and !in_force.control.enabled;
         timer.in_force = timer.written;
-        timer.starting = timer.in_force.control.enabled and !in_force.control.enabled;
     }
 }
 
@@ -392,4 +393,62 @@ test "a reload written in a timer's first starting cycle is not the one it loads
     timers.tick(unaligned_cycle);
 
     try expectEqual(0x1234, timers.counter(0));
+}
+
+test "timer 0 counts every cycle though its cascade bit is written" {
+    var timers: Timers = .powerOn();
+
+    timers.writeControl(0, enabled | cascade, 0xFFFF);
+    tickTimes(&timers, 3);
+
+    try expectEqual(1, timers.counter(0));
+}
+
+test "a cascade bit is obeyed from the second cycle after its write" {
+    var timers: Timers = .powerOn();
+    timers.writeControl(1, enabled, 0xFFFF);
+    tickTimes(&timers, 4);
+    try expectEqual(2, timers.counter(1));
+
+    timers.writeControl(1, enabled | cascade, 0xFFFF);
+    timers.tick(unaligned_cycle);
+    try expectEqual(3, timers.counter(1));
+    tickTimes(&timers, 3);
+    try expectEqual(3, timers.counter(1));
+
+    timers.writeControl(1, enabled, 0xFFFF);
+    timers.tick(unaligned_cycle);
+    try expectEqual(3, timers.counter(1));
+    timers.tick(unaligned_cycle);
+    try expectEqual(4, timers.counter(1));
+}
+
+test "an overflowing cascade timer takes its reload in place of zero" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0xFFFF, 0xFFFF);
+    timers.writeReload(1, 0xFFFE, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+    timers.writeControl(1, enabled | cascade, 0xFFFF);
+
+    tickTimes(&timers, 3);
+    try expectEqual(0xFFFF, timers.counter(1));
+    timers.tick(unaligned_cycle);
+    try expectEqual(0xFFFE, timers.counter(1));
+}
+
+test "a starting prescaled timer counts before it loads only on the shared divider's cycle" {
+    for ([_]u64{ 63, 64 }, [_]u16{ 0, 1 }) |loading_cycle, carried| {
+        var timers: Timers = .powerOn();
+        timers.all[0].counter = 0xFFFF;
+        timers.writeReload(0, 0x1234, 0xFFFF);
+        timers.writeControl(1, enabled | cascade, 0xFFFF);
+        tickTimes(&timers, 2);
+
+        timers.writeControl(0, enabled | 1, 0xFFFF);
+        timers.tick(loading_cycle - 1);
+        timers.tick(loading_cycle);
+
+        try expectEqual(0x1234, timers.counter(0));
+        try expectEqual(carried, timers.counter(1));
+    }
 }

@@ -1063,13 +1063,13 @@ const mov_r1_0x04000000: u32 = 0xE3A0_1301;
 const add_r1_r1_0x100: u32 = 0xE281_1C01;
 const ldrh_r0_at_r1: u32 = 0xE1D1_00B0;
 
-fn boardRunningInOnChipRam(program: []const u32) struct { Board, Cpu } {
+fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     for (program, 0..) |opcode, index| board.store(u32, @intCast(0x0300_0000 + 4 * index), opcode);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0300_0000);
     for (program) |_| cpu.step(&board);
-    return .{ board, cpu };
+    return cpu;
 }
 
 test "the CPU starts and stops a timer and reads 3 and 8, as NBA's start-stop ROM does" {
@@ -1079,7 +1079,7 @@ test "the CPU starts and stops a timer and reads 3 and 8, as NBA's start-stop RO
     const strh_r5_at_r1_plus_2: u32 = 0xE1C1_50B2;
     const ldrh_r2_at_r1: u32 = 0xE1D1_20B0;
 
-    _, const cpu = boardRunningInOnChipRam(&.{
+    const cpu = cpuAfterRunningInOnChipRam(&.{
         mov_r1_0x04000000,    add_r1_r1_0x100, mov_r4_0x80,          mov_r5_0,
         strh_r4_at_r1_plus_2, nop,             nop,                  nop,
         ldrh_r0_at_r1,        nop,             strh_r5_at_r1_plus_2, nop,
@@ -1096,7 +1096,7 @@ test "the CPU starts a timer eight counts from overflow and reads the count afte
     const orr_r3_r3_0xF8: u32 = 0xE383_30F8;
     const str_r3_at_r1: u32 = 0xE581_3000;
 
-    _, const cpu = boardRunningInOnChipRam(&.{
+    const cpu = cpuAfterRunningInOnChipRam(&.{
         mov_r1_0x04000000, add_r1_r1_0x100, mov_r3_0x00800000, orr_r3_r3_0xFF00, orr_r3_r3_0xF8,
         str_r3_at_r1,      nop,             nop,               nop,              nop,
         nop,               nop,             nop,               nop,              nop,
@@ -1104,4 +1104,20 @@ test "the CPU starts a timer eight counts from overflow and reads the count afte
     });
 
     try expectEqual(0xFFF9, cpu.registers.read(0));
+}
+
+test "an 8-bit write reaches one byte of any timer's reload and control" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x0400_0100, 0x0400_0104, 0x0400_0108, 0x0400_010C }) |address| {
+        board.write(u16, address, .nonsequential, 0x1234);
+        board.write(u8, address + 1, .nonsequential, 0x56);
+        board.write(u16, address + 2, .nonsequential, 0x0043);
+        board.write(u8, address + 3, .nonsequential, 0xFF);
+        try expectEqual(0x0043, board.read(u16, address + 2, .nonsequential));
+
+        board.write(u8, address + 2, .nonsequential, timer_enabled | 3);
+        board.internal();
+        try expectEqual(0x5634, board.read(u16, address, .nonsequential));
+    }
 }
