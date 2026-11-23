@@ -2,23 +2,35 @@ const std = @import("std");
 const zba = @import("zba");
 
 const zeroed_bios: [16 * 1024]u8 = @splat(0);
-const cycle_budget = 1_000_000;
+const emibios: *const [16 * 1024]u8 = @embedFile("emibios.bin");
+const cycle_budget = 10_000_000;
 
 // GBATEK, "BIOS Reset Functions", SoftReset.
-fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var board = zba.Board.powerOn(&zeroed_bios, rom);
-    var cpu = zba.Cpu.powerOn(&board);
+fn runToFinish(board: *zba.Board, finish_address: u32) !zba.Cpu {
+    var cpu = zba.Cpu.powerOn(board);
     cpu.registers.cpsr = .fromWord(0b000_11111);
     cpu.registers.writeIn(.system, 13, 0x0300_7F00);
     cpu.registers.writeIn(.irq, 13, 0x0300_7FA0);
     cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
-    cpu.jump(&board, 0x0800_0000);
+    cpu.jump(board, 0x0800_0000);
 
     while (board.cycles < cycle_budget) {
-        if (cpu.decodedAddress() == finish_address) return cpu.registers.read(failed_test_register);
-        cpu.step(&board);
+        if (cpu.decodedAddress() == finish_address) return cpu;
+        cpu.step(board);
     }
     return error.DidNotFinish;
+}
+
+fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
+    var board = zba.Board.powerOn(&zeroed_bios, rom);
+    const cpu = try runToFinish(&board, finish_address);
+    return cpu.registers.read(failed_test_register);
+}
+
+fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
+    var board = zba.Board.powerOn(emibios, rom);
+    _ = try runToFinish(&board, finish_address);
+    return .{ board.load(u32, counters_address), board.load(u32, counters_address + 4) };
 }
 
 test "jsmolka arm" {
@@ -43,4 +55,19 @@ test "alyosha cpy" {
 
 test "alyosha STM_ALU_IMM" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/STM_ALU_IMM.gba"), 0x0800_0220, 0));
+}
+
+test "the downloaded BIOS is emibios 0.2.1" {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
+
+    try std.testing.expectEqualStrings("95e6c8a6c236ed8e2629bdb60bc75791434c4f08ca69ad2305e30ca3f3c29d1b", &std.fmt.bytesToHex(digest, .lower));
+}
+
+test "nba timer start-stop" {
+    try std.testing.expectEqual(.{ 2, 2 }, try testsRunAndPassed(@embedFile("nba/start-stop.gba"), 0x0300_0084, 0x0300_0264));
+}
+
+test "nba timer reload" {
+    try std.testing.expectEqual(.{ 7, 7 }, try testsRunAndPassed(@embedFile("nba/reload.gba"), 0x0300_0208, 0x0300_0424));
 }

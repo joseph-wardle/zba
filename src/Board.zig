@@ -1,5 +1,6 @@
 const std = @import("std");
 const Cpu = @import("Cpu.zig");
+const Timers = @import("Timers.zig");
 const Board = @This();
 
 cycles: u64,
@@ -10,6 +11,7 @@ rom: []const u8,
 cartridge_mid_burst: bool,
 bus_latch: u32,
 wait_control: WaitControl,
+timers: Timers,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
@@ -25,6 +27,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .cartridge_mid_burst = false,
         .bus_latch = 0,
         .wait_control = @fromBackingInt(0),
+        .timers = .powerOn(),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -65,6 +68,7 @@ pub fn interruptRequested(_: *const Board) bool {
 }
 
 fn tick(board: *Board) void {
+    board.timers.tick(board.cycles);
     board.cycles += 1;
 }
 
@@ -146,7 +150,8 @@ fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: 
     };
 }
 
-fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
+pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
+    std.debug.assert(aligned == alignedFor(Data, aligned));
     return switch (Region.of(aligned)) {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),
@@ -222,6 +227,14 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
+    timer_0_counter = 0x100,
+    timer_0_control = 0x102,
+    timer_1_counter = 0x104,
+    timer_1_control = 0x106,
+    timer_2_counter = 0x108,
+    timer_2_control = 0x10A,
+    timer_3_counter = 0x10C,
+    timer_3_control = 0x10E,
     wait_control = 0x204,
     beside_wait_control = 0x206,
     _,
@@ -233,6 +246,14 @@ const Register = enum(u10) {
 
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
+        .timer_0_counter => board.timers.counter(0),
+        .timer_0_control => board.timers.control(0),
+        .timer_1_counter => board.timers.counter(1),
+        .timer_1_control => board.timers.control(1),
+        .timer_2_counter => board.timers.counter(2),
+        .timer_2_control => board.timers.control(2),
+        .timer_3_counter => board.timers.counter(3),
+        .timer_3_control => board.timers.control(3),
         .wait_control => @backingInt(board.wait_control),
         .beside_wait_control => 0,
         else => @truncate(board.bus_latch >> laneShift(aligned)),
@@ -241,6 +262,14 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
+        .timer_0_counter => board.timers.writeReload(0, value, mask),
+        .timer_0_control => board.timers.writeControl(0, value, mask),
+        .timer_1_counter => board.timers.writeReload(1, value, mask),
+        .timer_1_control => board.timers.writeControl(1, value, mask),
+        .timer_2_counter => board.timers.writeReload(2, value, mask),
+        .timer_2_control => board.timers.writeControl(2, value, mask),
+        .timer_3_counter => board.timers.writeReload(3, value, mask),
+        .timer_3_control => board.timers.writeControl(3, value, mask),
         .wait_control => {
             const kept = @backingInt(board.wait_control);
             board.wait_control = @fromBackingInt((kept & ~mask) | (value & mask));
@@ -969,4 +998,126 @@ test "the CPU speeds up its own ROM fetches by writing the wait-control register
     try expectEqual(7 + 3 + 2, board.cycles - before_store);
     cpu.step(&board);
     try expectEqual(12 + 2 + 2, board.cycles - before_store);
+}
+
+const timer_0_address = 0x0400_0100;
+const timer_enabled = 0x0080;
+
+test "each timer has a counter register that takes its reload and a control register beside it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x0400_0100, 0x0400_0104, 0x0400_0108, 0x0400_010C }, [_]u16{ 0x1000, 0x2000, 0x3000, 0x4000 }, 0..) |address, reload, prescaler| {
+        const control = timer_enabled | @as(u16, @intCast(prescaler));
+        board.write(u16, address, .nonsequential, reload);
+        board.write(u16, address + 2, .nonsequential, control);
+        board.internal();
+
+        try expectEqual(reload, board.read(u16, address, .nonsequential));
+        try expectEqual(control, board.read(u16, address + 2, .nonsequential));
+    }
+}
+
+test "a 32-bit write to a timer sets its reload and starts it from that reload" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u32, timer_0_address, .nonsequential, 0x0080_1234);
+    board.internal();
+
+    try expectEqual(0x0080_1234, board.read(u32, timer_0_address, .nonsequential));
+}
+
+test "an 8-bit write reaches one byte of a timer's reload" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u8, timer_0_address + 1, .nonsequential, 0x12);
+    board.write(u8, timer_0_address, .nonsequential, 0x34);
+    board.write(u8, timer_0_address + 2, .nonsequential, timer_enabled);
+    board.internal();
+
+    try expectEqual(0x1234, board.read(u16, timer_0_address, .nonsequential));
+}
+
+test "a timer counts every cycle of an access, the waiting ones too" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, timer_0_address + 2, .nonsequential, timer_enabled);
+    board.internal();
+    try expectEqual(0, board.read(u16, timer_0_address, .nonsequential));
+
+    _ = board.read(u32, 0x0200_0000, .nonsequential);
+
+    try expectEqual(6 + 1, board.read(u16, timer_0_address, .nonsequential));
+}
+
+test "a prescaled timer counts on every 64th cycle since power-on" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, timer_0_address + 2, .nonsequential, timer_enabled | 1);
+    for (1..63) |_| board.internal();
+
+    try expectEqual(0, board.read(u16, timer_0_address, .nonsequential));
+    try expectEqual(64, board.cycles);
+    try expectEqual(1, board.read(u16, timer_0_address, .nonsequential));
+}
+
+const nop: u32 = 0xE1A0_0000;
+const mov_r1_0x04000000: u32 = 0xE3A0_1301;
+const add_r1_r1_0x100: u32 = 0xE281_1C01;
+const ldrh_r0_at_r1: u32 = 0xE1D1_00B0;
+
+fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    for (program, 0..) |opcode, index| board.store(u32, @intCast(0x0300_0000 + 4 * index), opcode);
+    var cpu: Cpu = .powerOn(&board);
+    cpu.jump(&board, 0x0300_0000);
+    for (program) |_| cpu.step(&board);
+    return cpu;
+}
+
+test "the CPU starts and stops a timer and reads 3 and 8, as NBA's start-stop ROM does" {
+    const mov_r4_0x80: u32 = 0xE3A0_4080;
+    const mov_r5_0: u32 = 0xE3A0_5000;
+    const strh_r4_at_r1_plus_2: u32 = 0xE1C1_40B2;
+    const strh_r5_at_r1_plus_2: u32 = 0xE1C1_50B2;
+    const ldrh_r2_at_r1: u32 = 0xE1D1_20B0;
+
+    const cpu = cpuAfterRunningInOnChipRam(&.{
+        mov_r1_0x04000000,    add_r1_r1_0x100, mov_r4_0x80,          mov_r5_0,
+        strh_r4_at_r1_plus_2, nop,             nop,                  nop,
+        ldrh_r0_at_r1,        nop,             strh_r5_at_r1_plus_2, nop,
+        nop,                  nop,             ldrh_r2_at_r1,
+    });
+
+    try expectEqual(3, cpu.registers.read(0));
+    try expectEqual(8, cpu.registers.read(2));
+}
+
+test "the CPU starts a timer eight counts from overflow and reads the count after its reload, as NBA's reload ROM does" {
+    const mov_r3_0x00800000: u32 = 0xE3A0_3502;
+    const orr_r3_r3_0xFF00: u32 = 0xE383_3CFF;
+    const orr_r3_r3_0xF8: u32 = 0xE383_30F8;
+    const str_r3_at_r1: u32 = 0xE581_3000;
+
+    const cpu = cpuAfterRunningInOnChipRam(&.{
+        mov_r1_0x04000000, add_r1_r1_0x100, mov_r3_0x00800000, orr_r3_r3_0xFF00, orr_r3_r3_0xF8,
+        str_r3_at_r1,      nop,             nop,               nop,              nop,
+        nop,               nop,             nop,               nop,              nop,
+        ldrh_r0_at_r1,
+    });
+
+    try expectEqual(0xFFF9, cpu.registers.read(0));
+}
+
+test "an 8-bit write reaches one byte of any timer's reload and control" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x0400_0100, 0x0400_0104, 0x0400_0108, 0x0400_010C }) |address| {
+        board.write(u16, address, .nonsequential, 0x1234);
+        board.write(u8, address + 1, .nonsequential, 0x56);
+        board.write(u16, address + 2, .nonsequential, 0x0043);
+        board.write(u8, address + 3, .nonsequential, 0xFF);
+        try expectEqual(0x0043, board.read(u16, address + 2, .nonsequential));
+
+        board.write(u8, address + 2, .nonsequential, timer_enabled | 3);
+        board.internal();
+        try expectEqual(0x5634, board.read(u16, address, .nonsequential));
+    }
 }
