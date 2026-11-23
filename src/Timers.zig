@@ -1,0 +1,248 @@
+const std = @import("std");
+const Timers = @This();
+
+all: [4]Timer,
+
+const Timer = struct {
+    counter: u16,
+    written: Settings,
+    in_force: Settings,
+    starting: bool,
+};
+
+const Settings = struct {
+    reload: u16,
+    control: Control,
+};
+
+// GBATEK, "GBA Timers".
+const Control = packed struct(u16) {
+    prescaler: u2,
+    cascade: bool,
+    unused_low: u3,
+    interrupt_enabled: bool,
+    enabled: bool,
+    unused_high: u8,
+};
+
+pub fn powerOn() Timers {
+    const settings: Settings = .{ .reload = 0, .control = @fromBackingInt(0) };
+    return .{ .all = @splat(.{ .counter = 0, .written = settings, .in_force = settings, .starting = false }) };
+}
+
+pub fn counter(timers: *const Timers, number: u2) u16 {
+    return timers.all[number].counter;
+}
+
+pub fn control(timers: *const Timers, number: u2) u16 {
+    return @backingInt(timers.all[number].written.control);
+}
+
+pub fn writeReload(timers: *Timers, number: u2, value: u16, mask: u16) void {
+    const written = &timers.all[number].written;
+    written.reload = (written.reload & ~mask) | (value & mask);
+}
+
+pub fn writeControl(timers: *Timers, number: u2, value: u16, mask: u16) void {
+    const written = &timers.all[number].written;
+    written.control = @fromBackingInt((@backingInt(written.control) & ~mask) | (value & mask));
+    written.control.unused_low = 0;
+    written.control.unused_high = 0;
+    if (number == 0) written.control.cascade = false;
+}
+
+// NBA hw-test, "timer/start-stop" and "timer/reload": a write is obeyed from the second cycle after it lands.
+pub fn tick(timers: *Timers) void {
+    for (&timers.all) |*timer| {
+        if (timer.in_force.control.enabled) {
+            timer.counter +%= 1;
+            if (timer.counter == 0) timer.counter = timer.in_force.reload;
+        }
+        if (timer.starting) timer.counter = timer.in_force.reload;
+
+        const was_enabled = timer.in_force.control.enabled;
+        timer.in_force = timer.written;
+        timer.starting = timer.in_force.control.enabled and !was_enabled;
+    }
+}
+
+const expectEqual = std.testing.expectEqual;
+
+const enabled = 0x0080;
+
+fn tickTimes(timers: *Timers, count: usize) void {
+    for (0..count) |_| timers.tick();
+}
+
+test "power-on leaves every counter and control register zero" {
+    const timers: Timers = .powerOn();
+
+    for (0..4) |number| {
+        try expectEqual(0, timers.counter(@intCast(number)));
+        try expectEqual(0, timers.control(@intCast(number)));
+    }
+}
+
+test "a control register reads back its documented bits at once and its unused bits as zero" {
+    var timers: Timers = .powerOn();
+
+    timers.writeControl(1, 0xFFFF, 0xFFFF);
+
+    try expectEqual(0x00C7, timers.control(1));
+}
+
+test "timer 0's cascade bit reads zero" {
+    var timers: Timers = .powerOn();
+
+    timers.writeControl(0, 0xFFFF, 0xFFFF);
+
+    try expectEqual(0x00C3, timers.control(0));
+}
+
+test "a control write changes only the lanes in its mask" {
+    var timers: Timers = .powerOn();
+    timers.writeControl(2, 0x0043, 0xFFFF);
+
+    timers.writeControl(2, 0xFFFF, 0xFF00);
+    try expectEqual(0x0043, timers.control(2));
+    timers.writeControl(2, 0x0080, 0x00FF);
+    try expectEqual(0x0080, timers.control(2));
+}
+
+test "a control register belongs to one timer" {
+    var timers: Timers = .powerOn();
+
+    timers.writeControl(3, enabled, 0xFFFF);
+    tickTimes(&timers, 3);
+
+    try expectEqual(.{ 0, 0, 0, enabled }, .{ timers.control(0), timers.control(1), timers.control(2), timers.control(3) });
+    try expectEqual(.{ 0, 0, 0, 1 }, .{ timers.counter(0), timers.counter(1), timers.counter(2), timers.counter(3) });
+}
+
+test "a stopped timer holds its counter whatever is written to its reload" {
+    var timers: Timers = .powerOn();
+
+    timers.writeReload(0, 0x1234, 0xFFFF);
+    tickTimes(&timers, 3);
+
+    try expectEqual(0, timers.counter(0));
+}
+
+test "a started timer loads its reload in the second cycle and first counts in the third" {
+    var timers: Timers = .powerOn();
+    timers.all[0].counter = 0x0055;
+    timers.writeReload(0, 0x1234, 0xFFFF);
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    timers.tick();
+    try expectEqual(0x0055, timers.counter(0));
+    timers.tick();
+    try expectEqual(0x1234, timers.counter(0));
+    timers.tick();
+    try expectEqual(0x1235, timers.counter(0));
+}
+
+test "a reload written in two byte lanes is loaded whole" {
+    var timers: Timers = .powerOn();
+
+    timers.writeReload(0, 0x0034, 0x00FF);
+    timers.writeReload(0, 0x1200, 0xFF00);
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 2);
+
+    try expectEqual(0x1234, timers.counter(0));
+}
+
+test "a stopped timer counts once more and then holds its counter" {
+    var timers: Timers = .powerOn();
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 4);
+    try expectEqual(2, timers.counter(0));
+
+    timers.writeControl(0, 0, 0xFFFF);
+    timers.tick();
+    try expectEqual(3, timers.counter(0));
+    tickTimes(&timers, 5);
+    try expectEqual(3, timers.counter(0));
+}
+
+test "the counts of NBA's start-stop ROM are 3 and 8" {
+    var timers: Timers = .powerOn();
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 5);
+    try expectEqual(3, timers.counter(0));
+    tickTimes(&timers, 4);
+    timers.writeControl(0, 0, 0xFFFF);
+    tickTimes(&timers, 5);
+    try expectEqual(8, timers.counter(0));
+}
+
+test "a timer restarted after a stop loads its reload again" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0x1234, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 5);
+    timers.writeControl(0, 0, 0xFFFF);
+    tickTimes(&timers, 2);
+    try expectEqual(0x1238, timers.counter(0));
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 2);
+
+    try expectEqual(0x1234, timers.counter(0));
+}
+
+test "a timer stopped in its first starting cycle still loads its reload and never counts" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0x1234, 0xFFFF);
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    timers.tick();
+    timers.writeControl(0, 0, 0xFFFF);
+    tickTimes(&timers, 4);
+
+    try expectEqual(0x1234, timers.counter(0));
+}
+
+test "enabling a running timer again does not reload it" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0x1234, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 4);
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, 4);
+
+    try expectEqual(0x123A, timers.counter(0));
+}
+
+test "an overflowing timer takes its reload in place of zero" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0xFFF8, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+
+    tickTimes(&timers, 9);
+    try expectEqual(0xFFFF, timers.counter(0));
+    timers.tick();
+    try expectEqual(0xFFF8, timers.counter(0));
+    timers.tick();
+    try expectEqual(0xFFF9, timers.counter(0));
+}
+
+fn counterElevenCyclesAfterStart(reload: u16, cycles_before_new_reload: usize) u16 {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, reload, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+    tickTimes(&timers, cycles_before_new_reload);
+    timers.writeReload(0, 0xDEAD, 0xFFFF);
+    tickTimes(&timers, 11 - cycles_before_new_reload);
+    return timers.counter(0);
+}
+
+test "an overflow takes a new reload from the second cycle after its write, as NBA's reload ROM measures" {
+    try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 2));
+    try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 8));
+    try expectEqual(0xFFF9, counterElevenCyclesAfterStart(0xFFF8, 9));
+    try expectEqual(0xDEB4, counterElevenCyclesAfterStart(0xFFFF, 2));
+}
