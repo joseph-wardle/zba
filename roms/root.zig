@@ -1,0 +1,29 @@
+const std = @import("std");
+const zba = @import("zba");
+
+const zeroed_bios: [16 * 1024]u8 = @splat(0);
+const cycle_budget = 1_000_000;
+
+fn verdict(rom: []const u8, finish_address: u32, verdict_register: u4) !u32 {
+    var board = zba.Board.powerOn(&zeroed_bios, rom);
+    var cpu = zba.Cpu.powerOn(&board);
+    cpu.registers.cpsr.mode = .system;
+    cpu.registers.writeIn(.system, 13, 0x0300_7F00);
+    cpu.registers.writeIn(.irq, 13, 0x0300_7FA0);
+    cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
+    cpu.jump(&board, 0x0800_0000);
+
+    while (board.cycles < cycle_budget) {
+        if (cpu.decodedAddress() == finish_address) return cpu.registers.read(verdict_register);
+        cpu.step(&board);
+    }
+    return error.DidNotFinish;
+}
+
+test "jsmolka arm" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("jsmolka/arm.gba"), 0x0800_1D4C, 12));
+}
+
+test "jsmolka thumb" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("jsmolka/thumb.gba"), 0x0800_0934, 7));
+}
