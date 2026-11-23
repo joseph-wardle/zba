@@ -381,3 +381,15 @@ test "a starting cascade timer counts an overflow from below in its second cycle
 
     try expectEqual(.{ 0x1234, 1 }, .{ timers.counter(1), timers.counter(2) });
 }
+
+test "a reload written in a timer's first starting cycle is not the one it loads" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0x1234, 0xFFFF);
+
+    timers.writeControl(0, enabled, 0xFFFF);
+    timers.tick(unaligned_cycle);
+    timers.writeReload(0, 0x5678, 0xFFFF);
+    timers.tick(unaligned_cycle);
+
+    try expectEqual(0x1234, timers.counter(0));
+}
