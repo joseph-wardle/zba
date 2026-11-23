@@ -150,7 +150,8 @@ fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: 
     };
 }
 
-fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
+pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
+    std.debug.assert(aligned == alignedFor(Data, aligned));
     return switch (Region.of(aligned)) {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),

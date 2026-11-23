@@ -43,6 +43,11 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/blx.gba", .{ .root_source_file = alyosha.path(b, "thumb/blx.gba") });
     roms.addAnonymousImport("alyosha/cpy.gba", .{ .root_source_file = alyosha.path(b, "thumb/cpy.gba") });
     roms.addAnonymousImport("alyosha/STM_ALU_IMM.gba", .{ .root_source_file = alyosha.path(b, "STM_ALU_IMM.gba") });
+
+    const nba = pinnedClone(b, "https://github.com/nba-emu/hw-test", "3932a0e54dbb5d94b84798d2d5e462e080b95599");
+    roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
+    roms.addAnonymousImport("nba/reload.gba", .{ .root_source_file = nba.path(b, "timer/reload/reload.gba") });
+    roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the board; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
 
@@ -60,4 +65,9 @@ fn pinnedClone(b: *std.Build, url: []const u8, revision: []const u8) std.Build.L
         url,
     });
     return clone.addOutputDirectoryArg("clone");
+}
+
+fn download(b: *std.Build, url: []const u8) std.Build.LazyPath {
+    const curl = b.addSystemCommand(&.{ "curl", "--silent", "--show-error", "--fail", "--location", url, "--output" });
+    return curl.addOutputFileArg("download");
 }
