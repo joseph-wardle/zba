@@ -1,5 +1,6 @@
 const std = @import("std");
 const Cpu = @import("Cpu.zig");
+const CartridgeBus = @import("CartridgeBus.zig");
 const Timers = @import("Timers.zig");
 const Board = @This();
 
@@ -8,9 +9,8 @@ bios: *const [bios_size]u8,
 executing_bios: bool,
 bios_latch: u32,
 rom: []const u8,
-cartridge_mid_burst: bool,
+cartridge_bus: CartridgeBus,
 bus_latch: u32,
-wait_control: WaitControl,
 timers: Timers,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
@@ -24,9 +24,8 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .executing_bios = false,
         .bios_latch = 0,
         .rom = rom,
-        .cartridge_mid_burst = false,
+        .cartridge_bus = .powerOn(),
         .bus_latch = 0,
-        .wait_control = @fromBackingInt(0),
         .timers = .powerOn(),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
@@ -35,12 +34,16 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
 
 pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Access) Word {
     board.executing_bios = Region.of(address) == .bios;
-    return board.read(Word, address, access);
+    return board.readAs(.opcode, Word, address, access);
 }
 
 pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
+    return board.readAs(.data, Data, address, access);
+}
+
+fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
     const aligned = alignedFor(Data, address);
-    board.timeAccess(Data, aligned, access);
+    board.timeAccess(kind, Data, aligned, access);
     const data = board.load(Data, aligned);
     if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
@@ -49,7 +52,7 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
 
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     const aligned = alignedFor(Data, address);
-    board.timeAccess(Data, aligned, access);
+    board.timeAccess(.data, Data, aligned, access);
     board.store(Data, aligned, value);
     board.bus_latch = onEveryLane(Data, value);
 }
@@ -60,7 +63,6 @@ pub fn unlock(_: *Board) void {}
 
 pub fn internal(board: *Board) void {
     board.tick();
-    board.cartridge_mid_burst = false;
 }
 
 pub fn interruptRequested(_: *const Board) bool {
@@ -69,16 +71,12 @@ pub fn interruptRequested(_: *const Board) bool {
 
 fn tick(board: *Board) void {
     board.timers.tick(board.cycles);
+    board.cartridge_bus.tick();
     board.cycles += 1;
 }
 
 fn alignedFor(comptime Data: type, address: u32) u32 {
     return address & ~@as(u32, @sizeOf(Data) - 1);
-}
-
-fn timeAccess(board: *Board, comptime Data: type, aligned: u32, access: Cpu.Access) void {
-    for (0..board.accessCycles(Data, aligned, access)) |_| board.tick();
-    board.cartridge_mid_burst = Region.of(aligned) == .rom;
 }
 
 const Region = enum {
@@ -109,45 +107,17 @@ const Region = enum {
     }
 };
 
-// GBATEK, "GBA System Control", WAITCNT.
-const WaitControl = packed struct(u16) {
-    save_memory: u2,
-    rom_0: RomWaits,
-    rom_1: RomWaits,
-    rom_2: RomWaits,
-    clock_output: u2,
-    unused: u1,
-    prefetch_enabled: bool,
-    cartridge_is_cgb: bool,
-
-    const RomWaits = packed struct(u3) { first_access: u2, second_access: u1 };
-};
-
 const rom_range_size = 32 * 1024 * 1024;
-const rom_burst_size = 128 * 1024;
-const first_access_cycles = [4]u32{ 5, 4, 3, 9 };
-const second_access_cycles = [3][2]u32{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
-// GBATEK, "GBA Memory Map" and "GBA System Control".
-fn accessCycles(board: *const Board, comptime Data: type, aligned: u32, access: Cpu.Access) u32 {
-    return switch (Region.of(aligned)) {
+// GBATEK, "GBA Memory Map".
+fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, aligned: u32, access: Cpu.Access) void {
+    const cycles: u32 = switch (Region.of(aligned)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
-        .save_memory => first_access_cycles[board.wait_control.save_memory],
+        .rom, .save_memory => board.cartridge_bus.begin(kind, Data, aligned, access),
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
-        .rom => {
-            const continues_burst = access == .sequential and board.cartridge_mid_burst and aligned % rom_burst_size != 0;
-            const range = (aligned - 0x0800_0000) / rom_range_size;
-            const waits = switch (range) {
-                0 => board.wait_control.rom_0,
-                1 => board.wait_control.rom_1,
-                else => board.wait_control.rom_2,
-            };
-            const sequential_cycles = second_access_cycles[range][waits.second_access];
-            const opening_cycles = if (continues_burst) sequential_cycles else first_access_cycles[waits.first_access];
-            return if (Data == u32) opening_cycles + sequential_cycles else opening_cycles;
-        },
     };
+    for (0..cycles) |_| board.tick();
 }
 
 pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
@@ -254,7 +224,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .timer_2_control => board.timers.control(2),
         .timer_3_counter => board.timers.counter(3),
         .timer_3_control => board.timers.control(3),
-        .wait_control => @backingInt(board.wait_control),
+        .wait_control => board.cartridge_bus.waitControl(),
         .beside_wait_control => 0,
         else => @truncate(board.bus_latch >> laneShift(aligned)),
     };
@@ -270,12 +240,7 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
         .timer_2_control => board.timers.writeControl(2, value, mask),
         .timer_3_counter => board.timers.writeReload(3, value, mask),
         .timer_3_control => board.timers.writeControl(3, value, mask),
-        .wait_control => {
-            const kept = @backingInt(board.wait_control);
-            board.wait_control = @fromBackingInt((kept & ~mask) | (value & mask));
-            board.wait_control.unused = 0;
-            board.wait_control.cartridge_is_cgb = false;
-        },
+        .wait_control => board.cartridge_bus.writeWaitControl(value, mask),
         else => {},
     }
 }
