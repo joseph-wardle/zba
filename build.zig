@@ -37,6 +37,12 @@ pub fn build(b: *std.Build) void {
     });
     roms.addAnonymousImport("jsmolka/arm.gba", .{ .root_source_file = jsmolka.path(b, "arm/arm.gba") });
     roms.addAnonymousImport("jsmolka/thumb.gba", .{ .root_source_file = jsmolka.path(b, "thumb/thumb.gba") });
+
+    const alyosha = pinnedClone(b, "https://github.com/alyosha-tas/gba-tests", "66f5f1d60cd7030b600606886c76f5c821ecaf9d");
+    roms.addAnonymousImport("alyosha/arm.gba", .{ .root_source_file = alyosha.path(b, "arm/arm.gba") });
+    roms.addAnonymousImport("alyosha/blx.gba", .{ .root_source_file = alyosha.path(b, "thumb/blx.gba") });
+    roms.addAnonymousImport("alyosha/cpy.gba", .{ .root_source_file = alyosha.path(b, "thumb/cpy.gba") });
+    roms.addAnonymousImport("alyosha/STM_ALU_IMM.gba", .{ .root_source_file = alyosha.path(b, "STM_ALU_IMM.gba") });
     b.step("roms", "Run test ROMs on the board; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
 

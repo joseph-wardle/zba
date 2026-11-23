@@ -27,3 +27,19 @@ test "jsmolka arm" {
 test "jsmolka thumb" {
     try std.testing.expectEqual(0, try verdict(@embedFile("jsmolka/thumb.gba"), 0x0800_0934, 7));
 }
+
+test "alyosha arm" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("alyosha/arm.gba"), 0x0800_1D44, 12));
+}
+
+test "alyosha blx" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("alyosha/blx.gba"), 0x0800_0174, 12));
+}
+
+test "alyosha cpy" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("alyosha/cpy.gba"), 0x0800_0174, 12));
+}
+
+test "alyosha STM_ALU_IMM" {
+    try std.testing.expectEqual(0, try verdict(@embedFile("alyosha/STM_ALU_IMM.gba"), 0x0800_0220, 0));
+}
