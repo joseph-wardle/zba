@@ -1048,6 +1048,32 @@ test "with prefetch enabled, an opcode fetch after idle cycles is served by the 
     try expectEqual(1, board.cycles - before);
 }
 
+test "a data read at the address the prefetcher holds is not served by it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    board.internal();
+
+    try expectEqual(4, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+}
+
+test "a write at the address the prefetcher holds is a data access, and leaves no prefetcher" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    board.internal();
+    board.internal();
+    const before = board.cycles;
+    board.write(u16, 0x0800_0002, .sequential, 0);
+    try expectEqual(4, board.cycles - before);
+
+    board.internal();
+    try expectEqual(4, cyclesOf(&board, u16, 0x0800_0004, .sequential));
+}
+
 test "the prefetcher is given the fetch address with its low bits, and a 32-bit fetch with bit 1 set misses it" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u16, wait_control_address, .nonsequential, 0x4014);

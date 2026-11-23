@@ -82,12 +82,12 @@ pub fn tick(bus: *CartridgeBus) void {
         .data => bus.burst = .none,
         .opcodes => |next| if (bus.wait_control.prefetch_enabled) {
             var prefetch: Prefetch = .{ .head = next, .reading = next, .elapsed = 0, .stopped = false };
-            bus.prefetchFor(&prefetch);
+            bus.advance(&prefetch);
             bus.burst = .{ .prefetched = prefetch };
         } else {
             bus.burst = .none;
         },
-        .prefetched => |*prefetch| bus.prefetchFor(prefetch),
+        .prefetched => |*prefetch| bus.advance(prefetch),
     }
 }
 
@@ -96,18 +96,18 @@ fn waitForPrefetched(bus: *CartridgeBus, kind: Kind, comptime Word: type, addres
     var prefetch = bus.burst.prefetched;
     if (address != prefetch.head) return null;
 
-    bus.prefetchFor(&prefetch);
+    bus.advance(&prefetch);
     var cycles: u8 = 1;
     while (prefetch.bytesHeld() < @sizeOf(Word)) : (cycles += 1) {
         if (prefetch.stopped or prefetch.reading % rom_burst_size == 0) return null;
-        bus.prefetchFor(&prefetch);
+        bus.advance(&prefetch);
     }
     prefetch.head += @sizeOf(Word);
-    bus.burst = if (prefetch.stopped and prefetch.bytesHeld() == 0) .none else .{ .prefetched = prefetch };
+    bus.burst = .{ .prefetched = prefetch };
     return cycles;
 }
 
-fn prefetchFor(bus: *const CartridgeBus, prefetch: *Prefetch) void {
+fn advance(bus: *const CartridgeBus, prefetch: *Prefetch) void {
     if (prefetch.stopped) return;
     if (prefetch.elapsed == 0 and (prefetch.bytesHeld() == prefetch_capacity or !bus.wait_control.prefetch_enabled)) {
         prefetch.stopped = true;
@@ -129,8 +129,8 @@ fn dropPrefetcher(bus: *CartridgeBus) u8 {
 }
 
 fn prefetchReadCycles(bus: *const CartridgeBus, prefetch: Prefetch) u8 {
-    const last_address_of_burst = prefetch.reading - @sizeOf(u16);
-    return bus.sequentialCycles(last_address_of_burst);
+    const previous_halfword = prefetch.reading - @sizeOf(u16);
+    return bus.sequentialCycles(previous_halfword);
 }
 
 fn drive(bus: *CartridgeBus, kind: Kind, comptime Data: type, address: u32, access: Access) u8 {
@@ -196,11 +196,11 @@ test "power-on leaves the wait-control register zero and no burst" {
 test "the wait-control register keeps its documented bits, in the lanes of the mask" {
     var bus: CartridgeBus = .powerOn();
 
-    bus.writeWaitControl(0xFFFF, 0xFFFF);
-    try expectEqual(0x5FFF, bus.waitControl());
-
-    bus.writeWaitControl(0x0000, 0x00FF);
+    bus.writeWaitControl(0xFFFF, 0xFF00);
     try expectEqual(0x5F00, bus.waitControl());
+
+    bus.writeWaitControl(0x00AB, 0x00FF);
+    try expectEqual(0x5FAB, bus.waitControl());
 }
 
 test "a burst lasts while the CPU holds the bus and ends on the first idle cycle" {
@@ -239,6 +239,7 @@ test "an access is timed at its address aligned to its width" {
     _ = fetch(&bus, u32, 0x0801_FFFB, .nonsequential);
     try expectEqual(Burst{ .opcodes = 0x0801_FFFC }, bus.burst);
     try expectEqual(3 + 3, fetch(&bus, u32, 0x0801_FFFF, .sequential));
+    try expectEqual(5, perform(&bus, .data, u16, 0x0802_0001, .sequential));
 }
 
 test "with prefetch disabled, an idle cycle ends an opcode burst" {
@@ -347,6 +348,21 @@ test "a data access to ROM drops the prefetcher with the same extra cycle and ha
     }
 }
 
+test "the extra cycle is for the last cycle of a read, not for any cycle after its first" {
+    for ([_]struct { idle: usize, cycles: u8 }{
+        .{ .idle = 1, .cycles = 5 },
+        .{ .idle = 2, .cycles = 5 + 1 },
+        .{ .idle = 3, .cycles = 5 },
+    }) |row| {
+        var bus: CartridgeBus = .powerOn();
+        bus.writeWaitControl(0x4000, 0xFFFF);
+        _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
+        pass(&bus, row.idle);
+
+        try expectEqual(row.cycles, fetch(&bus, u16, 0x0800_0100, .sequential));
+    }
+}
+
 test "a save memory access drops the prefetcher as a ROM data access does" {
     var bus = prefetchingAtFourAndTwoCycles();
     _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
@@ -378,7 +394,6 @@ test "the prefetcher stops for good with eight halfwords held; they are served, 
     try expectEqual(Burst{ .prefetched = .{ .head = 0x0800_0004, .reading = 0x0800_0012, .elapsed = 0, .stopped = true } }, bus.burst);
 
     for (2..9) |halfword| try expectEqual(1, fetch(&bus, u16, 0x0800_0000 + 2 * @as(u32, @intCast(halfword)), .sequential));
-    try expectEqual(.none, bus.burst);
     try expectEqual(4, fetch(&bus, u16, 0x0800_0012, .sequential));
 }
 
@@ -441,6 +456,19 @@ test "a prefetcher that reaches the end of ROM cycles there at the last range's 
     try expectEqual(Burst{ .prefetched = .{ .head = 0x0E00_0000, .reading = 0x0E00_0000, .elapsed = 0, .stopped = false } }, bus.burst);
 }
 
+test "a prefetcher that reaches the next range cycles there at the sequential time of the range it left" {
+    for ([_]struct { idle: usize, cycles: u8 }{
+        .{ .idle = 1, .cycles = 5 + 1 },
+        .{ .idle = 2, .cycles = 5 },
+    }) |row| {
+        var bus = prefetchingAtFourAndTwoCycles();
+        _ = fetch(&bus, u16, 0x09FF_FFFE, .nonsequential);
+        pass(&bus, row.idle);
+
+        try expectEqual(row.cycles, fetch(&bus, u16, 0x0A00_0000, .sequential));
+    }
+}
+
 // alyosha-tas gba-tests, prefetcher/prefetcher_branch_thumb_arm_3.
 test "the head is compared with the fetch address as given, so 32-bit fetches at addresses with bit 1 set never match it" {
     var unaligned = prefetchingAtFourAndTwoCycles();
@@ -467,5 +495,15 @@ test "a prefetcher disabled during a read finishes it and stops, and still serve
     try expectEqual(Burst{ .prefetched = .{ .head = 0x0800_0002, .reading = 0x0800_0004, .elapsed = 0, .stopped = true } }, bus.burst);
 
     try expectEqual(1, fetch(&bus, u16, 0x0800_0002, .sequential));
-    try expectEqual(.none, bus.burst);
+    try expectEqual(4, fetch(&bus, u16, 0x0800_0004, .sequential));
+}
+
+test "a prefetcher disabled during a read still costs the extra cycle in that read's last cycle" {
+    var bus = prefetchingAtFourAndTwoCycles();
+    _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
+    pass(&bus, 1);
+
+    bus.writeWaitControl(0x0014, 0xFFFF);
+
+    try expectEqual(4 + 1, fetch(&bus, u16, 0x0800_0100, .sequential));
 }
