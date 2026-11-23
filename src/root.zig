@@ -1,4 +1,7 @@
+pub const Cpu = @import("Cpu.zig");
+pub const Board = @import("Board.zig");
+
 test {
-    _ = @import("Cpu.zig");
-    _ = @import("Board.zig");
+    _ = Cpu;
+    _ = Board;
 }

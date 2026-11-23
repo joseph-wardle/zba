@@ -1,5 +1,5 @@
 const std = @import("std");
-const Cpu = @import("Cpu");
+const Cpu = @import("zba").Cpu;
 const ReplayBus = @import("ReplayBus.zig");
 
 const skipped = [_][]const u8{
