@@ -57,6 +57,91 @@ test "alyosha STM_ALU_IMM" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/STM_ALU_IMM.gba"), 0x0800_0220, 0));
 }
 
+test "alyosha bounday_test_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/bounday_test_1.gba"), 0x0802_001C, 12));
+}
+
+test "alyosha prefetcher_boundary_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_boundary_1.gba"), 0x0802_0024, 12));
+}
+
+test "alyosha prefetcher_boundary_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_boundary_2.gba"), 0x0802_0024, 12));
+}
+
+test "alyosha prefetcher_boundary_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_boundary_3.gba"), 0x0802_0024, 12));
+}
+
+test "alyosha prefetcher_boundary_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_boundary_4.gba"), 0x0802_0024, 12));
+}
+
+test "alyosha prefetcher_branch_thumb" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb.gba"), 0x0800_02A8, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_2.gba"), 0x0800_04F8, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_3.gba"), 0x0800_0390, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_4.gba"), 0x0800_02A4, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_5" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_5.gba"), 0x0800_0210, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_6" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_6.gba"), 0x0800_018C, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_arm" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_arm.gba"), 0x0800_01DC, 12));
+}
+
+// A failure of this ROM's first check reports a pass; a test in src/Board.zig pins that check.
+test "alyosha prefetcher_branch_thumb_arm_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_arm_3.gba"), 0x0800_01C4, 12));
+}
+
+test "alyosha prefetcher_branch_thumb_arm_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_branch_thumb_arm_4.gba"), 0x0800_017C, 12));
+}
+
+test "alyosha prefetcher_full_arm" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_full_arm.gba"), 0x0800_0528, 12));
+}
+
+test "alyosha prefetcher_full_arm_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_full_arm_2.gba"), 0x0800_0194, 12));
+}
+
+test "alyosha prefetcher_full_thumb" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_full_thumb.gba"), 0x0800_0268, 12));
+}
+
+test "alyosha prefetch_enable" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetch_enable.gba"), 0x0800_0174, 12));
+}
+
+test "alyosha prefetch_enable_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetch_enable_2.gba"), 0x0800_0174, 12));
+}
+
+test "alyosha Push_no_regs" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Push_no_regs.gba"), 0x0800_0188, 12));
+}
+
+test "alyosha Pop_no_regs" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Pop_no_regs.gba"), 0x0800_01A0, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});

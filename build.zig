@@ -43,6 +43,27 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/blx.gba", .{ .root_source_file = alyosha.path(b, "thumb/blx.gba") });
     roms.addAnonymousImport("alyosha/cpy.gba", .{ .root_source_file = alyosha.path(b, "thumb/cpy.gba") });
     roms.addAnonymousImport("alyosha/STM_ALU_IMM.gba", .{ .root_source_file = alyosha.path(b, "STM_ALU_IMM.gba") });
+    roms.addAnonymousImport("alyosha/bounday_test_1.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/bounday_test_1.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_boundary_1.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_boundary_1.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_boundary_2.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_boundary_2.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_boundary_3.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_boundary_3.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_boundary_4.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_boundary_4.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_2.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_2.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_3.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_3.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_4.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_4.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_5.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_5.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_6.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_6.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_arm.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_arm.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_arm_3.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_arm_3.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_branch_thumb_arm_4.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_branch_thumb_arm_4.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_full_arm.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_full_arm.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_full_arm_2.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_full_arm_2.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_full_thumb.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_full_thumb.gba") });
+    roms.addAnonymousImport("alyosha/prefetch_enable.gba", .{ .root_source_file = alyosha.path(b, "timing/prefetch_enable.gba") });
+    roms.addAnonymousImport("alyosha/prefetch_enable_2.gba", .{ .root_source_file = alyosha.path(b, "timing/prefetch_enable_2.gba") });
+    roms.addAnonymousImport("alyosha/Push_no_regs.gba", .{ .root_source_file = alyosha.path(b, "thumb/Push_no_regs.gba") });
+    roms.addAnonymousImport("alyosha/Pop_no_regs.gba", .{ .root_source_file = alyosha.path(b, "thumb/Pop_no_regs.gba") });
 
     const nba = pinnedClone(b, "https://github.com/nba-emu/hw-test", "3932a0e54dbb5d94b84798d2d5e462e080b95599");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
