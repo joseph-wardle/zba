@@ -7,6 +7,7 @@ const thumb = @import("Cpu/thumb.zig");
 registers: Registers,
 decoded: u32,
 decoded_is_interruptible: bool,
+interrupt_requested: bool,
 fetched: u32,
 next_fetch: Access,
 
@@ -17,6 +18,7 @@ pub fn powerOn(bus: anytype) Cpu {
         .registers = .power_on,
         .decoded = undefined,
         .decoded_is_interruptible = undefined,
+        .interrupt_requested = undefined,
         .fetched = undefined,
         .next_fetch = .sequential,
     };
@@ -26,11 +28,12 @@ pub fn powerOn(bus: anytype) Cpu {
     bus.internal();
     bus.internal();
     cpu.jump(bus, 0);
+    cpu.interrupt_requested = bus.interruptRequested();
     return cpu;
 }
 
 pub fn step(cpu: *Cpu, bus: anytype) void {
-    const take_interrupt = cpu.decoded_is_interruptible and bus.interruptRequested();
+    const take_interrupt = cpu.decoded_is_interruptible and cpu.interrupt_requested;
     const opcode = cpu.decoded;
     cpu.decoded = cpu.fetched;
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
@@ -46,6 +49,7 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     } else {
         arm.execute(cpu, bus, opcode);
     }
+    cpu.interrupt_requested = bus.interruptRequested();
 }
 
 // ARM DDI 0029E, 3.7.
@@ -274,6 +278,7 @@ fn poweredOnWithIrqsEnabled() Cpu {
 // ARM DDI 0029G, Table 6-15.
 test "an interrupt fetches once more, then refills the pipeline from address 0x18" {
     var cpu = poweredOnWithIrqsEnabled();
+    cpu.interrupt_requested = true;
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
     cpu.step(&bus);
@@ -290,6 +295,7 @@ test "an interrupt fetches once more, then refills the pipeline from address 0x1
 // ARM DDI 0029G, Table 2-3 and Table 2-4.
 test "an interrupt enters IRQ mode with IRQs disabled, keeping the unexecuted instruction's address plus 4 in r14 and the interrupted CPSR in the SPSR" {
     var cpu = poweredOnWithIrqsEnabled();
+    cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6FFF_FF13);
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
@@ -312,6 +318,7 @@ fn inThumbStateWithIrqsEnabled(address: u32) Cpu {
 // ARM DDI 0029G, Table 6-15.
 test "an interrupt in Thumb state fetches one more halfword, then refills the pipeline from address 0x18 with words" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
+    cpu.interrupt_requested = true;
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
     cpu.step(&bus);
@@ -327,6 +334,7 @@ test "an interrupt in Thumb state fetches one more halfword, then refills the pi
 // ARM DDI 0029G, Table 2-3.
 test "an interrupt in Thumb state enters ARM state, keeping the unexecuted instruction's address plus 4 in r14 and the T bit in the SPSR" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
+    cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6000_0030);
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
@@ -340,6 +348,7 @@ test "an interrupt in Thumb state enters ARM state, keeping the unexecuted instr
 // ARM DDI 0029G, Table 2-3.
 test "an interrupt is taken in place of the decoded instruction" {
     var cpu = poweredOnWithIrqsEnabled();
+    cpu.interrupt_requested = true;
     cpu.decoded = mov_r0_1;
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
@@ -352,6 +361,7 @@ test "an interrupt is taken in place of the decoded instruction" {
 test "an interrupt request is ignored while the CPSR disables IRQs" {
     var power_on_bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.interrupt_requested = true;
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
     cpu.step(&bus);
@@ -362,6 +372,7 @@ test "an interrupt request is ignored while the CPSR disables IRQs" {
 
 test "an interrupt is not taken again while its handler leaves IRQs disabled" {
     var cpu = poweredOnWithIrqsEnabled();
+    cpu.interrupt_requested = true;
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
     cpu.step(&bus);
@@ -372,7 +383,7 @@ test "an interrupt is not taken again while its handler leaves IRQs disabled" {
     }, bus.recorded()[3..]);
 }
 
-test "an interrupt request is sampled before the instruction's fetch" {
+test "an interrupt requested during an instruction is not taken in its place" {
     var cpu = poweredOnWithIrqsEnabled();
 
     var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 1 };
