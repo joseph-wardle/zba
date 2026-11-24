@@ -4,6 +4,7 @@ const Interrupts = @This();
 written: Registers,
 readable: Registers,
 request_delay: [2]bool,
+wake: bool,
 
 const Registers = struct {
     enabled: Sources,
@@ -26,7 +27,7 @@ pub const Sources = packed struct(u16) {
 
 pub fn powerOn() Interrupts {
     const registers: Registers = .{ .enabled = .{}, .flags = .{}, .master_enabled = false };
-    return .{ .written = registers, .readable = registers, .request_delay = @splat(false) };
+    return .{ .written = registers, .readable = registers, .request_delay = @splat(false), .wake = false };
 }
 
 pub fn enabled(interrupts: *const Interrupts) u16 {
@@ -60,12 +61,17 @@ pub fn requested(interrupts: *const Interrupts) bool {
     return interrupts.request_delay[1];
 }
 
+pub fn wakes(interrupts: *const Interrupts) bool {
+    return interrupts.wake;
+}
+
 // alyosha-tas, "irq/IF" and "irq/BL_IRQ_3": a raise or a write is readable a cycle later and reaches the CPU two cycles after that.
 pub fn tick(interrupts: *Interrupts, raised: Sources) void {
     const readable = interrupts.readable;
     const pending = @backingInt(readable.enabled) & @backingInt(readable.flags) != 0;
     interrupts.request_delay[1] = interrupts.request_delay[0];
     interrupts.request_delay[0] = readable.master_enabled and pending;
+    interrupts.wake = pending;
 
     interrupts.readable = interrupts.written;
 
@@ -96,11 +102,11 @@ fn requesting() Interrupts {
     return interrupts;
 }
 
-test "power-on leaves every register zero and nothing requested" {
+test "power-on leaves every register zero, nothing requested and nothing waking" {
     const interrupts: Interrupts = .powerOn();
 
     try expectEqual(.{ 0, 0, 0 }, .{ interrupts.enabled(), interrupts.flags(), interrupts.masterEnabled() });
-    try expectEqual(false, interrupts.requested());
+    try expectEqual(.{ false, false }, .{ interrupts.requested(), interrupts.wakes() });
 }
 
 test "each source has the bit GBATEK gives it" {
@@ -322,4 +328,46 @@ test "a flag acknowledged and raised again one cycle later drops its request for
     try expectEqual(false, interrupts.requested());
     interrupts.tick(.{});
     try expectEqual(true, interrupts.requested());
+}
+
+test "an enabled flag wakes in the second cycle after it is raised, a cycle before it is requested" {
+    var interrupts = withTimer0AndMasterEnabled();
+
+    interrupts.tick(.{ .timers = 0b0001 });
+    interrupts.tick(.{});
+    try expectEqual(false, interrupts.wakes());
+    interrupts.tick(.{});
+    try expectEqual(.{ true, false }, .{ interrupts.wakes(), interrupts.requested() });
+    interrupts.tick(.{});
+    try expectEqual(.{ true, true }, .{ interrupts.wakes(), interrupts.requested() });
+}
+
+// NanoBoyAdvance hw-test, "haltcnt".
+test "an enabled flag wakes while the master enable is clear" {
+    var interrupts: Interrupts = .powerOn();
+    interrupts.writeEnabled(timer_0, 0xFFFF);
+
+    interrupts.tick(.{ .timers = 0b0001 });
+    tickTimes(&interrupts, 2);
+
+    try expectEqual(.{ true, false }, .{ interrupts.wakes(), interrupts.requested() });
+}
+
+test "a flag whose source is not enabled does not wake" {
+    var interrupts = withTimer0AndMasterEnabled();
+
+    interrupts.tick(.{ .timers = 0b0010 });
+    tickTimes(&interrupts, 3);
+
+    try expectEqual(false, interrupts.wakes());
+}
+
+test "an acknowledged flag stops waking in the second cycle after" {
+    var interrupts = requesting();
+
+    interrupts.acknowledge(timer_0, 0xFFFF);
+    interrupts.tick(.{});
+    try expectEqual(true, interrupts.wakes());
+    interrupts.tick(.{});
+    try expectEqual(false, interrupts.wakes());
 }
