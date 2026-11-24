@@ -64,10 +64,22 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/prefetch_enable_2.gba", .{ .root_source_file = alyosha.path(b, "timing/prefetch_enable_2.gba") });
     roms.addAnonymousImport("alyosha/Push_no_regs.gba", .{ .root_source_file = alyosha.path(b, "thumb/Push_no_regs.gba") });
     roms.addAnonymousImport("alyosha/Pop_no_regs.gba", .{ .root_source_file = alyosha.path(b, "thumb/Pop_no_regs.gba") });
+    roms.addAnonymousImport("alyosha/BL_1.gba", .{ .root_source_file = alyosha.path(b, "irq/BL_1.gba") });
+    roms.addAnonymousImport("alyosha/BL_IRQ.gba", .{ .root_source_file = alyosha.path(b, "irq/BL_IRQ.gba") });
+    roms.addAnonymousImport("alyosha/BL_IRQ_2.gba", .{ .root_source_file = alyosha.path(b, "irq/BL_IRQ_2.gba") });
+    roms.addAnonymousImport("alyosha/BL_IRQ_3.gba", .{ .root_source_file = alyosha.path(b, "irq/BL_IRQ_3.gba") });
+    roms.addAnonymousImport("alyosha/BL_IRQ_R14.gba", .{ .root_source_file = alyosha.path(b, "irq/BL_IRQ_R14.gba") });
+    roms.addAnonymousImport("alyosha/IE.gba", .{ .root_source_file = alyosha.path(b, "irq/IE.gba") });
+    roms.addAnonymousImport("alyosha/IF.gba", .{ .root_source_file = alyosha.path(b, "irq/IF.gba") });
+    roms.addAnonymousImport("alyosha/IF_Timer.gba", .{ .root_source_file = alyosha.path(b, "irq/IF_Timer.gba") });
+    roms.addAnonymousImport("alyosha/psr.gba", .{ .root_source_file = alyosha.path(b, "psr/psr.gba") });
+    roms.addAnonymousImport("alyosha/timer_disable.gba", .{ .root_source_file = alyosha.path(b, "timer/timer_disable.gba") });
 
-    const nba = pinnedClone(b, "https://github.com/nba-emu/hw-test", "3932a0e54dbb5d94b84798d2d5e462e080b95599");
+    const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
     roms.addAnonymousImport("nba/reload.gba", .{ .root_source_file = nba.path(b, "timer/reload/reload.gba") });
+    roms.addAnonymousImport("nba/tick-before-reload.gba", .{ .root_source_file = nba.path(b, "timer/tick-before-reload/tick-before-reload.gba") });
+    roms.addAnonymousImport("nba/irq-delay.gba", .{ .root_source_file = nba.path(b, "irq/irq-delay/irq-delay.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the board; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }

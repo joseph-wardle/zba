@@ -2,6 +2,7 @@ const std = @import("std");
 const Cpu = @import("Cpu.zig");
 const CartridgeBus = @import("CartridgeBus.zig");
 const Timers = @import("Timers.zig");
+const Interrupts = @import("Interrupts.zig");
 const Board = @This();
 
 cycles: u64,
@@ -12,6 +13,7 @@ rom: []const u8,
 cartridge_bus: CartridgeBus,
 bus_latch: u32,
 timers: Timers,
+interrupts: Interrupts,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
@@ -27,6 +29,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .cartridge_bus = .powerOn(),
         .bus_latch = 0,
         .timers = .powerOn(),
+        .interrupts = .powerOn(),
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -65,12 +68,13 @@ pub fn internal(board: *Board) void {
     board.tick();
 }
 
-pub fn interruptRequested(_: *const Board) bool {
-    return false;
+pub fn interruptRequested(board: *const Board) bool {
+    return board.interrupts.requested();
 }
 
 fn tick(board: *Board) void {
-    board.timers.tick(board.cycles);
+    const timer_interrupts = board.timers.tick(board.cycles);
+    board.interrupts.tick(.{ .timers = timer_interrupts });
     board.cartridge_bus.tick();
     board.cycles += 1;
 }
@@ -205,8 +209,12 @@ const Register = enum(u10) {
     timer_2_control = 0x10A,
     timer_3_counter = 0x10C,
     timer_3_control = 0x10E,
+    interrupt_enable = 0x200,
+    interrupt_flags = 0x202,
     wait_control = 0x204,
     beside_wait_control = 0x206,
+    interrupt_master_enable = 0x208,
+    beside_interrupt_master_enable = 0x20A,
     _,
 
     fn at(aligned: u32) Register {
@@ -224,8 +232,11 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .timer_2_control => board.timers.control(2),
         .timer_3_counter => board.timers.counter(3),
         .timer_3_control => board.timers.control(3),
+        .interrupt_enable => board.interrupts.enabled(),
+        .interrupt_flags => board.interrupts.flags(),
         .wait_control => board.cartridge_bus.waitControl(),
-        .beside_wait_control => 0,
+        .interrupt_master_enable => board.interrupts.masterEnabled(),
+        .beside_wait_control, .beside_interrupt_master_enable => 0,
         else => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
@@ -240,7 +251,10 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
         .timer_2_control => board.timers.writeControl(2, value, mask),
         .timer_3_counter => board.timers.writeReload(3, value, mask),
         .timer_3_control => board.timers.writeControl(3, value, mask),
+        .interrupt_enable => board.interrupts.writeEnabled(value, mask),
+        .interrupt_flags => board.interrupts.acknowledge(value, mask),
         .wait_control => board.cartridge_bus.writeWaitControl(value, mask),
+        .interrupt_master_enable => board.interrupts.writeMasterEnabled(value, mask),
         else => {},
     }
 }
@@ -268,15 +282,6 @@ test "power-on leaves both work RAMs zeroed and no cycles counted" {
     try expectEqual(0, board.cycles);
     try std.testing.expect(std.mem.allEqual(u8, &board.on_board_ram, 0));
     try std.testing.expect(std.mem.allEqual(u8, &board.on_chip_ram, 0));
-}
-
-test "the board never requests an interrupt" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u16, 0x0400_0200, .nonsequential, 0xFFFF);
-    board.write(u16, 0x0400_0202, .nonsequential, 0xFFFF);
-    board.write(u16, 0x0400_0208, .nonsequential, 0x0001);
-
-    try expectEqual(false, board.interruptRequested());
 }
 
 test "an internal cycle takes one cycle" {
@@ -859,7 +864,7 @@ test "the unused half beside the wait-control register reads as zero and drops w
 test "unbuilt registers and the gaps between registers read as the last value on the bus and drop writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
-    for ([_]u32{ 0x0400_0000, 0x0400_0200, 0x0400_0208, 0x0400_0300, 0x0400_020C, 0x0400_03FC }) |address| {
+    for ([_]u32{ 0x0400_0000, 0x0400_0300, 0x0400_020C, 0x0400_03FC }) |address| {
         board.write(u32, address, .nonsequential, 0x1234_5678);
         board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
 
@@ -1168,4 +1173,120 @@ test "an 8-bit write reaches one byte of any timer's reload and control" {
         board.internal();
         try expectEqual(0x5634, board.read(u16, address, .nonsequential));
     }
+}
+
+const interrupt_enable_address = 0x0400_0200;
+const interrupt_flags_address = 0x0400_0202;
+const interrupt_master_enable_address = 0x0400_0208;
+const timer_0_interrupt = 0x0008;
+const timer_overflowing_every_cycle_with_interrupt = 0x00C0_FFFF;
+
+test "the interrupt enable register reads back its fourteen documented bits" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u16, interrupt_enable_address, .nonsequential, 0xFFFF);
+    try expectEqual(0x3FFF, board.read(u16, interrupt_enable_address, .nonsequential));
+    board.write(u8, interrupt_enable_address + 1, .nonsequential, 0x00);
+    try expectEqual(0x00FF, board.read(u16, interrupt_enable_address, .nonsequential));
+}
+
+test "the interrupt master enable keeps bit 0, and the unused half beside it reads as zero and drops writes" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u32, interrupt_master_enable_address, .nonsequential, 0xFFFE_FFFF);
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
+
+    try expectEqual(0x0000_0001, board.read(u32, interrupt_master_enable_address, .nonsequential));
+}
+
+test "an 8-bit write to the upper byte of the interrupt master enable leaves it as it was" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
+
+    board.write(u8, interrupt_master_enable_address + 1, .nonsequential, 0x00);
+
+    try expectEqual(1, board.read(u16, interrupt_master_enable_address, .nonsequential));
+}
+
+test "every timer's overflow sets its own interrupt flag" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    for (0..4) |number| board.write(u32, @intCast(timer_0_address + 4 * number), .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+
+    for (0..3) |_| board.internal();
+
+    try expectEqual(0x0078, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "a timer overflow sets its interrupt flag, and writing the flag as one clears it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+    for (0..3) |_| board.internal();
+    board.write(u16, timer_0_address + 2, .nonsequential, 0);
+    board.internal();
+    try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
+
+    board.write(u16, interrupt_flags_address, .nonsequential, 0);
+    try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
+    board.write(u16, interrupt_flags_address, .nonsequential, timer_0_interrupt);
+    try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "a flag acknowledged by the write in whose cycle it was raised stays clear" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+    for (0..2) |_| board.internal();
+    board.write(u16, timer_0_address + 2, .nonsequential, 0);
+
+    board.write(u16, interrupt_flags_address, .nonsequential, timer_0_interrupt);
+
+    try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "the board requests an interrupt in the third cycle after a timer overflows" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, interrupt_enable_address, .nonsequential, timer_0_interrupt);
+    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
+
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+    for (0..3) |_| board.internal();
+    for (0..2) |_| {
+        board.internal();
+        try expectEqual(false, board.interruptRequested());
+    }
+    board.internal();
+    try expectEqual(true, board.interruptRequested());
+}
+
+test "the CPU takes a timer interrupt to the vector before the seventh instruction after the one that started the timer" {
+    const add_r2_r1_0x200: u32 = 0xE281_2C02;
+    const mov_r0_8: u32 = 0xE3A0_0008;
+    const strh_r0_at_r2: u32 = 0xE1C2_00B0;
+    const mov_r0_1: u32 = 0xE3A0_0001;
+    const strh_r0_at_r2_plus_8: u32 = 0xE1C2_00B8;
+    const msr_cpsr_c_system_mode: u32 = 0xE321_F01F;
+    const mov_r3_0x00C00000: u32 = 0xE3A0_38C0;
+    const orr_r3_r3_0xFF00: u32 = 0xE383_3CFF;
+    const orr_r3_r3_0xFF: u32 = 0xE383_30FF;
+    const str_r3_at_r1: u32 = 0xE581_3000;
+    const setup = [_]u32{
+        mov_r1_0x04000000,    add_r2_r1_0x200,        mov_r0_8,        strh_r0_at_r2,     mov_r0_1,
+        strh_r0_at_r2_plus_8, msr_cpsr_c_system_mode, add_r1_r1_0x100, mov_r3_0x00C00000, orr_r3_r3_0xFF00,
+        orr_r3_r3_0xFF,       str_r3_at_r1,
+    };
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    for (setup, 0..) |opcode, index| board.store(u32, @intCast(0x0300_0000 + 4 * index), opcode);
+    for (setup.len..setup.len + 8) |index| board.store(u32, @intCast(0x0300_0000 + 4 * index), nop);
+    var cpu: Cpu = .powerOn(&board);
+    cpu.jump(&board, 0x0300_0000);
+    for (setup) |_| cpu.step(&board);
+
+    for (0..6) |_| cpu.step(&board);
+    try expectEqual(.system, cpu.registers.cpsr.mode);
+    cpu.step(&board);
+
+    const seventh_instruction = 0x0300_0000 + 4 * (setup.len + 6);
+    try expectEqual(.irq, cpu.registers.cpsr.mode);
+    try expectEqual(true, cpu.registers.cpsr.irq_disabled);
+    try expectEqual(seventh_instruction + 4, cpu.registers.read(14));
+    try expectEqual(0x0000_0018, cpu.decodedAddress());
 }

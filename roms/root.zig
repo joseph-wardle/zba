@@ -1,7 +1,6 @@
 const std = @import("std");
 const zba = @import("zba");
 
-const zeroed_bios: [16 * 1024]u8 = @splat(0);
 const emibios: *const [16 * 1024]u8 = @embedFile("emibios.bin");
 const cycle_budget = 10_000_000;
 
@@ -22,7 +21,7 @@ fn runToFinish(board: *zba.Board, finish_address: u32) !zba.Cpu {
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var board = zba.Board.powerOn(&zeroed_bios, rom);
+    var board = zba.Board.powerOn(emibios, rom);
     const cpu = try runToFinish(&board, finish_address);
     return cpu.registers.read(failed_test_register);
 }
@@ -142,6 +141,48 @@ test "alyosha Pop_no_regs" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Pop_no_regs.gba"), 0x0800_01A0, 12));
 }
 
+test "alyosha BL_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_1.gba"), 0x0800_0190, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha BL_IRQ" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ.gba"), 0x0800_02CC, 12));
+}
+
+// This ROM's first check never fails: its branch was assembled as a Thumb-2 instruction.
+test "alyosha BL_IRQ_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ_2.gba"), 0x0800_0340, 12));
+}
+
+test "alyosha BL_IRQ_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ_3.gba"), 0x0800_0308, 12));
+}
+
+test "alyosha BL_IRQ_R14" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ_R14.gba"), 0x0800_0200, 12));
+}
+
+test "alyosha IE" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/IE.gba"), 0x0800_02C0, 12));
+}
+
+test "alyosha IF" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/IF.gba"), 0x0800_03F0, 12));
+}
+
+test "alyosha IF_Timer" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/IF_Timer.gba"), 0x0800_0218, 12));
+}
+
+test "alyosha psr" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/psr.gba"), 0x0800_02D8, 12));
+}
+
+test "alyosha timer_disable" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/timer_disable.gba"), 0x0800_0200, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
@@ -155,4 +196,12 @@ test "nba timer start-stop" {
 
 test "nba timer reload" {
     try std.testing.expectEqual(.{ 7, 7 }, try testsRunAndPassed(@embedFile("nba/reload.gba"), 0x0300_0208, 0x0300_0424));
+}
+
+test "nba timer tick-before-reload" {
+    try std.testing.expectEqual(.{ 2, 2 }, try testsRunAndPassed(@embedFile("nba/tick-before-reload.gba"), 0x0300_0098, 0x0300_0284));
+}
+
+test "nba irq-delay" {
+    try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/irq-delay.gba"), 0x0300_011C, 0x0300_03E8));
 }
