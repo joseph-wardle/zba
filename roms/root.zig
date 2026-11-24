@@ -150,6 +150,7 @@ test "alyosha BL_IRQ" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ.gba"), 0x0800_02CC, 12));
 }
 
+// This ROM's first check never fails: its branch was assembled as a Thumb-2 instruction.
 test "alyosha BL_IRQ_2" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/BL_IRQ_2.gba"), 0x0800_0340, 12));
 }

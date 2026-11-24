@@ -60,7 +60,7 @@ pub fn requested(interrupts: *const Interrupts) bool {
     return interrupts.request_delay[1];
 }
 
-// NBA hw-test, "irq/irq-delay": a raise or a write is readable a cycle later and reaches the CPU two cycles after that.
+// alyosha-tas, "irq/IF" and "irq/BL_IRQ_3": a raise or a write is readable a cycle later and reaches the CPU two cycles after that.
 pub fn tick(interrupts: *Interrupts, raised: Sources) void {
     const readable = interrupts.readable;
     const pending = @backingInt(readable.enabled) & @backingInt(readable.flags) != 0;
@@ -114,7 +114,7 @@ test "each source has the bit GBATEK gives it" {
     try expectEqual(0x2000, @backingInt(Sources{ .game_pak = true }));
 }
 
-// NBA hw-test, "irq/irq-delay"; alyosha-tas, "irq/BL_IRQ".
+// alyosha-tas, "irq/IF" and "irq/BL_IRQ_3".
 test "a raised flag is readable in the next cycle and requested two cycles after that" {
     var interrupts = withTimer0AndMasterEnabled();
 
@@ -155,7 +155,6 @@ test "an enabled flag requests nothing while the master enable is clear" {
     try expectEqual(.{ timer_0, false }, .{ interrupts.flags(), interrupts.requested() });
 }
 
-// alyosha-tas, "irq/IE".
 test "a written enable register reads back in the next cycle, its two unused bits as zero" {
     var interrupts: Interrupts = .powerOn();
 
@@ -214,6 +213,31 @@ test "a cleared master enable withdraws the request in the third cycle after" {
     try expectEqual(true, interrupts.requested());
     interrupts.tick(.{});
     try expectEqual(false, interrupts.requested());
+}
+
+// alyosha-tas, "irq/IE".
+test "a cleared enable withdraws the request in the third cycle after" {
+    var interrupts = requesting();
+
+    interrupts.writeEnabled(0, 0xFFFF);
+    tickTimes(&interrupts, 2);
+    try expectEqual(true, interrupts.requested());
+    interrupts.tick(.{});
+    try expectEqual(false, interrupts.requested());
+}
+
+test "every source is requested through its own enable bit" {
+    for (0..14) |bit| {
+        const source = @as(u16, 1) << @intCast(bit);
+        var interrupts: Interrupts = .powerOn();
+        interrupts.writeEnabled(source, 0xFFFF);
+        interrupts.writeMasterEnabled(1, 0xFFFF);
+
+        interrupts.tick(@fromBackingInt(source));
+        tickTimes(&interrupts, 3);
+
+        try expectEqual(.{ source, true }, .{ interrupts.flags(), interrupts.requested() });
+    }
 }
 
 test "the master enable keeps bit 0 of its low lane and nothing else" {
@@ -285,7 +309,7 @@ test "a flag raised in the tick after its acknowledge is set again" {
     try expectEqual(.{ timer_0, true }, .{ interrupts.flags(), interrupts.requested() });
 }
 
-test "a flag acknowledged and raised again one cycle later is requested without a break" {
+test "a flag acknowledged and raised again one cycle later drops its request for two cycles" {
     var interrupts = requesting();
 
     interrupts.acknowledge(timer_0, 0xFFFF);

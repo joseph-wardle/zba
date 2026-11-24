@@ -478,16 +478,17 @@ test "a timer overflowing with its interrupt disabled requests none" {
     try expectEqual(0b0000, timers.tick(unaligned_cycle));
 }
 
-test "each timer requests its interrupt on its own bit" {
-    var timers: Timers = .powerOn();
-    for (0..4) |number| timers.writeReload(@intCast(number), 0xFFFF, 0xFFFF);
-    timers.writeControl(0, enabled, 0xFFFF);
-    timers.writeControl(1, enabled | interrupt_enabled, 0xFFFF);
-    timers.writeControl(2, enabled, 0xFFFF);
-    timers.writeControl(3, enabled | interrupt_enabled, 0xFFFF);
-    tickTimes(&timers, 2);
+test "only the timer whose interrupt is enabled requests one, on its own bit" {
+    for (0..4) |requesting| {
+        var timers: Timers = .powerOn();
+        for (0..4) |number| {
+            timers.writeReload(@intCast(number), 0xFFFF, 0xFFFF);
+            timers.writeControl(@intCast(number), if (number == requesting) enabled | interrupt_enabled else enabled, 0xFFFF);
+        }
+        tickTimes(&timers, 2);
 
-    try expectEqual(0b1010, timers.tick(unaligned_cycle));
+        try expectEqual(@as(u4, 1) << @intCast(requesting), timers.tick(unaligned_cycle));
+    }
 }
 
 test "a cascade timer requests its interrupt in the cycle the timer below overflows it" {
@@ -500,6 +501,17 @@ test "a cascade timer requests its interrupt in the cycle the timer below overfl
 
     try expectEqual(0b0000, timers.tick(unaligned_cycle));
     try expectEqual(0b0010, timers.tick(unaligned_cycle));
+}
+
+test "a cascade timer that counts without overflowing requests no interrupt" {
+    var timers: Timers = .powerOn();
+    timers.writeReload(0, 0xFFFF, 0xFFFF);
+    timers.writeControl(0, enabled, 0xFFFF);
+    timers.writeControl(1, enabled | cascade | interrupt_enabled, 0xFFFF);
+    tickTimes(&timers, 2);
+
+    try expectEqual(0b0000, timers.tick(unaligned_cycle));
+    try expectEqual(1, timers.counter(1));
 }
 
 test "an interrupt enable bit is obeyed from the second cycle after its write" {

@@ -1179,7 +1179,7 @@ const interrupt_enable_address = 0x0400_0200;
 const interrupt_flags_address = 0x0400_0202;
 const interrupt_master_enable_address = 0x0400_0208;
 const timer_0_interrupt = 0x0008;
-const timer_0_overflowing_every_cycle_with_interrupt = 0x00C0_FFFF;
+const timer_overflowing_every_cycle_with_interrupt = 0x00C0_FFFF;
 
 test "the interrupt enable register reads back its fourteen documented bits" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
@@ -1193,15 +1193,33 @@ test "the interrupt enable register reads back its fourteen documented bits" {
 test "the interrupt master enable keeps bit 0, and the unused half beside it reads as zero and drops writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
-    board.write(u32, interrupt_master_enable_address, .nonsequential, 0xFFFF_FFFF);
+    board.write(u32, interrupt_master_enable_address, .nonsequential, 0xFFFE_FFFF);
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
 
     try expectEqual(0x0000_0001, board.read(u32, interrupt_master_enable_address, .nonsequential));
 }
 
+test "an 8-bit write to the upper byte of the interrupt master enable leaves it as it was" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
+
+    board.write(u8, interrupt_master_enable_address + 1, .nonsequential, 0x00);
+
+    try expectEqual(1, board.read(u16, interrupt_master_enable_address, .nonsequential));
+}
+
+test "every timer's overflow sets its own interrupt flag" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    for (0..4) |number| board.write(u32, @intCast(timer_0_address + 4 * number), .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+
+    for (0..3) |_| board.internal();
+
+    try expectEqual(0x0078, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
 test "a timer overflow sets its interrupt flag, and writing the flag as one clears it" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u32, timer_0_address, .nonsequential, timer_0_overflowing_every_cycle_with_interrupt);
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
     for (0..3) |_| board.internal();
     board.write(u16, timer_0_address + 2, .nonsequential, 0);
     board.internal();
@@ -1215,7 +1233,7 @@ test "a timer overflow sets its interrupt flag, and writing the flag as one clea
 
 test "a flag acknowledged by the write in whose cycle it was raised stays clear" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u32, timer_0_address, .nonsequential, timer_0_overflowing_every_cycle_with_interrupt);
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
     for (0..2) |_| board.internal();
     board.write(u16, timer_0_address + 2, .nonsequential, 0);
 
@@ -1229,7 +1247,7 @@ test "the board requests an interrupt in the third cycle after a timer overflows
     board.write(u16, interrupt_enable_address, .nonsequential, timer_0_interrupt);
     board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
 
-    board.write(u32, timer_0_address, .nonsequential, timer_0_overflowing_every_cycle_with_interrupt);
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
     for (0..3) |_| board.internal();
     for (0..2) |_| {
         board.internal();
