@@ -70,7 +70,7 @@ pub fn interruptRequested(_: *const Board) bool {
 }
 
 fn tick(board: *Board) void {
-    board.timers.tick(board.cycles);
+    _ = board.timers.tick(board.cycles);
     board.cartridge_bus.tick();
     board.cycles += 1;
 }
