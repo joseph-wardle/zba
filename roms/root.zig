@@ -289,7 +289,6 @@ test "nba bus 128kb-boundary" {
     try std.testing.expectEqual(.{ 18, 18 }, try testsRunAndPassed(@embedFile("nba/128kb-boundary.gba"), 0x0300_0210, 0x0300_03DC));
 }
 
-// The first and second checks read OAM, which is not built; the counters do not say which check failed.
 test "nba dma burst-into-tears" {
-    try std.testing.expectEqual(.{ 3, 1 }, try testsRunAndPassed(@embedFile("nba/burst-into-tears.gba"), 0x0300_00A4, 0x0300_0234));
+    try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/burst-into-tears.gba"), 0x0300_00A4, 0x0300_0234));
 }
