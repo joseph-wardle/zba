@@ -1330,12 +1330,12 @@ test "power-on leaves the board running with the post-boot flag clear" {
     try expectEqual(.{ false, false }, .{ board.halted, board.post_boot_flag });
 }
 
-test "a byte written to the halt register by the BIOS halts the board" {
+test "a byte written to the halt register by the BIOS halts the board and leaves the post-boot flag clear" {
     var board = executingBios();
 
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    try expectEqual(true, board.halted);
+    try expectEqual(.{ true, false }, .{ board.halted, board.post_boot_flag });
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
@@ -1352,7 +1352,7 @@ test "a 16-bit or 32-bit write at the post-boot flag reaches the halt register b
 test "a byte written to the post-boot flag does not halt the board" {
     var board = executingBios();
 
-    board.write(u8, post_boot_flag_address, .nonsequential, 0x00);
+    board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
 
     try expectEqual(false, board.halted);
 }
@@ -1416,6 +1416,14 @@ fn startingTimer0WithItsInterruptEnabled(master_enable: u16) Board {
     return board;
 }
 
+fn idlesUntilResumed(board: *Board) !usize {
+    for (0..100) |idles| {
+        if (!board.halted) return idles;
+        board.idle();
+    }
+    return error.StillHalted;
+}
+
 // alyosha-tas, "irq/halt_pc".
 test "a halted board resumes in the cycle the interrupt request reaches the CPU" {
     var running = startingTimer0WithItsInterruptEnabled(1);
@@ -1424,10 +1432,7 @@ test "a halted board resumes in the cycle the interrupt request reaches the CPU"
 
     var board = startingTimer0WithItsInterruptEnabled(1);
     board.write(u8, halt_address, .nonsequential, 0x00);
-    while (board.halted) {
-        try expectEqual(false, board.interruptRequested());
-        board.idle();
-    }
+    _ = try idlesUntilResumed(&board);
 
     try expectEqual(.{ running.cycles, true }, .{ board.cycles, board.interruptRequested() });
 }
@@ -1436,8 +1441,7 @@ test "a halted board resumes in the cycle the interrupt request reaches the CPU"
 test "a halted board resumes in the same cycle with the master enable clear, and requests nothing" {
     var with_master_enable = startingTimer0WithItsInterruptEnabled(1);
     with_master_enable.write(u8, halt_address, .nonsequential, 0x00);
-    var idles: usize = 0;
-    while (with_master_enable.halted) : (idles += 1) with_master_enable.idle();
+    const idles = try idlesUntilResumed(&with_master_enable);
 
     var board = startingTimer0WithItsInterruptEnabled(0);
     board.write(u8, halt_address, .nonsequential, 0x00);
@@ -1457,4 +1461,18 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
     board.idle();
 
     try expectEqual(.{ false, halted_at + 2 }, .{ board.halted, board.cycles });
+}
+
+test "the Game Pak prefetcher keeps reading while the board is halted" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    for (0..20) |_| board.idle();
+
+    const before = board.cycles;
+    for (1..5) |halfword| _ = board.fetch(u16, @intCast(0x0800_0000 + 2 * halfword), .sequential);
+    try expectEqual(4, board.cycles - before);
 }

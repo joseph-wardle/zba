@@ -15,7 +15,7 @@ fn runToFinish(machine: *zba.Machine, finish_address: u32) !void {
     machine.board.post_boot_flag = true;
 
     while (machine.board.cycles < cycle_budget) {
-        if (!machine.board.halted and cpu.decodedAddress() == finish_address) return;
+        if (cpu.decodedAddress() == finish_address) return;
         machine.step();
     }
     return error.DidNotFinish;
@@ -176,6 +176,22 @@ test "alyosha IF_Timer" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/IF_Timer.gba"), 0x0800_0218, 12));
 }
 
+test "alyosha halt_pc" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc.gba"), 0x0800_01EC, 12));
+}
+
+test "alyosha halt_pc_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_2.gba"), 0x0800_01EC, 12));
+}
+
+test "alyosha halt_pc_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_3.gba"), 0x0800_01EC, 12));
+}
+
+test "alyosha halt_pc_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_4.gba"), 0x0800_01EC, 12));
+}
+
 test "alyosha psr" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/psr.gba"), 0x0800_02D8, 12));
 }
@@ -205,4 +221,9 @@ test "nba timer tick-before-reload" {
 
 test "nba irq-delay" {
     try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/irq-delay.gba"), 0x0300_011C, 0x0300_03E8));
+}
+
+// The fourth check halts through a DMA, which is not built.
+test "nba haltcnt" {
+    try std.testing.expectEqual(.{ 6, 5 }, try testsRunAndPassed(@embedFile("nba/haltcnt.gba"), 0x0300_02EC, 0x0300_04EC));
 }

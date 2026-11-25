@@ -72,6 +72,10 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/IE.gba", .{ .root_source_file = alyosha.path(b, "irq/IE.gba") });
     roms.addAnonymousImport("alyosha/IF.gba", .{ .root_source_file = alyosha.path(b, "irq/IF.gba") });
     roms.addAnonymousImport("alyosha/IF_Timer.gba", .{ .root_source_file = alyosha.path(b, "irq/IF_Timer.gba") });
+    roms.addAnonymousImport("alyosha/halt_pc.gba", .{ .root_source_file = alyosha.path(b, "irq/halt_pc.gba") });
+    roms.addAnonymousImport("alyosha/halt_pc_2.gba", .{ .root_source_file = alyosha.path(b, "irq/halt_pc_2.gba") });
+    roms.addAnonymousImport("alyosha/halt_pc_3.gba", .{ .root_source_file = alyosha.path(b, "irq/halt_pc_3.gba") });
+    roms.addAnonymousImport("alyosha/halt_pc_4.gba", .{ .root_source_file = alyosha.path(b, "irq/halt_pc_4.gba") });
     roms.addAnonymousImport("alyosha/psr.gba", .{ .root_source_file = alyosha.path(b, "psr/psr.gba") });
     roms.addAnonymousImport("alyosha/timer_disable.gba", .{ .root_source_file = alyosha.path(b, "timer/timer_disable.gba") });
 
@@ -80,6 +84,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("nba/reload.gba", .{ .root_source_file = nba.path(b, "timer/reload/reload.gba") });
     roms.addAnonymousImport("nba/tick-before-reload.gba", .{ .root_source_file = nba.path(b, "timer/tick-before-reload/tick-before-reload.gba") });
     roms.addAnonymousImport("nba/irq-delay.gba", .{ .root_source_file = nba.path(b, "irq/irq-delay/irq-delay.gba") });
+    roms.addAnonymousImport("nba/haltcnt.gba", .{ .root_source_file = nba.path(b, "haltcnt/haltcnt.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the board; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }

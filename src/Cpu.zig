@@ -430,6 +430,33 @@ test "an interrupt requested while an instruction disables IRQs is still taken a
     try expectEqual(0x0000_0093, @backingInt(cpu.registers.readSpsr()));
 }
 
+test "an interrupt requested by an instruction's last cycle is taken after it" {
+    var cpu = poweredOnWithIrqsEnabled();
+    cpu.decoded = b_0x20_from_0;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 3 };
+    cpu.step(&bus);
+    try expectEqual(3, bus.recorded().len);
+    cpu.step(&bus);
+
+    try expectEqual(.irq, cpu.registers.cpsr.mode);
+    try expectEqual(0x24, cpu.registers.read(14));
+}
+
+test "an interrupt request withdrawn before the first interruptible instruction is not taken" {
+    var power_on_bus: RecordingBus = .{};
+    var cpu: Cpu = .powerOn(&power_on_bus);
+    cpu.decoded = msr_cpsr_ctl_0x13;
+
+    var bus: RecordingBus = .{ .interrupt_requested_from_cycle = 0 };
+    cpu.step(&bus);
+    bus.interrupt_requested_from_cycle = null;
+    cpu.step(&bus);
+    cpu.step(&bus);
+
+    try expectEqual(.supervisor, cpu.registers.cpsr.mode);
+}
+
 test "a pending interrupt is taken at the target of a pipeline refill made with IRQs enabled" {
     var power_on_bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&power_on_bus);
