@@ -3,6 +3,7 @@ const Cpu = @import("Cpu.zig");
 const CartridgeBus = @import("CartridgeBus.zig");
 const Timers = @import("Timers.zig");
 const Interrupts = @import("Interrupts.zig");
+const Dma = @import("Dma.zig");
 const Board = @This();
 
 cycles: u64,
@@ -12,8 +13,11 @@ bios_latch: u32,
 rom: []const u8,
 cartridge_bus: CartridgeBus,
 bus_latch: u32,
+on_chip_ram_latch: u32,
+locked: bool,
 timers: Timers,
 interrupts: Interrupts,
+dma: Dma,
 post_boot_flag: bool,
 halted: bool,
 on_board_ram: [256 * 1024]u8,
@@ -30,8 +34,11 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .rom = rom,
         .cartridge_bus = .powerOn(),
         .bus_latch = 0,
+        .on_chip_ram_latch = 0,
+        .locked = false,
         .timers = .powerOn(),
         .interrupts = .powerOn(),
+        .dma = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
         .on_board_ram = @splat(0),
@@ -50,26 +57,24 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
 
 fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
     board.timeAccess(kind, Data, address, access);
-    const aligned = alignedFor(Data, address);
-    const data = board.load(Data, aligned);
-    if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
-    board.bus_latch = board.busAfterRead(Data, aligned, data);
-    return data;
+    return board.completeRead(Data, alignedFor(Data, address));
 }
 
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
-    const aligned = alignedFor(Data, address);
-    board.store(Data, aligned, value);
-    board.bus_latch = onEveryLane(Data, value);
+    board.completeWrite(Data, alignedFor(Data, address), value);
 }
 
-pub fn lock(_: *Board) void {}
+pub fn lock(board: *Board) void {
+    board.locked = true;
+}
 
-pub fn unlock(_: *Board) void {}
+pub fn unlock(board: *Board) void {
+    board.locked = false;
+}
 
 pub fn internal(board: *Board) void {
-    board.tick();
+    board.freeCycle();
 }
 
 pub fn interruptRequested(board: *const Board) bool {
@@ -78,16 +83,41 @@ pub fn interruptRequested(board: *const Board) bool {
 
 pub fn idle(board: *Board) void {
     std.debug.assert(board.halted);
-    board.tick();
+    board.freeCycle();
     if (board.interrupts.wakes()) {
-        board.tick();
+        board.freeCycle();
         board.halted = false;
+    }
+}
+
+fn freeCycle(board: *Board) void {
+    if (board.dma.holdsBus()) board.transferCycle() else board.tick();
+}
+
+fn transferCycle(board: *Board) void {
+    if (board.dma.beginCycle()) |access| {
+        board.dma.accessTakes(switch (access.width) {
+            .halfword => board.beginAccess(.data, u16, access.address, access.access),
+            .word => board.beginAccess(.data, u32, access.address, access.access),
+        });
+    }
+    board.tick();
+    switch (board.dma.endCycle()) {
+        .nothing => {},
+        .read => |unit| board.dma.keep(switch (unit.width) {
+            .halfword => board.completeRead(u16, unit.address),
+            .word => board.completeRead(u32, unit.address),
+        }),
+        .wrote => |unit| switch (unit.width) {
+            .halfword => board.completeWrite(u16, unit.address, @truncate(unit.data)),
+            .word => board.completeWrite(u32, unit.address, unit.data),
+        },
     }
 }
 
 fn tick(board: *Board) void {
     const timer_interrupts = board.timers.tick(board.cycles);
-    board.interrupts.tick(.{ .timers = timer_interrupts });
+    board.interrupts.tick(.{ .timers = timer_interrupts, .dma = board.dma.tick() });
     board.cartridge_bus.tick();
     board.cycles += 1;
 }
@@ -126,15 +156,36 @@ const Region = enum {
 
 const rom_range_size = 32 * 1024 * 1024;
 
-// GBATEK, "GBA Memory Map".
 fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) void {
-    const cycles: u32 = switch (Region.of(address)) {
+    while (board.dma.holdsBus() and !board.locked) board.freeCycle();
+    const cycles = board.beginAccess(kind, Data, address, access);
+    for (0..cycles) |_| board.tick();
+}
+
+// GBATEK, "GBA Memory Map".
+fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) u8 {
+    const cycles: u8 = switch (Region.of(address)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
-        .rom, .save_memory => board.cartridge_bus.begin(kind, Data, address, access),
+        .rom, .save_memory => return board.cartridge_bus.begin(kind, Data, address, access),
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
     };
-    for (0..cycles) |_| board.tick();
+    board.cartridge_bus.keepDataBurst(cycles);
+    return cycles;
+}
+
+fn completeRead(board: *Board, comptime Data: type, aligned: u32) Data {
+    const data = if (Region.of(aligned) == .rom) board.romData(Data, board.cartridge_bus.answeredFrom(Data)) else board.load(Data, aligned);
+    if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
+    if (Region.of(aligned) == .on_chip_ram) board.on_chip_ram_latch = withLanesRead(board.on_chip_ram_latch, Data, aligned, data);
+    board.bus_latch = board.busAfterRead(Data, aligned, data);
+    return data;
+}
+
+fn completeWrite(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
+    board.store(Data, aligned, value);
+    board.bus_latch = onEveryLane(Data, value);
+    if (Region.of(aligned) == .on_chip_ram) board.on_chip_ram_latch = board.bus_latch;
 }
 
 pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
@@ -149,11 +200,7 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
             else => comptime unreachable,
         },
         .bios => @truncate(board.biosOutput(aligned) >> laneShift(aligned)),
-        .rom => {
-            var bytes: [@sizeOf(Data)]u8 = undefined;
-            for (&bytes, aligned % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
-            return std.mem.readInt(Data, &bytes, .little);
-        },
+        .rom => board.romData(Data, aligned),
         .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
@@ -165,23 +212,33 @@ fn biosOutput(board: *const Board, aligned: u32) u32 {
 }
 
 // GBATEK, "GBA Unpredictable Things", reading from GamePak ROM when no cartridge is inserted.
+fn romData(board: *const Board, comptime Data: type, address: u32) Data {
+    var bytes: [@sizeOf(Data)]u8 = undefined;
+    for (&bytes, address % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
+    return std.mem.readInt(Data, &bytes, .little);
+}
+
 fn romByte(board: *const Board, offset: usize) u8 {
     if (offset < board.rom.len) return board.rom[offset];
     const address_lines: u16 = @truncate(offset / 2);
     return @truncate(address_lines >> @intCast(8 * (offset & 1)));
 }
 
-// GBATEK, "GBA Unpredictable Things", reading from unused memory.
+// GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
-        .on_board_ram, .rom => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
-        .on_chip_ram, .io => {
-            const read_lanes = @as(u32, std.math.maxInt(Data)) << laneShift(aligned);
-            return (board.bus_latch & ~read_lanes) | (@as(u32, data) << laneShift(aligned));
-        },
+        .on_board_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .rom => if (Data == u32) data else onEveryLane(u16, board.romData(u16, alignedFor(u16, board.cartridge_bus.answeredFrom(Data)))),
+        .on_chip_ram => board.on_chip_ram_latch,
+        .io => withLanesRead(board.bus_latch, Data, aligned, data),
         .bios => board.biosOutput(aligned),
         .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => board.bus_latch,
     };
+}
+
+fn withLanesRead(latch: u32, comptime Data: type, aligned: u32, data: Data) u32 {
+    const read_lanes = @as(u32, std.math.maxInt(Data)) << laneShift(aligned);
+    return (latch & ~read_lanes) | (@as(u32, data) << laneShift(aligned));
 }
 
 fn laneShift(aligned: u32) u5 {
@@ -214,6 +271,30 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
+    dma_0_source_low = 0xB0,
+    dma_0_source_high = 0xB2,
+    dma_0_destination_low = 0xB4,
+    dma_0_destination_high = 0xB6,
+    dma_0_count = 0xB8,
+    dma_0_control = 0xBA,
+    dma_1_source_low = 0xBC,
+    dma_1_source_high = 0xBE,
+    dma_1_destination_low = 0xC0,
+    dma_1_destination_high = 0xC2,
+    dma_1_count = 0xC4,
+    dma_1_control = 0xC6,
+    dma_2_source_low = 0xC8,
+    dma_2_source_high = 0xCA,
+    dma_2_destination_low = 0xCC,
+    dma_2_destination_high = 0xCE,
+    dma_2_count = 0xD0,
+    dma_2_control = 0xD2,
+    dma_3_source_low = 0xD4,
+    dma_3_source_high = 0xD6,
+    dma_3_destination_low = 0xD8,
+    dma_3_destination_high = 0xDA,
+    dma_3_count = 0xDC,
+    dma_3_control = 0xDE,
     timer_0_counter = 0x100,
     timer_0_control = 0x102,
     timer_1_counter = 0x104,
@@ -239,6 +320,10 @@ const Register = enum(u10) {
 
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
+        .dma_0_control => board.dma.control(0),
+        .dma_1_control => board.dma.control(1),
+        .dma_2_control => board.dma.control(2),
+        .dma_3_control => board.dma.control(3),
         .timer_0_counter => board.timers.counter(0),
         .timer_0_control => board.timers.control(0),
         .timer_1_counter => board.timers.counter(1),
@@ -253,12 +338,37 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .interrupt_master_enable => board.interrupts.masterEnabled(),
         .post_boot_flag_and_halt => @intFromBool(board.post_boot_flag),
         .beside_wait_control, .beside_interrupt_master_enable, .beside_post_boot_flag_and_halt => 0,
+        .dma_0_count, .dma_1_count, .dma_2_count, .dma_3_count => 0,
         else => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
 
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
+        .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
+        .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
+        .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
+        .dma_0_destination_high => board.dma.writeDestination(0, .high, value, mask),
+        .dma_0_count => board.dma.writeCount(0, value, mask),
+        .dma_0_control => board.dma.writeControl(0, value, mask),
+        .dma_1_source_low => board.dma.writeSource(1, .low, value, mask),
+        .dma_1_source_high => board.dma.writeSource(1, .high, value, mask),
+        .dma_1_destination_low => board.dma.writeDestination(1, .low, value, mask),
+        .dma_1_destination_high => board.dma.writeDestination(1, .high, value, mask),
+        .dma_1_count => board.dma.writeCount(1, value, mask),
+        .dma_1_control => board.dma.writeControl(1, value, mask),
+        .dma_2_source_low => board.dma.writeSource(2, .low, value, mask),
+        .dma_2_source_high => board.dma.writeSource(2, .high, value, mask),
+        .dma_2_destination_low => board.dma.writeDestination(2, .low, value, mask),
+        .dma_2_destination_high => board.dma.writeDestination(2, .high, value, mask),
+        .dma_2_count => board.dma.writeCount(2, value, mask),
+        .dma_2_control => board.dma.writeControl(2, value, mask),
+        .dma_3_source_low => board.dma.writeSource(3, .low, value, mask),
+        .dma_3_source_high => board.dma.writeSource(3, .high, value, mask),
+        .dma_3_destination_low => board.dma.writeDestination(3, .low, value, mask),
+        .dma_3_destination_high => board.dma.writeDestination(3, .high, value, mask),
+        .dma_3_count => board.dma.writeCount(3, value, mask),
+        .dma_3_control => board.dma.writeControl(3, value, mask),
         .timer_0_counter => board.timers.writeReload(0, value, mask),
         .timer_0_control => board.timers.writeControl(0, value, mask),
         .timer_1_counter => board.timers.writeReload(1, value, mask),
@@ -494,7 +604,7 @@ test "a sequential ROM access takes three, five or nine cycles by range" {
 
     _ = board.read(u16, 0x0800_0002, .sequential);
     try expectEqual(3, board.cycles - after_first);
-    _ = board.read(u8, 0x0BFF_FFFF, .sequential);
+    _ = board.read(u8, 0x0A00_0000, .sequential);
     try expectEqual(8, board.cycles - after_first);
     board.write(u16, 0x0DFF_FFFE, .sequential, 0);
     try expectEqual(17, board.cycles - after_first);
@@ -532,17 +642,38 @@ test "an internal cycle ends a cartridge burst" {
     try expectEqual(5, board.cycles - before);
 }
 
-test "an access to any other region ends a cartridge burst" {
-    for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x0E00_0000, 0x1000_0000 }) |elsewhere| {
+// NBA hw-test, bus/128kb-boundary.
+test "a data burst lasts through an access outside the cartridge, of any length" {
+    for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x1000_0000 }) |elsewhere| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
         _ = board.read(u16, 0x0800_0000, .nonsequential);
-        _ = board.read(u16, elsewhere, .nonsequential);
+        board.write(u32, elsewhere, .nonsequential, 0);
 
-        try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+        try expectEqual(3, cyclesOf(&board, u16, 0x0800_0002, .sequential));
     }
 }
 
-test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
+test "a save memory access ends a cartridge burst" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    _ = board.read(u8, 0x0E00_0000, .nonsequential);
+
+    try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+}
+
+// NBA hw-test, dma/burst-into-tears.
+test "a sequential ROM read returns the data where the burst has reached, not at the address asked" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+
+    try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
+    try expectEqual(0x2222, board.read(u16, 0x0800_0000, .sequential));
+    board.write(u16, 0x0300_0000, .nonsequential, 0);
+    try expectEqual(0x3333, board.read(u16, 0x0800_0000, .sequential));
+    try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
+}
+
+test "the ROM access after one that ends at a 128 KB block is timed as nonsequential" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     _ = board.read(u16, 0x0800_FFFE, .nonsequential);
     try expectEqual(3, cyclesOf(&board, u16, 0x0801_0000, .sequential));
@@ -555,8 +686,10 @@ test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
     try expectEqual(8, board.cycles - before);
     _ = board.read(u32, 0x0802_0004, .sequential);
     try expectEqual(14, board.cycles - before);
+    _ = board.read(u32, 0x0803_FFFC, .sequential);
+    try expectEqual(20, board.cycles - before);
     _ = board.read(u32, 0x0804_0000, .sequential);
-    try expectEqual(22, board.cycles - before);
+    try expectEqual(28, board.cycles - before);
 }
 
 test "the CPU runs a program in ROM, and its fetch after an internal cycle is timed as nonsequential" {
@@ -625,6 +758,17 @@ test "a write puts its value on every byte lane of the bus" {
     try expectEqual(0x3322_3322, board.read(u32, 0x1000_0000, .nonsequential));
     board.write(u32, 0x1000_0000, .nonsequential, 0x8877_6655);
     try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    board.write(u16, 0x0800_0000, .nonsequential, 0x5544);
+    try expectEqual(0x5544_5544, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "a 16-bit read that continues a ROM burst leaves on the bus the halfword the burst had reached" {
+    const rom = imageHolding(8, &.{0x2222_1111});
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+
+    try expectEqual(0x2222, board.read(u16, 0x0800_0000, .sequential));
+    try expectEqual(0x2222_2222, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
 test "a 16-bit read from on-board RAM or ROM leaves the halfword on both halves of the bus" {
@@ -657,22 +801,33 @@ test "a 32-bit read from on-board RAM or ROM leaves the whole word on the bus" {
     try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
-test "a read from on-chip RAM replaces only the byte lanes it reads" {
+// alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus.
+test "a read from on-chip RAM puts on the bus what on-chip RAM last drove, with the byte lanes it reads replaced" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u32, 0x0300_0000, 0x4433_2211);
     board.store(u32, 0x0300_0004, 0x8877_6655);
 
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
     _ = board.read(u16, 0x0300_0002, .nonsequential);
-    try expectEqual(0x4433_AAAA, board.read(u32, 0x1000_0000, .nonsequential));
+    try expectEqual(0x4433_0000, board.read(u32, 0x1000_0000, .nonsequential));
     _ = board.read(u16, 0x0300_0004, .sequential);
     try expectEqual(0x4433_6655, board.read(u32, 0x1000_0000, .nonsequential));
-    _ = board.read(u16, 0x0300_0006, .sequential);
-    try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
     _ = board.read(u8, 0x0300_0001, .nonsequential);
-    try expectEqual(0x8877_2255, board.read(u32, 0x1000_0000, .nonsequential));
-    _ = board.read(u32, 0x0300_0000, .nonsequential);
-    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
+    try expectEqual(0x4433_2255, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u32, 0x0300_0004, .nonsequential);
+    try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "a write to on-chip RAM replaces what on-chip RAM last drove on every byte lane" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
+
+    board.write(u8, 0x0300_0005, .nonsequential, 0x77);
+    board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
+    _ = board.read(u8, 0x0300_0000, .nonsequential);
+
+    try expectEqual(0x7777_7711, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
 test "palette RAM and video RAM take one cycle per 16-bit bus access" {
@@ -1523,4 +1678,279 @@ test "the Game Pak prefetcher reads no faster while the board is halted" {
     const before = board.cycles;
     for (1..5) |halfword| _ = board.fetch(u16, @intCast(0x0800_0000 + 2 * halfword), .sequential);
     try expectEqual(5, board.cycles - before);
+}
+
+const dma_0_address = 0x0400_00B0;
+const dma_enabled = 0x8000;
+const dma_interrupt = 0x4000;
+const dma_words = 0x0400;
+const dma_0_interrupt = 0x0100;
+
+fn startTransfer(board: *Board, channel: usize, source: u32, destination: u32, count: u16, control: u16) void {
+    const address: u32 = @intCast(dma_0_address + 12 * channel);
+    board.write(u32, address, .nonsequential, source);
+    board.write(u32, address + 4, .nonsequential, destination);
+    board.write(u32, address + 8, .nonsequential, @as(u32, dma_enabled | control) << 16 | count);
+}
+
+test "each DMA channel's control register reads back, its count reads as zero and its addresses read as the last value on the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    for ([_]u32{ 0x77E0_0000, 0x77E0_0000, 0x77E0_0000, 0x7FE0_0000 }, 0..) |count_and_control, channel| {
+        const address: u32 = @intCast(dma_0_address + 12 * channel);
+        board.write(u32, address, .nonsequential, 0x1234_5678);
+        board.write(u32, address + 4, .nonsequential, 0x1234_5678);
+        board.write(u32, address + 8, .nonsequential, 0x7FFF_FFFF);
+        board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
+
+        try expectEqual(0x4433_2211, board.read(u32, address, .nonsequential));
+        try expectEqual(0x4433_2211, board.read(u32, address + 4, .nonsequential));
+        try expectEqual(count_and_control, board.read(u32, address + 8, .nonsequential));
+    }
+}
+
+test "each DMA channel's control register reads back its own value" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    const controls = [_]u16{ 0x0020, 0x0040, 0x0080, 0x0100 };
+
+    for (controls, 0..) |control, channel| board.write(u16, @intCast(dma_0_address + 12 * channel + 10), .nonsequential, control);
+
+    for (controls, 0..) |control, channel| {
+        try expectEqual(control, board.read(u16, @intCast(dma_0_address + 12 * channel + 10), .nonsequential));
+    }
+}
+
+test "each DMA channel moves its count of units from its source to its destination" {
+    for (0..4) |channel| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        const words = [_]u32{ 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555 };
+        for (words, 0..) |word, index| board.store(u32, @intCast(0x0201_0040 + 4 * index), word);
+
+        startTransfer(&board, channel, 0x0201_0040, 0x0300_0100, @intCast(channel + 1), dma_words);
+        for (0..100) |_| board.internal();
+
+        for (words, 0..) |word, index| {
+            const moved: u32 = if (index <= channel) word else 0;
+            try expectEqual(moved, board.load(u32, @intCast(0x0300_0100 + 4 * index)));
+        }
+    }
+}
+
+test "an 8-bit write to the upper byte of a DMA control register starts its transfer" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u16, 0x0300_0000, 0x1234);
+    board.write(u32, dma_0_address, .nonsequential, 0x0300_0000);
+    board.write(u32, dma_0_address + 4, .nonsequential, 0x0300_0100);
+    board.write(u16, dma_0_address + 8, .nonsequential, 1);
+
+    board.write(u8, dma_0_address + 11, .nonsequential, dma_enabled >> 8);
+    for (0..6) |_| board.internal();
+
+    try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+}
+
+test "each DMA channel takes its addresses, count and control whole when they are written a byte at a time" {
+    const destination_fixed = 0x0040;
+    const registers = [_]u32{ 0x0201_1140, 0x0202_0504, @as(u32, dma_enabled | destination_fixed) << 16 | 0x0201 };
+
+    for (0..4) |channel| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        board.store(u16, 0x0201_1140 + 2 * 0x0200, 0x1234);
+
+        for (registers, 0..) |register, index| {
+            for (0..4) |lane| {
+                const address: u32 = @intCast(dma_0_address + 12 * channel + 4 * index + lane);
+                board.write(u8, address, .nonsequential, @truncate(register >> @intCast(8 * lane)));
+            }
+        }
+        board.internal();
+        board.internal();
+
+        try expectEqual(1 + 0x0201 * (3 + 3) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+        try expectEqual(0x1234, board.load(u16, 0x0202_0504));
+    }
+}
+
+// NBA hw-test, dma/start-delay.
+test "the CPU's first access to begin later than two cycles after an enabling write waits for the transfer, an idle cycle on each side of it" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, 0x0200_0000, 0x1111_1111);
+    board.store(u32, 0x0200_0004, 0x2222_2222);
+
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(0, board.load(u32, 0x0300_0100));
+
+    try expectEqual(1 + 2 * (6 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(.{ 0x1111_1111, 0x2222_2222 }, .{ board.load(u32, 0x0300_0100), board.load(u32, 0x0300_0104) });
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+test "a CPU access under way when a channel asks for the bus runs to its end first" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u16, 0x0300_0000, 0x1234);
+
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, 0);
+    try expectEqual(6, cyclesOf(&board, u32, 0x0200_0000, .nonsequential));
+    try expectEqual(0, board.load(u16, 0x0300_0100));
+
+    try expectEqual(1 + (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+}
+
+test "a transfer runs through the CPU's internal cycles, one cycle of it in each" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u16, 0x0200_0000, 0x1234);
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 1, 0);
+    board.internal();
+    board.internal();
+    const before = board.cycles;
+
+    for (0..1 + 3) |_| board.internal();
+    try expectEqual(.{ 4, 0 }, .{ board.cycles - before, board.load(u16, 0x0300_0100) });
+    board.internal();
+    try expectEqual(.{ 5, 0x1234 }, .{ board.cycles - before, board.load(u16, 0x0300_0100) });
+
+    try expectEqual(1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+test "a transfer from ROM opens a burst with its first read and continues it with the rest" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+
+    startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 3, 0);
+    board.internal();
+    board.internal();
+
+    try expectEqual(1 + (5 + 1) + 2 * (3 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(0x3333_2222_1111, board.load(u32, 0x0300_0100) | @as(u64, board.load(u16, 0x0300_0104)) << 32);
+}
+
+test "a transfer of words from ROM continues its burst from one word to the next" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+
+    startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 2, dma_words);
+    board.internal();
+    board.internal();
+
+    try expectEqual(1 + (5 + 3 + 1) + (3 + 3 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(.{ 0x2222_1111, 0x4444_3333 }, .{ board.load(u32, 0x0300_0100), board.load(u32, 0x0300_0104) });
+}
+
+test "a channel that follows another onto ROM opens a burst of its own" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    const dma_2_address = dma_0_address + 2 * 12;
+    board.write(u32, dma_2_address, .nonsequential, 0x0800_0004);
+    board.write(u32, dma_2_address + 4, .nonsequential, 0x0300_0104);
+
+    startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 1, 0);
+    board.write(u32, dma_2_address + 8, .nonsequential, dma_enabled << 16 | 1);
+    board.internal();
+
+    try expectEqual(1 + (5 + 1) + (5 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(.{ 0x1111, 0x3333 }, .{ board.load(u16, 0x0300_0100), board.load(u16, 0x0300_0104) });
+}
+
+// alyosha-tas gba-tests, Bus/DMA_Outside_Bios_Bus.
+test "a transfer from the BIOS reads nothing, even while the CPU could" {
+    const bios = imageHolding(bios_size, &.{0x4433_2211});
+    var board: Board = .powerOn(&bios, &.{});
+    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    board.write(u32, 0x0300_0100, .nonsequential, 0xFFFF_FFFF);
+
+    startTransfer(&board, 1, 0x0000_0000, 0x0300_0100, 1, dma_words);
+    for (0..6) |_| board.internal();
+
+    try expectEqual(0, board.load(u32, 0x0300_0100));
+    try expectEqual(0x4433_2211, board.read(u32, 0x0000_0000, .nonsequential));
+}
+
+// alyosha-tas gba-tests, Bus/DMA_CPU_Bus_Interaction.
+test "a transfer's accesses leave their values on the bus as the CPU's do" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, 0x0200_0000, 0x4433_2211);
+    board.store(u16, 0x0300_0002, 0xBBAA);
+
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 1, dma_words);
+    for (0..2 + 1 + 6) |_| board.internal();
+    try expectEqual(0x4433_2211, board.bus_latch);
+    for (0..1 + 1) |_| board.internal();
+    try expectEqual(0x4433_2211, board.on_chip_ram_latch);
+
+    startTransfer(&board, 0, 0x0300_0002, 0x0200_0100, 1, 0);
+    for (0..2 + 1 + 1) |_| board.internal();
+    try expectEqual(0xBBAA_2211, board.bus_latch);
+    for (0..3 + 1) |_| board.internal();
+    try expectEqual(0xBBAA_BBAA, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "an access the CPU has locked does not wait for a transfer, and the first one after the unlock does" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u16, 0x0300_0000, 0x1234);
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, 0);
+    board.internal();
+    board.internal();
+
+    board.lock();
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    board.write(u8, 0x0300_0000, .nonsequential, 0x56);
+    board.unlock();
+    try expectEqual(0, board.load(u16, 0x0300_0100));
+
+    try expectEqual(1 + (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(0x1256, board.load(u16, 0x0300_0100));
+}
+
+test "a transfer with its interrupt bit set raises its channel's interrupt flag, which the CPU's first read after it sees" {
+    for (0..4) |channel| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+
+        startTransfer(&board, channel, 0x0300_0000, 0x0300_0100, 2, 0);
+        for (0..10) |_| board.internal();
+        try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
+
+        startTransfer(&board, channel, 0x0300_0000, 0x0300_0100, 2, dma_interrupt);
+        board.internal();
+        board.internal();
+        try expectEqual(@as(u16, dma_0_interrupt) << @intCast(channel), board.read(u16, interrupt_flags_address, .nonsequential));
+    }
+}
+
+test "an 8-bit write acknowledges only the interrupt flags in its own byte" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
+    for (0..10) |_| board.internal();
+
+    board.write(u8, interrupt_flags_address, .nonsequential, 0xFF);
+    try expectEqual(dma_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
+    board.write(u8, interrupt_flags_address + 1, .nonsequential, dma_0_interrupt >> 8);
+    try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "a halted board runs a transfer and wakes on its interrupt" {
+    var board = executingBios();
+    board.store(u16, 0x0300_0000, 0x1234);
+    board.write(u16, interrupt_enable_address, .nonsequential, dma_0_interrupt);
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    _ = try idlesUntilResumed(&board);
+
+    try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+test "the cycle in which a halted board wakes goes to a transfer that holds the bus" {
+    var board = executingBios();
+    board.write(u16, interrupt_enable_address, .nonsequential, dma_0_interrupt);
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
+    startTransfer(&board, 1, 0x0300_0000, 0x0300_0100, 4, 0);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    try expectEqual(1, try idlesUntilResumed(&board));
+
+    try expectEqual(4 * (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
 }
