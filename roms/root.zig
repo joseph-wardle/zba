@@ -203,6 +203,47 @@ test "alyosha timer_disable" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/timer_disable.gba"), 0x0800_0200, 12));
 }
 
+test "alyosha DMA_Mode_Change" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_Mode_Change.gba"), 0x0800_01EC, 12));
+}
+
+test "alyosha DMA_ROM_Fixed" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_ROM_Fixed.gba"), 0x0800_01C4, 12));
+}
+
+test "alyosha DMA_CPU_Bus_Interaction" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_CPU_Bus_Interaction.gba"), 0x0800_01E8, 12));
+}
+
+test "alyosha DMA_IWRAM_Bus" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_IWRAM_Bus.gba"), 0x0800_022C, 12));
+}
+
+// This ROM also passes when the byte it checks reads zero; a test in src/Board.zig pins what a transfer from the BIOS reads.
+test "alyosha DMA_Outside_Bios_Bus" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_Outside_Bios_Bus.gba"), 0x0800_0218, 12));
+}
+
+test "alyosha LDRSH_misaligned" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/LDRSH_misaligned.gba"), 0x0800_01C0, 12));
+}
+
+test "alyosha Unused_location_update_bus" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Unused_location_update_bus.gba"), 0x0800_0248, 12));
+}
+
+test "alyosha prefetcher_dma" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_dma.gba"), 0x0800_0238, 12));
+}
+
+test "alyosha dma_long" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/dma_long.gba"), 0x0800_0190, 12));
+}
+
+test "alyosha dma_from_bios" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/dma_from_bios.gba"), 0x0800_026C, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
@@ -226,7 +267,28 @@ test "nba irq-delay" {
     try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/irq-delay.gba"), 0x0300_011C, 0x0300_03E8));
 }
 
-// The fourth check halts through a DMA, which is not built; the counters do not say which check failed.
+// The fourth check times a DMA started inside Nintendo's CpuSet, which emibios's does not match; the counters do not say which check failed.
 test "nba haltcnt" {
     try std.testing.expectEqual(.{ 6, 5 }, try testsRunAndPassed(@embedFile("nba/haltcnt.gba"), 0x0300_02EC, 0x0300_04EC));
+}
+
+test "nba dma start-delay" {
+    try std.testing.expectEqual(.{ 1, 1 }, try testsRunAndPassed(@embedFile("nba/start-delay.gba"), 0x0300_0066, 0x0300_01C4));
+}
+
+test "nba dma force-nseq-access" {
+    try std.testing.expectEqual(.{ 2, 2 }, try testsRunAndPassed(@embedFile("nba/force-nseq-access.gba"), 0x0800_0336, 0x0300_014C));
+}
+
+test "nba dma latch" {
+    try std.testing.expectEqual(.{ 4, 4 }, try testsRunAndPassed(@embedFile("nba/latch.gba"), 0x0800_0372, 0x0300_014C));
+}
+
+test "nba bus 128kb-boundary" {
+    try std.testing.expectEqual(.{ 18, 18 }, try testsRunAndPassed(@embedFile("nba/128kb-boundary.gba"), 0x0300_0210, 0x0300_03DC));
+}
+
+// The second and third checks read OAM, which is not built; the counters do not say which check failed.
+test "nba dma burst-into-tears" {
+    try std.testing.expectEqual(.{ 3, 1 }, try testsRunAndPassed(@embedFile("nba/burst-into-tears.gba"), 0x0300_00A4, 0x0300_0234));
 }

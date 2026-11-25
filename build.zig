@@ -78,6 +78,16 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/halt_pc_4.gba", .{ .root_source_file = alyosha.path(b, "irq/halt_pc_4.gba") });
     roms.addAnonymousImport("alyosha/psr.gba", .{ .root_source_file = alyosha.path(b, "psr/psr.gba") });
     roms.addAnonymousImport("alyosha/timer_disable.gba", .{ .root_source_file = alyosha.path(b, "timer/timer_disable.gba") });
+    roms.addAnonymousImport("alyosha/DMA_Mode_Change.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_Mode_Change.gba") });
+    roms.addAnonymousImport("alyosha/DMA_ROM_Fixed.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_ROM_Fixed.gba") });
+    roms.addAnonymousImport("alyosha/DMA_CPU_Bus_Interaction.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_CPU_Bus_Interaction.gba") });
+    roms.addAnonymousImport("alyosha/DMA_IWRAM_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_IWRAM_Bus.gba") });
+    roms.addAnonymousImport("alyosha/DMA_Outside_Bios_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_Outside_Bios_Bus.gba") });
+    roms.addAnonymousImport("alyosha/LDRSH_misaligned.gba", .{ .root_source_file = alyosha.path(b, "Bus/LDRSH_misaligned.gba") });
+    roms.addAnonymousImport("alyosha/Unused_location_update_bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/Unused_location_update_bus.gba") });
+    roms.addAnonymousImport("alyosha/prefetcher_dma.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_dma.gba") });
+    roms.addAnonymousImport("alyosha/dma_long.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_long.gba") });
+    roms.addAnonymousImport("alyosha/dma_from_bios.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_from_bios.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
@@ -85,6 +95,11 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("nba/tick-before-reload.gba", .{ .root_source_file = nba.path(b, "timer/tick-before-reload/tick-before-reload.gba") });
     roms.addAnonymousImport("nba/irq-delay.gba", .{ .root_source_file = nba.path(b, "irq/irq-delay/irq-delay.gba") });
     roms.addAnonymousImport("nba/haltcnt.gba", .{ .root_source_file = nba.path(b, "haltcnt/haltcnt.gba") });
+    roms.addAnonymousImport("nba/start-delay.gba", .{ .root_source_file = nba.path(b, "dma/start-delay/start-delay.gba") });
+    roms.addAnonymousImport("nba/force-nseq-access.gba", .{ .root_source_file = nba.path(b, "dma/force-nseq-access/force-nseq-access.gba") });
+    roms.addAnonymousImport("nba/latch.gba", .{ .root_source_file = nba.path(b, "dma/latch/latch.gba") });
+    roms.addAnonymousImport("nba/128kb-boundary.gba", .{ .root_source_file = nba.path(b, "bus/128kb-boundary/128kb-boundary.gba") });
+    roms.addAnonymousImport("nba/burst-into-tears.gba", .{ .root_source_file = nba.path(b, "dma/burst-into-tears/burst-into-tears.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the machine; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
