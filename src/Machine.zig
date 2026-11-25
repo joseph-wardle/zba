@@ -1,0 +1,140 @@
+const std = @import("std");
+const Cpu = @import("Cpu.zig");
+const Board = @import("Board.zig");
+const Machine = @This();
+
+cpu: Cpu,
+board: Board,
+
+pub const bios_size = Board.bios_size;
+
+pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Machine {
+    var board: Board = .powerOn(bios, rom);
+    const cpu: Cpu = .powerOn(&board);
+    return .{ .cpu = cpu, .board = board };
+}
+
+pub fn step(machine: *Machine) void {
+    if (machine.board.halted) machine.board.idle() else machine.cpu.step(&machine.board);
+}
+
+const expectEqual = std.testing.expectEqual;
+
+const program_address = 0x40;
+const b_0x40_from_0: u32 = 0xEA00_000E;
+const mov_r1_0x04000000: u32 = 0xE3A0_1301;
+const add_r2_r1_0x200: u32 = 0xE281_2C02;
+const mov_r0_8: u32 = 0xE3A0_0008;
+const strh_r0_at_r2: u32 = 0xE1C2_00B0;
+const mov_r0_1: u32 = 0xE3A0_0001;
+const mov_r0_0: u32 = 0xE3A0_0000;
+const strh_r0_at_r2_plus_8: u32 = 0xE1C2_00B8;
+const msr_cpsr_c_system_mode: u32 = 0xE321_F01F;
+const add_r1_r1_0x100: u32 = 0xE281_1C01;
+const mov_r3_0x00C00000: u32 = 0xE3A0_38C0;
+const orr_r3_r3_0xFF00: u32 = 0xE383_3CFF;
+const str_r3_at_r1: u32 = 0xE581_3000;
+const strb_r0_at_r2_plus_0x101: u32 = 0xE5C2_0101;
+const mov_r5_1: u32 = 0xE3A0_5001;
+const mov_r6_1: u32 = 0xE3A0_6001;
+const orr_r3_r3_0xFF: u32 = 0xE383_30FF;
+const nop: u32 = 0xE1A0_0000;
+
+fn biosHaltingWithTimer0Running(mov_r0_master_enable: u32) [bios_size]u8 {
+    return biosRunning(&.{
+        mov_r1_0x04000000,        add_r2_r1_0x200,      mov_r0_8,               strh_r0_at_r2,
+        mov_r0_master_enable,     strh_r0_at_r2_plus_8, msr_cpsr_c_system_mode, add_r1_r1_0x100,
+        mov_r3_0x00C00000,        orr_r3_r3_0xFF00,     str_r3_at_r1,           mov_r0_0,
+        strb_r0_at_r2_plus_0x101, mov_r5_1,             mov_r6_1,
+    });
+}
+
+fn biosRunning(program: []const u32) [bios_size]u8 {
+    var bios: [bios_size]u8 = @splat(0);
+    std.mem.writeInt(u32, bios[0..4], b_0x40_from_0, .little);
+    for (program, 0..) |opcode, index| std.mem.writeInt(u32, bios[program_address + 4 * index ..][0..4], opcode, .little);
+    return bios;
+}
+
+const steps_to_halt = 1 + 13;
+const mov_r6_1_address = program_address + 4 * 14;
+
+fn stepUntilRunning(machine: *Machine) !void {
+    for (0..1000) |_| {
+        if (!machine.board.halted) return;
+        machine.step();
+    }
+    return error.StillHalted;
+}
+
+test "power-on runs the CPU's power-on cycles on the machine's own board" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    const machine: Machine = .powerOn(&bios, &.{});
+
+    try expectEqual(4, machine.board.cycles);
+    try expectEqual(b_0x40_from_0, machine.cpu.decoded);
+}
+
+test "the instruction that writes the halt register is the last to run, and each step takes one cycle while the machine stays halted" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var machine: Machine = .powerOn(&bios, &.{});
+
+    for (0..steps_to_halt) |_| machine.step();
+    try expectEqual(true, machine.board.halted);
+    const halted_at = machine.board.cycles;
+    for (0..10) |_| machine.step();
+
+    try expectEqual(.{ true, halted_at + 10 }, .{ machine.board.halted, machine.board.cycles });
+    try expectEqual(0, machine.cpu.registers.read(5));
+}
+
+// alyosha-tas, "irq/halt_pc".
+test "a CPU woken by an interrupt runs one instruction, then takes the interrupt" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var machine: Machine = .powerOn(&bios, &.{});
+    for (0..steps_to_halt) |_| machine.step();
+    try stepUntilRunning(&machine);
+
+    machine.step();
+    try expectEqual(.{ 1, .system }, .{ machine.cpu.registers.read(5), machine.cpu.registers.cpsr.mode });
+    machine.step();
+
+    try expectEqual(.{ 0, .irq }, .{ machine.cpu.registers.read(6), machine.cpu.registers.cpsr.mode });
+    try expectEqual(mov_r6_1_address + 4, machine.cpu.registers.read(14));
+}
+
+// NanoBoyAdvance hw-test, "haltcnt".
+test "a CPU woken with the master enable clear carries on without an interrupt" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_0);
+    var machine: Machine = .powerOn(&bios, &.{});
+    for (0..steps_to_halt) |_| machine.step();
+    try stepUntilRunning(&machine);
+
+    machine.step();
+    machine.step();
+
+    try expectEqual(.{ 1, 1 }, .{ machine.cpu.registers.read(5), machine.cpu.registers.read(6) });
+    try expectEqual(.system, machine.cpu.registers.cpsr.mode);
+}
+
+// alyosha-tas, "irq/halt_pc_2".
+test "a CPU that halts with the interrupt already requested takes it on waking, in place of the next instruction" {
+    const program = [_]u32{
+        mov_r1_0x04000000, add_r2_r1_0x200,          mov_r0_8,               strh_r0_at_r2,
+        mov_r0_1,          strh_r0_at_r2_plus_8,     msr_cpsr_c_system_mode, add_r1_r1_0x100,
+        mov_r3_0x00C00000, orr_r3_r3_0xFF00,         orr_r3_r3_0xFF,         mov_r0_0,
+        str_r3_at_r1,      nop,                      nop,                    nop,
+        nop,               strb_r0_at_r2_plus_0x101, mov_r5_1,
+    };
+    const mov_r5_1_address = program_address + 4 * (program.len - 1);
+    const bios = biosRunning(&program);
+    var machine: Machine = .powerOn(&bios, &.{});
+    for (0..program.len) |_| machine.step();
+    try expectEqual(.{ true, true }, .{ machine.board.halted, machine.cpu.interrupt_requested });
+    try stepUntilRunning(&machine);
+
+    machine.step();
+
+    try expectEqual(.{ 0, .irq }, .{ machine.cpu.registers.read(5), machine.cpu.registers.cpsr.mode });
+    try expectEqual(mov_r5_1_address + 4, machine.cpu.registers.read(14));
+}

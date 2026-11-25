@@ -1,35 +1,36 @@
 const std = @import("std");
 const zba = @import("zba");
 
-const emibios: *const [16 * 1024]u8 = @embedFile("emibios.bin");
+const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const cycle_budget = 10_000_000;
 
 // GBATEK, "BIOS Reset Functions", SoftReset.
-fn runToFinish(board: *zba.Board, finish_address: u32) !zba.Cpu {
-    var cpu = zba.Cpu.powerOn(board);
+fn runToFinish(machine: *zba.Machine, finish_address: u32) !void {
+    const cpu = &machine.cpu;
     cpu.registers.cpsr = .fromWord(0b000_11111);
     cpu.registers.writeIn(.system, 13, 0x0300_7F00);
     cpu.registers.writeIn(.irq, 13, 0x0300_7FA0);
     cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
-    cpu.jump(board, 0x0800_0000);
+    cpu.jump(&machine.board, 0x0800_0000);
+    machine.board.post_boot_flag = true;
 
-    while (board.cycles < cycle_budget) {
-        if (cpu.decodedAddress() == finish_address) return cpu;
-        cpu.step(board);
+    while (machine.board.cycles < cycle_budget) {
+        if (cpu.decodedAddress() == finish_address) return;
+        machine.step();
     }
     return error.DidNotFinish;
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var board = zba.Board.powerOn(emibios, rom);
-    const cpu = try runToFinish(&board, finish_address);
-    return cpu.registers.read(failed_test_register);
+    var machine = zba.Machine.powerOn(emibios, rom);
+    try runToFinish(&machine, finish_address);
+    return machine.cpu.registers.read(failed_test_register);
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
-    var board = zba.Board.powerOn(emibios, rom);
-    _ = try runToFinish(&board, finish_address);
-    return .{ board.load(u32, counters_address), board.load(u32, counters_address + 4) };
+    var machine = zba.Machine.powerOn(emibios, rom);
+    try runToFinish(&machine, finish_address);
+    return .{ machine.board.load(u32, counters_address), machine.board.load(u32, counters_address + 4) };
 }
 
 test "jsmolka arm" {
@@ -175,6 +176,25 @@ test "alyosha IF_Timer" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/IF_Timer.gba"), 0x0800_0218, 12));
 }
 
+test "alyosha halt_pc" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc.gba"), 0x0800_01EC, 12));
+}
+
+// This ROM also passes when its interrupt handler has not run by the time it checks.
+test "alyosha halt_pc_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_2.gba"), 0x0800_01EC, 12));
+}
+
+// This ROM also passes when its interrupt handler has not run by the time it checks.
+test "alyosha halt_pc_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_3.gba"), 0x0800_01EC, 12));
+}
+
+// This ROM also passes when its interrupt handler has not run by the time it checks.
+test "alyosha halt_pc_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/halt_pc_4.gba"), 0x0800_01EC, 12));
+}
+
 test "alyosha psr" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/psr.gba"), 0x0800_02D8, 12));
 }
@@ -204,4 +224,9 @@ test "nba timer tick-before-reload" {
 
 test "nba irq-delay" {
     try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/irq-delay.gba"), 0x0300_011C, 0x0300_03E8));
+}
+
+// The fourth check halts through a DMA, which is not built; the counters do not say which check failed.
+test "nba haltcnt" {
+    try std.testing.expectEqual(.{ 6, 5 }, try testsRunAndPassed(@embedFile("nba/haltcnt.gba"), 0x0300_02EC, 0x0300_04EC));
 }
