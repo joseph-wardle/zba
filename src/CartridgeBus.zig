@@ -5,12 +5,13 @@ const CartridgeBus = @This();
 wait_control: WaitControl,
 cpu_holds: u8,
 burst: Burst,
+continues_at: u32,
 
 pub const Kind = enum { opcode, data };
 
 const Burst = union(enum) {
     none,
-    data,
+    data: u32,
     opcodes: u32,
     prefetched: Prefetch,
 };
@@ -49,7 +50,7 @@ const first_access_cycles = [4]u8{ 5, 4, 3, 9 };
 const second_access_cycles = [3][2]u8{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
 pub fn powerOn() CartridgeBus {
-    return .{ .wait_control = @fromBackingInt(0), .cpu_holds = 0, .burst = .none };
+    return .{ .wait_control = @fromBackingInt(0), .cpu_holds = 0, .burst = .none, .continues_at = rom_start };
 }
 
 pub fn waitControl(bus: *const CartridgeBus) u16 {
@@ -70,6 +71,16 @@ pub fn begin(bus: *CartridgeBus, kind: Kind, comptime Data: type, address: u32, 
     };
     bus.cpu_holds = cycles;
     return cycles;
+}
+
+// NBA hw-test, dma/burst-into-tears.
+pub fn answeredFrom(bus: *const CartridgeBus, comptime Data: type) u32 {
+    return bus.continues_at - @sizeOf(Data);
+}
+
+// NBA hw-test, dma/128kb-boundary.
+pub fn keepDataBurst(bus: *CartridgeBus, cycles: u8) void {
+    if (bus.burst == .data) bus.cpu_holds = cycles;
 }
 
 pub fn tick(bus: *CartridgeBus) void {
@@ -103,6 +114,7 @@ fn waitForPrefetched(bus: *CartridgeBus, kind: Kind, comptime Word: type, addres
         bus.advance(&prefetch);
     }
     prefetch.head += @sizeOf(Word);
+    bus.continues_at = prefetch.head;
     bus.burst = .{ .prefetched = prefetch };
     return cycles;
 }
@@ -135,13 +147,23 @@ fn prefetchReadCycles(bus: *const CartridgeBus, prefetch: Prefetch) u8 {
 
 fn drive(bus: *CartridgeBus, kind: Kind, comptime Data: type, address: u32, access: Access) u8 {
     const aligned = address & ~@as(u32, @sizeOf(Data) - 1);
-    const in_rom = aligned < save_memory_start;
-    const cycles = if (in_rom) bus.romCycles(Data, aligned, access) else first_access_cycles[bus.wait_control.save_memory];
-    bus.burst = if (!in_rom) .none else switch (kind) {
-        .data => .data,
-        .opcode => .{ .opcodes = aligned + @sizeOf(Data) },
+    if (aligned >= save_memory_start) {
+        bus.burst = .none;
+        return first_access_cycles[bus.wait_control.save_memory];
+    }
+    const continues_burst = access == .sequential and switch (bus.burst) {
+        .none => false,
+        .data, .opcodes => |next| next % rom_burst_size != 0,
+        .prefetched => unreachable,
     };
-    return cycles;
+    if (!continues_burst) bus.continues_at = aligned;
+    bus.continues_at += @sizeOf(Data);
+    const next = aligned + @sizeOf(Data);
+    bus.burst = switch (kind) {
+        .data => .{ .data = next },
+        .opcode => .{ .opcodes = next },
+    };
+    return bus.romCycles(Data, aligned, continues_burst);
 }
 
 fn romWaits(bus: *const CartridgeBus, address: u32) WaitControl.RomWaits {
@@ -157,8 +179,7 @@ fn sequentialCycles(bus: *const CartridgeBus, address: u32) u8 {
 }
 
 // GBATEK, "GBA Memory Map" and "GBA System Control".
-fn romCycles(bus: *const CartridgeBus, comptime Data: type, aligned: u32, access: Access) u8 {
-    const continues_burst = access == .sequential and bus.burst != .none and aligned % rom_burst_size != 0;
+fn romCycles(bus: *const CartridgeBus, comptime Data: type, aligned: u32, continues_burst: bool) u8 {
     const sequential_cycles = bus.sequentialCycles(aligned);
     const opening_cycles = if (continues_burst) sequential_cycles else first_access_cycles[bus.romWaits(aligned).first_access];
     return if (Data == u32) opening_cycles + sequential_cycles else opening_cycles;
@@ -207,7 +228,7 @@ test "a burst lasts while the CPU holds the bus and ends on the first idle cycle
     var bus: CartridgeBus = .powerOn();
 
     try expectEqual(5, perform(&bus, .data, u16, 0x0800_0000, .nonsequential));
-    try expectEqual(.data, bus.burst);
+    try expectEqual(Burst{ .data = 0x0800_0002 }, bus.burst);
     try expectEqual(3, perform(&bus, .data, u16, 0x0800_0002, .sequential));
 
     pass(&bus, 1);
@@ -231,6 +252,82 @@ test "a save memory access ends a burst" {
 
     try expectEqual(.none, bus.burst);
     try expectEqual(5, perform(&bus, .data, u16, 0x0800_0002, .sequential));
+}
+
+// NBA hw-test, dma/128kb-boundary.
+test "the access after one that ends at a 128 KB block is nonsequential, wherever either is" {
+    var bus: CartridgeBus = .powerOn();
+
+    _ = perform(&bus, .data, u16, 0x0801_FFFE, .nonsequential);
+    try expectEqual(5, perform(&bus, .data, u16, 0x0801_FFFE, .sequential));
+    try expectEqual(5, perform(&bus, .data, u16, 0x0802_0000, .sequential));
+    try expectEqual(3, perform(&bus, .data, u16, 0x0802_0002, .sequential));
+
+    _ = perform(&bus, .data, u16, 0x0802_0002, .nonsequential);
+    try expectEqual(3, perform(&bus, .data, u16, 0x0802_0000, .sequential));
+    try expectEqual(3, perform(&bus, .data, u16, 0x0801_FFFE, .sequential));
+    try expectEqual(5, perform(&bus, .data, u16, 0x0801_FFFC, .sequential));
+}
+
+// NBA hw-test, dma/128kb-boundary.
+test "a data burst kept through an access elsewhere ends on the first idle cycle after it" {
+    var bus: CartridgeBus = .powerOn();
+    _ = perform(&bus, .data, u16, 0x0800_0000, .nonsequential);
+
+    bus.keepDataBurst(3);
+    pass(&bus, 3);
+    try expectEqual(3, perform(&bus, .data, u16, 0x0800_0002, .sequential));
+
+    bus.keepDataBurst(1);
+    pass(&bus, 2);
+    try expectEqual(5, perform(&bus, .data, u16, 0x0800_0004, .sequential));
+}
+
+test "an access elsewhere keeps no opcode burst from the prefetcher" {
+    var bus = prefetchingAtFourAndTwoCycles();
+    _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
+
+    bus.keepDataBurst(1);
+    pass(&bus, 1);
+
+    try expectEqual(Burst{ .prefetched = .{ .head = 0x0800_0002, .reading = 0x0800_0002, .elapsed = 1, .stopped = false } }, bus.burst);
+}
+
+// NBA hw-test, dma/burst-into-tears.
+test "a nonsequential ROM access is answered from its address, and a sequential one from where the burst has reached" {
+    var bus: CartridgeBus = .powerOn();
+
+    _ = perform(&bus, .data, u16, 0x0800_0100, .nonsequential);
+    try expectEqual(0x0800_0100, bus.answeredFrom(u16));
+    _ = perform(&bus, .data, u16, 0x0800_0100, .sequential);
+    try expectEqual(0x0800_0102, bus.answeredFrom(u16));
+    _ = perform(&bus, .data, u16, 0x0800_00FE, .sequential);
+    try expectEqual(0x0800_0104, bus.answeredFrom(u16));
+
+    _ = perform(&bus, .data, u32, 0x0800_0203, .nonsequential);
+    try expectEqual(0x0800_0200, bus.answeredFrom(u32));
+    _ = perform(&bus, .data, u32, 0x0800_0200, .sequential);
+    try expectEqual(0x0800_0204, bus.answeredFrom(u32));
+}
+
+test "an access forced nonsequential by a 128 KB block is answered from its address" {
+    var bus: CartridgeBus = .powerOn();
+    _ = perform(&bus, .data, u16, 0x0801_FFFE, .nonsequential);
+
+    _ = perform(&bus, .data, u16, 0x0800_0100, .sequential);
+
+    try expectEqual(0x0800_0100, bus.answeredFrom(u16));
+}
+
+test "a fetch served by the prefetcher is answered from its address" {
+    var bus = prefetchingAtFourAndTwoCycles();
+    _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
+    pass(&bus, 4);
+
+    _ = fetch(&bus, u16, 0x0800_0002, .sequential);
+    try expectEqual(0x0800_0002, bus.answeredFrom(u16));
+    _ = fetch(&bus, u16, 0x0800_0004, .sequential);
+    try expectEqual(0x0800_0004, bus.answeredFrom(u16));
 }
 
 test "an access is timed at its address aligned to its width" {
@@ -342,7 +439,7 @@ test "a data access to ROM drops the prefetcher with the same extra cycle and ha
         pass(&bus, row.idle);
 
         try expectEqual(row.cycles, perform(&bus, .data, u16, 0x0800_0100, .sequential));
-        try expectEqual(.data, bus.burst);
+        try expectEqual(Burst{ .data = 0x0800_0102 }, bus.burst);
         pass(&bus, 1);
         try expectEqual(.none, bus.burst);
     }

@@ -51,7 +51,7 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
 fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
     board.timeAccess(kind, Data, address, access);
     const aligned = alignedFor(Data, address);
-    const data = board.load(Data, aligned);
+    const data = if (Region.of(aligned) == .rom) board.romData(Data, board.cartridge_bus.answeredFrom(Data)) else board.load(Data, aligned);
     if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
     return data;
@@ -132,13 +132,15 @@ fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, addre
 }
 
 // GBATEK, "GBA Memory Map".
-fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) u32 {
-    return switch (Region.of(address)) {
+fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) u8 {
+    const cycles: u8 = switch (Region.of(address)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
-        .rom, .save_memory => board.cartridge_bus.begin(kind, Data, address, access),
+        .rom, .save_memory => return board.cartridge_bus.begin(kind, Data, address, access),
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
     };
+    board.cartridge_bus.keepDataBurst(cycles);
+    return cycles;
 }
 
 pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
@@ -153,11 +155,7 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
             else => comptime unreachable,
         },
         .bios => @truncate(board.biosOutput(aligned) >> laneShift(aligned)),
-        .rom => {
-            var bytes: [@sizeOf(Data)]u8 = undefined;
-            for (&bytes, aligned % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
-            return std.mem.readInt(Data, &bytes, .little);
-        },
+        .rom => board.romData(Data, aligned),
         .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
@@ -169,6 +167,12 @@ fn biosOutput(board: *const Board, aligned: u32) u32 {
 }
 
 // GBATEK, "GBA Unpredictable Things", reading from GamePak ROM when no cartridge is inserted.
+fn romData(board: *const Board, comptime Data: type, address: u32) Data {
+    var bytes: [@sizeOf(Data)]u8 = undefined;
+    for (&bytes, address % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
+    return std.mem.readInt(Data, &bytes, .little);
+}
+
 fn romByte(board: *const Board, offset: usize) u8 {
     if (offset < board.rom.len) return board.rom[offset];
     const address_lines: u16 = @truncate(offset / 2);
@@ -498,7 +502,7 @@ test "a sequential ROM access takes three, five or nine cycles by range" {
 
     _ = board.read(u16, 0x0800_0002, .sequential);
     try expectEqual(3, board.cycles - after_first);
-    _ = board.read(u8, 0x0BFF_FFFF, .sequential);
+    _ = board.read(u8, 0x0A00_0000, .sequential);
     try expectEqual(8, board.cycles - after_first);
     board.write(u16, 0x0DFF_FFFE, .sequential, 0);
     try expectEqual(17, board.cycles - after_first);
@@ -536,17 +540,38 @@ test "an internal cycle ends a cartridge burst" {
     try expectEqual(5, board.cycles - before);
 }
 
-test "an access to any other region ends a cartridge burst" {
-    for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x0E00_0000, 0x1000_0000 }) |elsewhere| {
+// NBA hw-test, dma/128kb-boundary.
+test "a data burst lasts through an access outside the cartridge, of any length" {
+    for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x1000_0000 }) |elsewhere| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
         _ = board.read(u16, 0x0800_0000, .nonsequential);
-        _ = board.read(u16, elsewhere, .nonsequential);
+        board.write(u32, elsewhere, .nonsequential, 0);
 
-        try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+        try expectEqual(3, cyclesOf(&board, u16, 0x0800_0002, .sequential));
     }
 }
 
-test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
+test "a save memory access ends a cartridge burst" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    _ = board.read(u8, 0x0E00_0000, .nonsequential);
+
+    try expectEqual(5, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+}
+
+// NBA hw-test, dma/burst-into-tears.
+test "a sequential ROM read returns the data where the burst has reached, not at the address asked" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+
+    try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
+    try expectEqual(0x2222, board.read(u16, 0x0800_0000, .sequential));
+    board.write(u16, 0x0300_0000, .nonsequential, 0);
+    try expectEqual(0x3333, board.read(u16, 0x0800_0000, .sequential));
+    try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
+}
+
+test "the ROM access after one that ends at a 128 KB block is timed as nonsequential" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     _ = board.read(u16, 0x0800_FFFE, .nonsequential);
     try expectEqual(3, cyclesOf(&board, u16, 0x0801_0000, .sequential));
@@ -559,8 +584,10 @@ test "a ROM access at the start of a 128 KB block is timed as nonsequential" {
     try expectEqual(8, board.cycles - before);
     _ = board.read(u32, 0x0802_0004, .sequential);
     try expectEqual(14, board.cycles - before);
+    _ = board.read(u32, 0x0803_FFFC, .sequential);
+    try expectEqual(20, board.cycles - before);
     _ = board.read(u32, 0x0804_0000, .sequential);
-    try expectEqual(22, board.cycles - before);
+    try expectEqual(28, board.cycles - before);
 }
 
 test "the CPU runs a program in ROM, and its fetch after an internal cycle is timed as nonsequential" {
