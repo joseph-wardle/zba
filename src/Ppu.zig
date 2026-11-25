@@ -9,7 +9,7 @@ object_attributes: [0x400]u8,
 // GBATEK, "LCD I/O Display Control".
 const DisplayControl = packed struct(u16) {
     mode: u3,
-    unread: u13,
+    rest: u13,
 };
 
 pub fn powerOn() Ppu {
@@ -46,7 +46,7 @@ pub fn readVideoRam(ppu: *const Ppu, comptime Data: type, aligned: u32) Data {
     return std.mem.readInt(Data, ppu.video_ram[index..][0..@sizeOf(Data)], .little);
 }
 
-// alyosha-tas, "memory/VRAM_8_bit_writes".
+// GBATEK, "Writing 8bit Data to Video Memory"; alyosha-tas, "memory/VRAM_8_bit_writes", for the byte that lands.
 pub fn writeVideoRam(ppu: *Ppu, comptime Data: type, aligned: u32, value: Data) void {
     const index = ppu.videoRamIndex(aligned) orelse return;
     if (Data == u8) {
@@ -59,18 +59,19 @@ fn objectTilesStart(ppu: *const Ppu) usize {
     return if (ppu.display_control.mode >= 3) 0x1_4000 else 0x1_0000;
 }
 
-// NanoBoyAdvance hw-test, "vram-mirror"
+// NanoBoyAdvance hw-test, "vram-mirror".
 fn videoRamIndex(ppu: *const Ppu, aligned: u32) ?usize {
     const offset = aligned % 0x2_0000;
     if (offset < ppu.video_ram.len) return offset;
-    const mirrored = offset - 0x8000;
-    return if (mirrored < ppu.objectTilesStart()) null else mirrored;
+    const repeated = offset - 0x8000;
+    return if (repeated < ppu.objectTilesStart()) null else repeated;
 }
 
 pub fn readObjectAttributes(ppu: *const Ppu, comptime Data: type, aligned: u32) Data {
     return std.mem.readInt(Data, ppu.object_attributes[aligned % ppu.object_attributes.len ..][0..@sizeOf(Data)], .little);
 }
 
+// GBATEK, "Writing 8bit Data to Video Memory".
 pub fn writeObjectAttributes(ppu: *Ppu, comptime Data: type, aligned: u32, value: Data) void {
     if (Data == u8) return;
     std.mem.writeInt(Data, ppu.object_attributes[aligned % ppu.object_attributes.len ..][0..@sizeOf(Data)], value, .little);
@@ -103,7 +104,7 @@ test "the display control reads back every bit written, changing only the lanes 
     try expectEqual(0xFFFF, ppu.displayControl());
     ppu.writeDisplayControl(0x1234, 0xFF00);
     try expectEqual(0x12FF, ppu.displayControl());
-    ppu.writeDisplayControl(0x0000, 0x00FF);
+    ppu.writeDisplayControl(0xFF00, 0x00FF);
     try expectEqual(0x1200, ppu.displayControl());
 }
 
@@ -170,7 +171,7 @@ test "in a tile mode the last 0x8000 of video RAM's 0x20000 is the 0x8000 before
 }
 
 // NanoBoyAdvance hw-test, "vram-mirror".
-test "in a bitmap mode the first 0x4000 of that repeat reads zero and drops writes, and the rest still repeats" {
+test "in a bitmap mode the first 0x4000 of video RAM's last 0x8000 reads zero and drops writes, and the rest still repeats" {
     for (bitmap_modes) |mode| {
         var ppu = inMode(mode);
         ppu.writeVideoRam(u32, 0x1_0000, 0x1111_1111);
@@ -193,7 +194,7 @@ test "a byte written to video RAM below the object tiles lands on both bytes of 
         ppu.writeVideoRam(u8, 0x0000, 0xAB);
         ppu.writeVideoRam(u8, 0xFFFF, 0xCD);
 
-        try expectEqual(.{ 0xABAB, 0xCDCD }, .{ ppu.readVideoRam(u16, 0x0000), ppu.readVideoRam(u16, 0xFFFE) });
+        try expectEqual(.{ 0x0000_ABAB, 0xCDCD }, .{ ppu.readVideoRam(u32, 0x0000), ppu.readVideoRam(u16, 0xFFFE) });
     }
     for (bitmap_modes) |mode| {
         var ppu = inMode(mode);
@@ -204,7 +205,7 @@ test "a byte written to video RAM below the object tiles lands on both bytes of 
     }
 }
 
-// alyosha-tas, "memory/VRAM_8_bit_writes".
+// GBATEK, "Writing 8bit Data to Video Memory".
 test "a byte written to the object tiles is dropped, through the repeat too" {
     for (tile_modes) |mode| {
         var ppu = inMode(mode);

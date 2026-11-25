@@ -399,7 +399,7 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     }
 }
 
-// GBATEK, "LCD I/O Display Control": only the BIOS can change bit 3.
+// GBATEK, "LCD I/O Display Control": bit 3 "can be set only by BIOS opcodes"; clearing it is taken the same way.
 fn writeDisplayControl(board: *Board, value: u16, mask: u16) void {
     const bios_only: u16 = 0x0008;
     board.ppu.writeDisplayControl(value, if (board.executing_bios) mask else mask & ~bios_only);
@@ -2003,7 +2003,7 @@ test "each video memory repeats through its whole region" {
     try expectEqual(0xCCBB_AA99, board.read(u32, object_attributes_address + 0x3FC, .nonsequential));
 }
 
-// alyosha-tas gba-tests, memory/PAL_8_bit_writes and memory/VRAM_8_bit_writes.
+// GBATEK, "Writing 8bit Data to Video Memory"; alyosha-tas gba-tests, memory/PAL_8_bit_writes and memory/VRAM_8_bit_writes.
 test "a byte written to palette RAM or video RAM lands on both bytes of its halfword, and one written to object attribute memory is dropped" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
@@ -2040,14 +2040,16 @@ test "a 32-bit read from palette RAM or video RAM leaves the whole word on the b
 
 // alyosha-tas gba-tests, Bus/DMA_OAM_Bus.
 test "a read from object attribute memory leaves its whole word on the bus at any width" {
-    inline for (.{ u8, u16, u32 }) |Data| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
-        board.store(u32, object_attributes_address + 4, 0x4433_2211);
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, object_attributes_address, 0x4433_2211);
+    board.store(u32, object_attributes_address + 4, 0x8877_6655);
 
-        _ = board.read(Data, object_attributes_address + 4, .nonsequential);
-
-        try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
-    }
+    _ = board.read(u8, object_attributes_address + 3, .nonsequential);
+    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u16, object_attributes_address + 6, .nonsequential);
+    try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u32, object_attributes_address, .nonsequential);
+    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
 test "the display control register reads back what was written, a byte at a time too" {
@@ -2076,7 +2078,7 @@ test "bit 3 of the display control register changes only while the CPU fetches f
 }
 
 // NanoBoyAdvance hw-test, "vram-mirror".
-test "the mode in the display control register decides whether video RAM's repeat of its bitmap reads zero" {
+test "the display control's mode reaches video RAM: 0x18000 repeats the object tiles in mode 0 and reads zero in mode 3" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u32, video_ram_address + 0x1_0000, .nonsequential, 0x4433_2211);
 
