@@ -227,7 +227,8 @@ fn romByte(board: *const Board, offset: usize) u8 {
 // GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
-        .on_board_ram, .rom => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .on_board_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .rom => if (Data == u32) data else onEveryLane(u16, board.romData(u16, alignedFor(u16, board.cartridge_bus.answeredFrom(Data)))),
         .on_chip_ram => board.on_chip_ram_latch,
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
         .bios => board.biosOutput(aligned),
@@ -641,7 +642,7 @@ test "an internal cycle ends a cartridge burst" {
     try expectEqual(5, board.cycles - before);
 }
 
-// NBA hw-test, dma/128kb-boundary.
+// NBA hw-test, bus/128kb-boundary.
 test "a data burst lasts through an access outside the cartridge, of any length" {
     for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x1000_0000 }) |elsewhere| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
@@ -757,6 +758,17 @@ test "a write puts its value on every byte lane of the bus" {
     try expectEqual(0x3322_3322, board.read(u32, 0x1000_0000, .nonsequential));
     board.write(u32, 0x1000_0000, .nonsequential, 0x8877_6655);
     try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    board.write(u16, 0x0800_0000, .nonsequential, 0x5544);
+    try expectEqual(0x5544_5544, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "a 16-bit read that continues a ROM burst leaves on the bus the halfword the burst had reached" {
+    const rom = imageHolding(8, &.{0x2222_1111});
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+
+    try expectEqual(0x2222, board.read(u16, 0x0800_0000, .sequential));
+    try expectEqual(0x2222_2222, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
 test "a 16-bit read from on-board RAM or ROM leaves the halfword on both halves of the bus" {
@@ -1697,13 +1709,24 @@ test "each DMA channel's control register reads back, its count reads as zero an
     }
 }
 
+test "each DMA channel's control register reads back its own value" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    const controls = [_]u16{ 0x0020, 0x0040, 0x0080, 0x0100 };
+
+    for (controls, 0..) |control, channel| board.write(u16, @intCast(dma_0_address + 12 * channel + 10), .nonsequential, control);
+
+    for (controls, 0..) |control, channel| {
+        try expectEqual(control, board.read(u16, @intCast(dma_0_address + 12 * channel + 10), .nonsequential));
+    }
+}
+
 test "each DMA channel moves its count of units from its source to its destination" {
     for (0..4) |channel| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
-        const words = [_]u32{ 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444 };
-        for (words, 0..) |word, index| board.store(u32, @intCast(0x0201_0000 + 4 * index), word);
+        const words = [_]u32{ 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555 };
+        for (words, 0..) |word, index| board.store(u32, @intCast(0x0201_0040 + 4 * index), word);
 
-        startTransfer(&board, channel, 0x0201_0000, 0x0300_0100, @intCast(channel + 1), dma_words);
+        startTransfer(&board, channel, 0x0201_0040, 0x0300_0100, @intCast(channel + 1), dma_words);
         for (0..100) |_| board.internal();
 
         for (words, 0..) |word, index| {
@@ -1724,6 +1747,28 @@ test "an 8-bit write to the upper byte of a DMA control register starts its tran
     for (0..6) |_| board.internal();
 
     try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+}
+
+test "each DMA channel takes its addresses, count and control whole when they are written a byte at a time" {
+    const destination_fixed = 0x0040;
+    const registers = [_]u32{ 0x0201_1140, 0x0202_0504, @as(u32, dma_enabled | destination_fixed) << 16 | 0x0201 };
+
+    for (0..4) |channel| {
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        board.store(u16, 0x0201_1140 + 2 * 0x0200, 0x1234);
+
+        for (registers, 0..) |register, index| {
+            for (0..4) |lane| {
+                const address: u32 = @intCast(dma_0_address + 12 * channel + 4 * index + lane);
+                board.write(u8, address, .nonsequential, @truncate(register >> @intCast(8 * lane)));
+            }
+        }
+        board.internal();
+        board.internal();
+
+        try expectEqual(1 + 0x0201 * (3 + 3) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+        try expectEqual(0x1234, board.load(u16, 0x0202_0504));
+    }
 }
 
 // NBA hw-test, dma/start-delay.
@@ -1782,6 +1827,33 @@ test "a transfer from ROM opens a burst with its first read and continues it wit
     try expectEqual(0x3333_2222_1111, board.load(u32, 0x0300_0100) | @as(u64, board.load(u16, 0x0300_0104)) << 32);
 }
 
+test "a transfer of words from ROM continues its burst from one word to the next" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+
+    startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 2, dma_words);
+    board.internal();
+    board.internal();
+
+    try expectEqual(1 + (5 + 3 + 1) + (3 + 3 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(.{ 0x2222_1111, 0x4444_3333 }, .{ board.load(u32, 0x0300_0100), board.load(u32, 0x0300_0104) });
+}
+
+test "a channel that follows another onto ROM opens a burst of its own" {
+    const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
+    var board: Board = .powerOn(&zeroed_bios, &rom);
+    const dma_2_address = dma_0_address + 2 * 12;
+    board.write(u32, dma_2_address, .nonsequential, 0x0800_0004);
+    board.write(u32, dma_2_address + 4, .nonsequential, 0x0300_0104);
+
+    startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 1, 0);
+    board.write(u32, dma_2_address + 8, .nonsequential, dma_enabled << 16 | 1);
+    board.internal();
+
+    try expectEqual(1 + (5 + 1) + (5 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(.{ 0x1111, 0x3333 }, .{ board.load(u16, 0x0300_0100), board.load(u16, 0x0300_0104) });
+}
+
 // alyosha-tas gba-tests, Bus/DMA_Outside_Bios_Bus.
 test "a transfer from the BIOS reads nothing, even while the CPU could" {
     const bios = imageHolding(bios_size, &.{0x4433_2211});
@@ -1800,15 +1872,19 @@ test "a transfer from the BIOS reads nothing, even while the CPU could" {
 test "a transfer's accesses leave their values on the bus as the CPU's do" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u32, 0x0200_0000, 0x4433_2211);
-    board.store(u32, 0x0200_0004, 0x8877_6655);
+    board.store(u16, 0x0300_0002, 0xBBAA);
 
-    startTransfer(&board, 0, 0x0200_0000, 0x0200_0100, 1, dma_words);
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 1, dma_words);
     for (0..2 + 1 + 6) |_| board.internal();
     try expectEqual(0x4433_2211, board.bus_latch);
-    startTransfer(&board, 0, 0x0200_0004, 0x0200_0100, 1, 0);
-    for (0..20) |_| board.internal();
+    for (0..1 + 1) |_| board.internal();
+    try expectEqual(0x4433_2211, board.on_chip_ram_latch);
 
-    try expectEqual(0x6655_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    startTransfer(&board, 0, 0x0300_0002, 0x0200_0100, 1, 0);
+    for (0..2 + 1 + 1) |_| board.internal();
+    try expectEqual(0xBBAA_2211, board.bus_latch);
+    for (0..3 + 1) |_| board.internal();
+    try expectEqual(0xBBAA_BBAA, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
 test "an access the CPU has locked does not wait for a transfer, and the first one after the unlock does" {
@@ -1864,4 +1940,17 @@ test "a halted board runs a transfer and wakes on its interrupt" {
     _ = try idlesUntilResumed(&board);
 
     try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+test "the cycle in which a halted board wakes goes to a transfer that holds the bus" {
+    var board = executingBios();
+    board.write(u16, interrupt_enable_address, .nonsequential, dma_0_interrupt);
+    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
+    startTransfer(&board, 1, 0x0300_0000, 0x0300_0100, 4, 0);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    try expectEqual(1, try idlesUntilResumed(&board));
+
+    try expectEqual(4 * (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
 }

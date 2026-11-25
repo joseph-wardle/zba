@@ -219,7 +219,7 @@ test "alyosha DMA_IWRAM_Bus" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_IWRAM_Bus.gba"), 0x0800_022C, 12));
 }
 
-// This ROM also passes when the byte it checks reads zero; a test in src/Board.zig pins what a transfer from the BIOS reads.
+// This ROM also passes when no transfer runs or the byte it checks reads zero; a test in src/Dma.zig pins which sources are not read.
 test "alyosha DMA_Outside_Bios_Bus" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_Outside_Bios_Bus.gba"), 0x0800_0218, 12));
 }
@@ -240,6 +240,7 @@ test "alyosha dma_long" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/dma_long.gba"), 0x0800_0190, 12));
 }
 
+// This ROM also passes when no transfer runs.
 test "alyosha dma_from_bios" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/dma_from_bios.gba"), 0x0800_026C, 12));
 }
@@ -267,7 +268,7 @@ test "nba irq-delay" {
     try std.testing.expectEqual(.{ 3, 3 }, try testsRunAndPassed(@embedFile("nba/irq-delay.gba"), 0x0300_011C, 0x0300_03E8));
 }
 
-// The fourth check times a DMA started inside Nintendo's CpuSet, which emibios's does not match; the counters do not say which check failed.
+// The fourth check halts by a DMA write, after which the CPU here still finishes its instruction and reads 4150 for 4154.
 test "nba haltcnt" {
     try std.testing.expectEqual(.{ 6, 5 }, try testsRunAndPassed(@embedFile("nba/haltcnt.gba"), 0x0300_02EC, 0x0300_04EC));
 }
@@ -288,7 +289,7 @@ test "nba bus 128kb-boundary" {
     try std.testing.expectEqual(.{ 18, 18 }, try testsRunAndPassed(@embedFile("nba/128kb-boundary.gba"), 0x0300_0210, 0x0300_03DC));
 }
 
-// The second and third checks read OAM, which is not built; the counters do not say which check failed.
+// The first and second checks read OAM, which is not built; the counters do not say which check failed.
 test "nba dma burst-into-tears" {
     try std.testing.expectEqual(.{ 3, 1 }, try testsRunAndPassed(@embedFile("nba/burst-into-tears.gba"), 0x0300_00A4, 0x0300_0234));
 }

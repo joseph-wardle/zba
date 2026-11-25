@@ -78,7 +78,7 @@ pub fn answeredFrom(bus: *const CartridgeBus, comptime Data: type) u32 {
     return bus.continues_at - @sizeOf(Data);
 }
 
-// NBA hw-test, dma/128kb-boundary.
+// NBA hw-test, bus/128kb-boundary.
 pub fn keepDataBurst(bus: *CartridgeBus, cycles: u8) void {
     if (bus.burst == .data) bus.cpu_holds = cycles;
 }
@@ -254,7 +254,7 @@ test "a save memory access ends a burst" {
     try expectEqual(5, perform(&bus, .data, u16, 0x0800_0002, .sequential));
 }
 
-// NBA hw-test, dma/128kb-boundary.
+// NBA hw-test, bus/128kb-boundary.
 test "the access after one that ends at a 128 KB block is nonsequential, wherever either is" {
     var bus: CartridgeBus = .powerOn();
 
@@ -269,7 +269,7 @@ test "the access after one that ends at a 128 KB block is nonsequential, whereve
     try expectEqual(5, perform(&bus, .data, u16, 0x0801_FFFC, .sequential));
 }
 
-// NBA hw-test, dma/128kb-boundary.
+// NBA hw-test, bus/128kb-boundary.
 test "a data burst kept through an access elsewhere ends on the first idle cycle after it" {
     var bus: CartridgeBus = .powerOn();
     _ = perform(&bus, .data, u16, 0x0800_0000, .nonsequential);

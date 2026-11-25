@@ -289,6 +289,7 @@ fn moveUnit(dma: *Dma, data: u32) Unit {
     if (read.ended == .read) dma.keep(data);
     const write = transferCycle(dma, 1);
     std.debug.assert(read.began.?.access == write.began.?.access);
+    std.debug.assert(read.ended != .read or read.ended.read.address == read.began.?.address);
     return .{
         .source = read.began.?.address,
         .destination = write.ended.wrote.address,
@@ -419,10 +420,16 @@ test "the count is 14 bits wide, or 16 on channel 3" {
     }
 }
 
+test "a count whose 14 bits are zero moves 0x4000 units" {
+    const dma = afterTakingBus(2, 0x0200_0000, 0x0300_0000, 0xC000, enabled);
+
+    try expectEqual(0x4000, dma.channels[2].units_left);
+}
+
 test "a count written in two byte lanes is taken whole" {
     var dma: Dma = .powerOn();
-    dma.writeCount(1, 0x0034, 0x00FF);
-    dma.writeCount(1, 0x1200, 0xFF00);
+    dma.writeCount(1, 0xFF34, 0x00FF);
+    dma.writeCount(1, 0x12FF, 0xFF00);
 
     dma.writeControl(1, enabled, 0xFFFF);
 
@@ -469,6 +476,18 @@ test "an access is made at its address aligned to the unit, and the address step
     try expectEqual(Unit{ .source = 0x0200_0104, .destination = 0x0300_0104, .access = .sequential, .written = 0 }, moveUnit(&whole_words, 0));
 }
 
+test "an address that steps past either end of its 32 bits wraps" {
+    var down = afterTakingBus(1, 0x0000_0000, 0x0300_0000, 2, enabled | source_decrements);
+    _ = moveUnit(&down, 0);
+    try expectEqual(0xFFFF_FFFE, moveUnit(&down, 0).source);
+
+    var up = afterTakingBus(1, 0x0000_0000, 0x0300_0000, 3, enabled | source_decrements);
+    _ = moveUnit(&up, 0);
+    up.writeControl(1, enabled, 0xFFFF);
+    _ = moveUnit(&up, 0);
+    try expectEqual(0x0000_0000, moveUnit(&up, 0).source);
+}
+
 test "a source is 27 bits on channel 0 and a destination 27 bits below channel 3; the rest are 28" {
     for ([_]struct { number: u2, source: u32, destination: u32 }{
         .{ .number = 0, .source = 0x07FF_FF00, .destination = 0x07FF_FF00 },
@@ -487,10 +506,10 @@ test "a source is 27 bits on channel 0 and a destination 27 bits below channel 3
 
 test "an address written in byte lanes is taken whole" {
     var dma: Dma = .powerOn();
-    dma.writeSource(3, .low, 0x0078, 0x00FF);
-    dma.writeSource(3, .low, 0x5600, 0xFF00);
-    dma.writeSource(3, .high, 0x0034, 0x00FF);
-    dma.writeSource(3, .high, 0x0200, 0xFF00);
+    dma.writeSource(3, .low, 0xFF78, 0x00FF);
+    dma.writeSource(3, .low, 0x56FF, 0xFF00);
+    dma.writeSource(3, .high, 0xFF34, 0x00FF);
+    dma.writeSource(3, .high, 0x02FF, 0xFF00);
     dma.writeDestination(3, .high, 0x0300, 0xFFFF);
     dma.writeDestination(3, .low, 0x9ABC, 0xFFFF);
 
@@ -590,6 +609,17 @@ test "a channel enabled for a later start never asks for the bus, even when rewr
 
     try expectEqual(false, dma.holdsBus());
     try expectEqual(enabled, dma.control(0));
+}
+
+test "a channel waiting to start immediately still runs when it is rewritten to start later" {
+    var dma: Dma = .powerOn();
+    program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled);
+    _ = dma.tick();
+
+    dma.writeControl(0, enabled | at_vertical_blank, 0xFFFF);
+    _ = dma.tick();
+
+    try expectEqual(true, dma.holdsBus());
 }
 
 test "addresses and count are taken when the enable bit rises, and writes after that wait for the next rise" {
