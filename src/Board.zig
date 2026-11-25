@@ -126,15 +126,19 @@ const Region = enum {
 
 const rom_range_size = 32 * 1024 * 1024;
 
-// GBATEK, "GBA Memory Map".
 fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) void {
-    const cycles: u32 = switch (Region.of(address)) {
+    const cycles = board.beginAccess(kind, Data, address, access);
+    for (0..cycles) |_| board.tick();
+}
+
+// GBATEK, "GBA Memory Map".
+fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) u32 {
+    return switch (Region.of(address)) {
         .on_board_ram => if (Data == u32) 6 else 3,
         .palette_ram, .video_ram => if (Data == u32) 2 else 1,
         .rom, .save_memory => board.cartridge_bus.begin(kind, Data, address, access),
         .bios, .on_chip_ram, .io, .object_attributes, .unused => 1,
     };
-    for (0..cycles) |_| board.tick();
 }
 
 pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
