@@ -1451,7 +1451,7 @@ test "a halted board resumes in the same cycle with the master enable clear, and
     try expectEqual(false, board.interruptRequested());
 }
 
-// alyosha-tas, "irq/halt_pc_2".
+// NanoBoyAdvance hw-test, "haltcnt"; alyosha-tas, "irq/halt_pc_2".
 test "a board halted with an enabled interrupt flag already set resumes after two cycles" {
     var board = startingTimer0WithItsInterruptEnabled(1);
     for (0..10) |_| board.internal();
@@ -1475,4 +1475,52 @@ test "the Game Pak prefetcher keeps reading while the board is halted" {
     const before = board.cycles;
     for (1..5) |halfword| _ = board.fetch(u16, @intCast(0x0800_0000 + 2 * halfword), .sequential);
     try expectEqual(4, board.cycles - before);
+}
+
+test "a byte written to the halt register with bit 7 clear halts the board whatever its other bits, and leaves the post-boot flag clear" {
+    var board = executingBios();
+
+    board.write(u8, halt_address, .nonsequential, 0x7F);
+
+    try expectEqual(.{ true, false }, .{ board.halted, board.post_boot_flag });
+}
+
+test "a 16-bit write that sets the post-boot flag halts the board as well" {
+    var board = executingBios();
+
+    board.write(u16, post_boot_flag_address, .nonsequential, 0x0001);
+
+    try expectEqual(.{ true, true }, .{ board.halted, board.post_boot_flag });
+}
+
+test "a halt write halts the board once the post-boot flag is set" {
+    var board = executingBios();
+    board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
+
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    try expectEqual(true, board.halted);
+}
+
+test "the post-boot flag stays set when it is written as one again" {
+    var board = executingBios();
+    board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
+
+    board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
+
+    try expectEqual(1, board.read(u8, post_boot_flag_address, .nonsequential));
+}
+
+test "the Game Pak prefetcher reads no faster while the board is halted" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, wait_control_address, .nonsequential, 0x4014);
+    _ = board.fetch(u16, 0x0800_0000, .nonsequential);
+    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    board.idle();
+
+    const before = board.cycles;
+    for (1..5) |halfword| _ = board.fetch(u16, @intCast(0x0800_0000 + 2 * halfword), .sequential);
+    try expectEqual(5, board.cycles - before);
 }

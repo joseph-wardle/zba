@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("nba/irq-delay.gba", .{ .root_source_file = nba.path(b, "irq/irq-delay/irq-delay.gba") });
     roms.addAnonymousImport("nba/haltcnt.gba", .{ .root_source_file = nba.path(b, "haltcnt/haltcnt.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
-    b.step("roms", "Run test ROMs on the board; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
+    b.step("roms", "Run test ROMs on the machine; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
 
 fn pinnedClone(b: *std.Build, url: []const u8, revision: []const u8) std.Build.LazyPath {

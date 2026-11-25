@@ -18,7 +18,7 @@ pub fn powerOn(bus: anytype) Cpu {
         .registers = .power_on,
         .decoded = undefined,
         .decoded_is_interruptible = undefined,
-        .interrupt_requested = undefined,
+        .interrupt_requested = false,
         .fetched = undefined,
         .next_fetch = .sequential,
     };
@@ -28,7 +28,6 @@ pub fn powerOn(bus: anytype) Cpu {
     bus.internal();
     bus.internal();
     cpu.jump(bus, 0);
-    cpu.interrupt_requested = bus.interruptRequested();
     return cpu;
 }
 
@@ -49,6 +48,7 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     } else {
         arm.execute(cpu, bus, opcode);
     }
+    // alyosha-tas, "irq/halt_pc": a CPU woken from halt acts on the request as it stood when it halted.
     cpu.interrupt_requested = bus.interruptRequested();
 }
 
