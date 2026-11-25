@@ -158,6 +158,7 @@ pub fn beginCycle(dma: *Dma) ?Beginning {
             return null;
         },
         .taking_bus, .writing => {
+            if (dma.phase == .writing) dma.finishUnit();
             const next = dma.readyChannel() orelse {
                 dma.phase = .releasing;
                 dma.cycles_left = 1;
@@ -209,19 +210,24 @@ pub fn endCycle(dma: *Dma) Ended {
                 .halfword => (channel.latch >> @intCast(8 * (address & 2))) & 0xFFFF,
                 .word => channel.latch,
             };
-            channel.source = stepped(channel.source, channel.control.source_step, width);
-            channel.destination = stepped(channel.destination, channel.control.destination_step, width);
-            channel.units_left -= 1;
-            if (channel.units_left == 0) {
-                channel.control.enabled = false;
-                channel.request_delay = null;
-            }
             return .{ .wrote = .{ .width = width, .address = address, .data = data } };
         },
         .releasing => {
             dma.phase = .idle;
             return .nothing;
         },
+    }
+}
+
+fn finishUnit(dma: *Dma) void {
+    const channel = &dma.channels[dma.running];
+    const width = channel.control.width;
+    channel.source = stepped(channel.source, channel.control.source_step, width);
+    channel.destination = stepped(channel.destination, channel.control.destination_step, width);
+    channel.units_left -= 1;
+    if (channel.units_left == 0) {
+        channel.control.enabled = false;
+        channel.request_delay = null;
     }
 }
 
@@ -483,8 +489,8 @@ test "an address that steps past either end of its 32 bits wraps" {
 
     var up = afterTakingBus(1, 0x0000_0000, 0x0300_0000, 3, enabled | source_decrements);
     _ = moveUnit(&up, 0);
-    up.writeControl(1, enabled, 0xFFFF);
     _ = moveUnit(&up, 0);
+    up.writeControl(1, enabled, 0xFFFF);
     try expectEqual(0x0000_0000, moveUnit(&up, 0).source);
 }
 
@@ -585,8 +591,8 @@ test "a finished transfer clears its enable bit, repeat set or not, and can be s
     try expectEqual(enabled | repeating, dma.control(2));
 
     _ = moveUnit(&dma, 0);
-    try expectEqual(repeating, dma.control(2));
     _ = transferCycle(&dma, 0);
+    try expectEqual(repeating, dma.control(2));
     for (0..4) |_| _ = dma.tick();
     try expectEqual(false, dma.holdsBus());
 
@@ -671,6 +677,16 @@ test "a channel disabled by its own unit's write gives up the bus after that uni
 
     try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
     try expectEqual(false, dma.holdsBus());
+}
+
+test "a channel whose last unit writes its own enable bit finishes all the same" {
+    var dma = afterTakingBus(0, 0x0200_0000, 0x0400_00BA, 1, enabled);
+
+    _ = moveUnit(&dma, 0);
+    dma.writeControl(0, enabled, 0xFFFF);
+
+    try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
+    try expectEqual(.{ false, 0 }, .{ dma.holdsBus(), dma.control(0) });
 }
 
 test "a transfer with its interrupt enabled requests it in the last cycle of its last write" {
