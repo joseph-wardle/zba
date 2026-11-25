@@ -19,7 +19,7 @@ halted: bool,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
-const bios_size = 16 * 1024;
+pub const bios_size = 16 * 1024;
 
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
     return .{
