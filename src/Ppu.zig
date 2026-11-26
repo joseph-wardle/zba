@@ -33,6 +33,13 @@ pub const Interrupts = struct {
     vertical_count_match: bool = false,
 };
 
+pub const DmaSignal = enum { vertical_blank, horizontal_blank, capture_line, capture_ended };
+
+pub const Events = struct {
+    interrupts: Interrupts = .{},
+    dma_signal: ?DmaSignal = null,
+};
+
 // GBATEK, "LCD Dimensions and Timings".
 const cycles_per_line = 1232;
 const lines_per_frame = 228;
@@ -50,26 +57,37 @@ pub fn powerOn() Ppu {
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
-pub fn tick(ppu: *Ppu) Interrupts {
+pub fn tick(ppu: *Ppu) Events {
     const status = &ppu.display_status;
-    var interrupts: Interrupts = .{};
+    var events: Events = .{};
     ppu.cycle = if (ppu.cycle == cycles_per_line - 1) 0 else ppu.cycle + 1;
     switch (ppu.cycle) {
         0 => {
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             status.horizontal_blank = false;
             status.vertical_blank = ppu.line >= 160 and ppu.line < 227;
+            events.dma_signal = switch (ppu.line) {
+                160 => .vertical_blank,
+                162 => .capture_ended,
+                else => null,
+            };
         },
         1 => {
             status.vertical_count_match = ppu.line == status.compare;
-            interrupts.vertical_blank = ppu.line == 160 and status.vertical_blank_interrupt;
+            events.interrupts.vertical_blank = ppu.line == 160 and status.vertical_blank_interrupt;
         },
-        2 => interrupts.vertical_count_match = status.vertical_count_match and status.vertical_count_match_interrupt,
-        1007 => status.horizontal_blank = true,
-        1008 => interrupts.horizontal_blank = status.horizontal_blank_interrupt,
+        2 => events.interrupts.vertical_count_match = status.vertical_count_match and status.vertical_count_match_interrupt,
+        3 => if (ppu.line >= 2 and ppu.line < 162) {
+            events.dma_signal = .capture_line;
+        },
+        1007 => {
+            status.horizontal_blank = true;
+            if (ppu.line < 160) events.dma_signal = .horizontal_blank;
+        },
+        1008 => events.interrupts.horizontal_blank = status.horizontal_blank_interrupt,
         else => {},
     }
-    return interrupts;
+    return events;
 }
 
 pub fn displayStatus(ppu: *const Ppu) u16 {
@@ -172,7 +190,7 @@ fn tickTimes(ppu: *Ppu, count: usize) void {
 fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
     var raised: Interrupts = .{};
     for (0..count) |_| {
-        const interrupts = ppu.tick();
+        const interrupts = ppu.tick().interrupts;
         raised.vertical_blank = raised.vertical_blank or interrupts.vertical_blank;
         raised.horizontal_blank = raised.horizontal_blank or interrupts.horizontal_blank;
         raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
@@ -259,9 +277,9 @@ test "the vertical blank interrupt is raised once a frame, one cycle after its f
 
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 160 * 1232));
     try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
-    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick());
+    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick().interrupts);
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
-    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick());
+    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick().interrupts);
 }
 
 test "the horizontal blank interrupt is raised on every line, one cycle after its flag rises" {
@@ -271,7 +289,7 @@ test "the horizontal blank interrupt is raised on every line, one cycle after it
     for (0..228) |_| {
         try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 1007));
         try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
-        try expectEqual(Interrupts{ .horizontal_blank = true }, ppu.tick());
+        try expectEqual(Interrupts{ .horizontal_blank = true }, ppu.tick().interrupts);
         try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 224));
     }
 }
@@ -282,15 +300,43 @@ test "the vertical count match interrupt is raised once a frame, one cycle after
 
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 3 * 1232 + 1));
     try expectEqual(vertical_count_match_flag, ppu.displayStatus() & vertical_count_match_flag);
-    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick());
+    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
-    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick());
+    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
 }
 
 test "no interrupt is raised with its enable clear" {
     var ppu: Ppu = .powerOn();
 
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232));
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "a line signals DMA at its cycles 0, 3 and 1007, by where it is in the frame" {
+    for ([_]struct { line: usize, at_0: ?DmaSignal = null, at_3: ?DmaSignal = null, at_1007: ?DmaSignal = null }{
+        .{ .line = 0, .at_1007 = .horizontal_blank },
+        .{ .line = 1, .at_1007 = .horizontal_blank },
+        .{ .line = 2, .at_3 = .capture_line, .at_1007 = .horizontal_blank },
+        .{ .line = 159, .at_3 = .capture_line, .at_1007 = .horizontal_blank },
+        .{ .line = 160, .at_0 = .vertical_blank, .at_3 = .capture_line },
+        .{ .line = 161, .at_3 = .capture_line },
+        .{ .line = 162, .at_0 = .capture_ended },
+        .{ .line = 163 },
+        .{ .line = 227 },
+    }) |row| {
+        var ppu = atStartOfLine(row.line + 227);
+        tickTimes(&ppu, 1231);
+
+        for (0..1232) |cycle| {
+            const expected = switch (cycle) {
+                0 => row.at_0,
+                3 => row.at_3,
+                1007 => row.at_1007,
+                else => null,
+            };
+            try expectEqual(expected, ppu.tick().dma_signal);
+        }
+    }
 }
 
 test "the display status reads back its enables and compare value, changing only the lanes in the mask" {

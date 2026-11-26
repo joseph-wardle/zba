@@ -123,11 +123,11 @@ fn transferCycle(board: *Board) void {
 
 fn tick(board: *Board) void {
     const timer_interrupts = board.timers.tick(board.cycles);
-    const video_interrupts = board.ppu.tick();
+    const video = board.ppu.tick();
     board.interrupts.tick(.{
-        .vertical_blank = video_interrupts.vertical_blank,
-        .horizontal_blank = video_interrupts.horizontal_blank,
-        .vertical_count_match = video_interrupts.vertical_count_match,
+        .vertical_blank = video.interrupts.vertical_blank,
+        .horizontal_blank = video.interrupts.horizontal_blank,
+        .vertical_count_match = video.interrupts.vertical_count_match,
         .timers = timer_interrupts,
         .dma = board.dma.tick(),
     });
