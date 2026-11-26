@@ -161,7 +161,7 @@ const vertical_count_match_interrupt_enable = 0x0020;
 
 fn atStartOfLine(line: usize) Ppu {
     var ppu: Ppu = .powerOn();
-    tickTimes(&ppu, line * cycles_per_line);
+    tickTimes(&ppu, line * 1232);
     return ppu;
 }
 
@@ -185,7 +185,7 @@ test "power-on leaves the display at the start of line 0 with its status zero" {
 
     try expectEqual(0, ppu.verticalCount());
     try expectEqual(0, ppu.displayStatus());
-    tickTimes(&ppu, cycles_per_line - 1);
+    tickTimes(&ppu, 1231);
     try expectEqual(0, ppu.verticalCount());
     tickTimes(&ppu, 1);
     try expectEqual(1, ppu.verticalCount());
@@ -268,7 +268,7 @@ test "the horizontal blank interrupt is raised on every line, one cycle after it
     var ppu: Ppu = .powerOn();
     ppu.writeDisplayStatus(0xFF00 | horizontal_blank_interrupt_enable, 0xFFFF);
 
-    for (0..lines_per_frame) |_| {
+    for (0..228) |_| {
         try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 1007));
         try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
         try expectEqual(Interrupts{ .horizontal_blank = true }, ppu.tick());
@@ -307,8 +307,8 @@ test "the display status reads back its enables and compare value, changing only
 test "a write changes none of the three status flags" {
     var ppu: Ppu = .powerOn();
 
-    ppu.writeDisplayStatus(0x0007, 0xFFFF);
-    try expectEqual(0x0000, ppu.displayStatus());
+    ppu.writeDisplayStatus(0xFF07, 0xFFFF);
+    try expectEqual(0xFF00, ppu.displayStatus());
 
     ppu.writeDisplayStatus(0xA000, 0xFFFF);
     tickTimes(&ppu, 160 * 1232 + 1007);

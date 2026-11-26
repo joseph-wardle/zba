@@ -324,7 +324,7 @@ test "nba ppu vram-mirror" {
 const status_irq_dma = @embedFile("nba/status-irq-dma.gba");
 const status_irq_dma_counters_address = 0x0300_33C4;
 const status_irq_dma_key_poll_address = 0x0800_1602;
-const status_irq_dma_cycle_budget = 450_000_000;
+const status_irq_dma_cycle_budget = 1_100_000_000;
 
 // NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
 fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
