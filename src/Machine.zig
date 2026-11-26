@@ -138,3 +138,17 @@ test "a CPU that halts with the interrupt already requested takes it on waking, 
     try expectEqual(.{ 0, .irq }, .{ machine.cpu.registers.read(5), machine.cpu.registers.cpsr.mode });
     try expectEqual(mov_r5_1_address + 4, machine.cpu.registers.read(14));
 }
+
+test "a key held between two steps is seen by the next read of the key input register" {
+    const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
+    const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
+    const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
+    const bios = biosRunning(&program);
+    var machine: Machine = .powerOn(&bios, &.{});
+    for (0..program.len) |_| machine.step();
+
+    machine.board.keypad.held = .{ .a = true };
+    machine.step();
+
+    try expectEqual(.{ 0x03FF, 0x03FE }, .{ machine.cpu.registers.read(0), machine.cpu.registers.read(4) });
+}

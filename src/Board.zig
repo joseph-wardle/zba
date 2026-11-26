@@ -5,6 +5,7 @@ const Timers = @import("Timers.zig");
 const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
 const Ppu = @import("Ppu.zig");
+const Keypad = @import("Keypad.zig");
 const Board = @This();
 
 cycles: u64,
@@ -20,6 +21,7 @@ timers: Timers,
 interrupts: Interrupts,
 dma: Dma,
 ppu: Ppu,
+keypad: Keypad,
 post_boot_flag: bool,
 halted: bool,
 on_board_ram: [256 * 1024]u8,
@@ -42,6 +44,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .interrupts = .powerOn(),
         .dma = .powerOn(),
         .ppu = .powerOn(),
+        .keypad = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
         .on_board_ram = @splat(0),
@@ -314,6 +317,7 @@ const Register = enum(u10) {
     timer_2_control = 0x10A,
     timer_3_counter = 0x10C,
     timer_3_control = 0x10E,
+    key_input = 0x130,
     interrupt_enable = 0x200,
     interrupt_flags = 0x202,
     wait_control = 0x204,
@@ -344,6 +348,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .timer_2_control => board.timers.control(2),
         .timer_3_counter => board.timers.counter(3),
         .timer_3_control => board.timers.control(3),
+        .key_input => board.keypad.input(),
         .interrupt_enable => board.interrupts.enabled(),
         .interrupt_flags => board.interrupts.flags(),
         .wait_control => board.cartridge_bus.waitControl(),
@@ -2086,4 +2091,14 @@ test "the display control's mode reaches video RAM: 0x18000 repeats the object t
     board.write(u16, display_control_address, .nonsequential, 3);
     try expectEqual(0, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
     try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_0000, .nonsequential));
+}
+
+test "the key input register reads the keypad, and a write to it changes nothing" {
+    const key_input_address = 0x0400_0130;
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.keypad.held = .{ .a = true };
+
+    try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
+    board.write(u16, key_input_address, .nonsequential, 0x0000);
+    try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
 }
