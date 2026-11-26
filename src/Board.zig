@@ -123,7 +123,14 @@ fn transferCycle(board: *Board) void {
 
 fn tick(board: *Board) void {
     const timer_interrupts = board.timers.tick(board.cycles);
-    board.interrupts.tick(.{ .timers = timer_interrupts, .dma = board.dma.tick() });
+    const video_interrupts = board.ppu.tick();
+    board.interrupts.tick(.{
+        .vertical_blank = video_interrupts.vertical_blank,
+        .horizontal_blank = video_interrupts.horizontal_blank,
+        .vertical_count_match = video_interrupts.vertical_count_match,
+        .timers = timer_interrupts,
+        .dma = board.dma.tick(),
+    });
     board.cartridge_bus.tick();
     board.cycles += 1;
 }
@@ -285,6 +292,8 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
     display_control = 0x00,
+    display_status = 0x04,
+    vertical_count = 0x06,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -336,6 +345,8 @@ const Register = enum(u10) {
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
         .display_control => board.ppu.displayControl(),
+        .display_status => board.ppu.displayStatus(),
+        .vertical_count => board.ppu.verticalCount(),
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -363,6 +374,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
         .display_control => board.writeDisplayControl(value, mask),
+        .display_status => board.ppu.writeDisplayStatus(value, mask),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -2091,6 +2103,49 @@ test "the display control's mode reaches video RAM: 0x18000 repeats the object t
     board.write(u16, display_control_address, .nonsequential, 3);
     try expectEqual(0, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
     try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_0000, .nonsequential));
+}
+
+const display_status_address = 0x0400_0004;
+const vertical_count_address = 0x0400_0006;
+
+test "the display status register keeps its enables and compare value, a byte at a time too" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u16, display_status_address, .nonsequential, 0xFFFF);
+    try expectEqual(0xFF38, board.read(u16, display_status_address, .nonsequential) & 0xFFF8);
+    board.write(u8, display_status_address + 1, .nonsequential, 0x12);
+    try expectEqual(0x1238, board.read(u16, display_status_address, .nonsequential) & 0xFFF8);
+    try expectEqual(0x12, board.read(u8, display_status_address + 1, .nonsequential));
+}
+
+test "the vertical count register reads the display's line, and a write to it changes nothing" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    try expectEqual(0, board.read(u16, vertical_count_address, .nonsequential));
+    for (0..1232) |_| board.internal();
+
+    try expectEqual(1, board.read(u16, vertical_count_address, .nonsequential));
+    board.write(u16, vertical_count_address, .nonsequential, 0x00FF);
+    try expectEqual(1, board.read(u16, vertical_count_address, .nonsequential));
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "each video interrupt sets its own interrupt flag, readable two cycles after its status flag" {
+    const cases = [_]struct { u16, u16, u16, u64 }{
+        .{ 0xFF08, 0x0001, 0x0001, 160 * 1232 },
+        .{ 0xFF10, 0x0002, 0x0002, 1007 },
+        .{ 0x0320, 0x0004, 0x0004, 3 * 1232 + 1 },
+    };
+    for (cases) |case| {
+        const display_status, const status_flag, const interrupt_flag, const cycle_status_flag_rises = case;
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        while (board.cycles < cycle_status_flag_rises - 3) board.internal();
+        board.write(u16, display_status_address, .nonsequential, display_status);
+
+        try expectEqual(0, board.read(u16, display_status_address, .nonsequential) & status_flag);
+        try expectEqual(status_flag, board.read(u16, display_status_address, .nonsequential) & status_flag);
+        try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
+        try expectEqual(interrupt_flag, board.read(u16, interrupt_flags_address, .nonsequential));
+    }
 }
 
 test "the key input register reads the keypad, and a write to it changes nothing" {

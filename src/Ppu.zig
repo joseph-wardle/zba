@@ -2,6 +2,9 @@ const std = @import("std");
 const Ppu = @This();
 
 display_control: DisplayControl,
+display_status: DisplayStatus,
+line: u8,
+cycle: u11,
 palette: [0x400]u8,
 video_ram: [0x1_8000]u8,
 object_attributes: [0x400]u8,
@@ -12,13 +15,74 @@ const DisplayControl = packed struct(u16) {
     rest: u13,
 };
 
+// GBATEK, "LCD I/O Interrupts and Status".
+const DisplayStatus = packed struct(u16) {
+    vertical_blank: bool,
+    horizontal_blank: bool,
+    vertical_count_match: bool,
+    vertical_blank_interrupt: bool,
+    horizontal_blank_interrupt: bool,
+    vertical_count_match_interrupt: bool,
+    unused: u2,
+    compare: u8,
+};
+
+pub const Interrupts = struct {
+    vertical_blank: bool = false,
+    horizontal_blank: bool = false,
+    vertical_count_match: bool = false,
+};
+
+// GBATEK, "LCD Dimensions and Timings".
+const cycles_per_line = 1232;
+const lines_per_frame = 228;
+
 pub fn powerOn() Ppu {
     return .{
         .display_control = @fromBackingInt(0),
+        .display_status = @fromBackingInt(0),
+        .line = 0,
+        .cycle = 0,
         .palette = @splat(0),
         .video_ram = @splat(0),
         .object_attributes = @splat(0),
     };
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+pub fn tick(ppu: *Ppu) Interrupts {
+    const status = &ppu.display_status;
+    var interrupts: Interrupts = .{};
+    ppu.cycle = if (ppu.cycle == cycles_per_line - 1) 0 else ppu.cycle + 1;
+    switch (ppu.cycle) {
+        0 => {
+            ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
+            status.horizontal_blank = false;
+            status.vertical_blank = ppu.line >= 160 and ppu.line < 227;
+        },
+        1 => {
+            status.vertical_count_match = ppu.line == status.compare;
+            interrupts.vertical_blank = ppu.line == 160 and status.vertical_blank_interrupt;
+        },
+        2 => interrupts.vertical_count_match = status.vertical_count_match and status.vertical_count_match_interrupt,
+        1007 => status.horizontal_blank = true,
+        1008 => interrupts.horizontal_blank = status.horizontal_blank_interrupt,
+        else => {},
+    }
+    return interrupts;
+}
+
+pub fn displayStatus(ppu: *const Ppu) u16 {
+    return @backingInt(ppu.display_status);
+}
+
+pub fn writeDisplayStatus(ppu: *Ppu, value: u16, mask: u16) void {
+    const writable = mask & 0xFF38;
+    ppu.display_status = @fromBackingInt((@backingInt(ppu.display_status) & ~writable) | (value & writable));
+}
+
+pub fn verticalCount(ppu: *const Ppu) u16 {
+    return ppu.line;
 }
 
 pub fn displayControl(ppu: *const Ppu) u16 {
@@ -86,6 +150,171 @@ fn inMode(mode: u16) Ppu {
     var ppu: Ppu = .powerOn();
     ppu.writeDisplayControl(mode, 0xFFFF);
     return ppu;
+}
+
+const vertical_blank_flag = 0x0001;
+const horizontal_blank_flag = 0x0002;
+const vertical_count_match_flag = 0x0004;
+const vertical_blank_interrupt_enable = 0x0008;
+const horizontal_blank_interrupt_enable = 0x0010;
+const vertical_count_match_interrupt_enable = 0x0020;
+
+fn atStartOfLine(line: usize) Ppu {
+    var ppu: Ppu = .powerOn();
+    tickTimes(&ppu, line * 1232);
+    return ppu;
+}
+
+fn tickTimes(ppu: *Ppu, count: usize) void {
+    _ = raisedWhileTicking(ppu, count);
+}
+
+fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
+    var raised: Interrupts = .{};
+    for (0..count) |_| {
+        const interrupts = ppu.tick();
+        raised.vertical_blank = raised.vertical_blank or interrupts.vertical_blank;
+        raised.horizontal_blank = raised.horizontal_blank or interrupts.horizontal_blank;
+        raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
+    }
+    return raised;
+}
+
+test "power-on leaves the display at the start of line 0 with its status zero" {
+    var ppu: Ppu = .powerOn();
+
+    try expectEqual(0, ppu.verticalCount());
+    try expectEqual(0, ppu.displayStatus());
+    tickTimes(&ppu, 1231);
+    try expectEqual(0, ppu.verticalCount());
+    tickTimes(&ppu, 1);
+    try expectEqual(1, ppu.verticalCount());
+}
+
+test "the vertical count steps every 1232 cycles and returns to 0 after line 227" {
+    var ppu = atStartOfLine(1);
+
+    tickTimes(&ppu, 1231);
+    try expectEqual(1, ppu.verticalCount());
+    tickTimes(&ppu, 1);
+    try expectEqual(2, ppu.verticalCount());
+    tickTimes(&ppu, 225 * 1232);
+    try expectEqual(227, ppu.verticalCount());
+    tickTimes(&ppu, 1231);
+    try expectEqual(227, ppu.verticalCount());
+    tickTimes(&ppu, 1);
+    try expectEqual(0, ppu.verticalCount());
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "the horizontal blank flag rises 1007 cycles into every line and falls when the line ends" {
+    for ([_]usize{ 0, 159, 160, 226, 227 }) |line| {
+        var ppu = atStartOfLine(line);
+
+        tickTimes(&ppu, 1006);
+        try expectEqual(0, ppu.displayStatus() & horizontal_blank_flag);
+        tickTimes(&ppu, 1);
+        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        tickTimes(&ppu, 224);
+        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        tickTimes(&ppu, 1);
+        try expectEqual(0, ppu.displayStatus() & horizontal_blank_flag);
+    }
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "the vertical blank flag is set from the start of line 160 and clear from the start of line 227" {
+    var ppu = atStartOfLine(159);
+
+    tickTimes(&ppu, 1231);
+    try expectEqual(0, ppu.displayStatus() & vertical_blank_flag);
+    tickTimes(&ppu, 1);
+    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    tickTimes(&ppu, 67 * 1232 - 1);
+    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    tickTimes(&ppu, 1);
+    try expectEqual(.{ 227, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_blank_flag });
+    tickTimes(&ppu, 1232);
+    try expectEqual(.{ 0, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_blank_flag });
+}
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "the vertical count match flag changes one cycle after the vertical count" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeDisplayStatus(0x0300, 0xFF00);
+
+    tickTimes(&ppu, 3 * 1232);
+    try expectEqual(.{ 3, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_count_match_flag });
+    tickTimes(&ppu, 1);
+    try expectEqual(vertical_count_match_flag, ppu.displayStatus() & vertical_count_match_flag);
+    tickTimes(&ppu, 1231);
+    try expectEqual(.{ 4, vertical_count_match_flag }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_count_match_flag });
+    tickTimes(&ppu, 1);
+    try expectEqual(0, ppu.displayStatus() & vertical_count_match_flag);
+}
+
+test "the vertical blank interrupt is raised once a frame, one cycle after its flag rises" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeDisplayStatus(0xFF00 | vertical_blank_interrupt_enable, 0xFFFF);
+
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 160 * 1232));
+    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick());
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
+    try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick());
+}
+
+test "the horizontal blank interrupt is raised on every line, one cycle after its flag rises" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeDisplayStatus(0xFF00 | horizontal_blank_interrupt_enable, 0xFFFF);
+
+    for (0..228) |_| {
+        try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 1007));
+        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(Interrupts{ .horizontal_blank = true }, ppu.tick());
+        try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 224));
+    }
+}
+
+test "the vertical count match interrupt is raised once a frame, one cycle after its flag rises" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeDisplayStatus(0x0300 | vertical_count_match_interrupt_enable, 0xFFFF);
+
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 3 * 1232 + 1));
+    try expectEqual(vertical_count_match_flag, ppu.displayStatus() & vertical_count_match_flag);
+    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick());
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
+    try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick());
+}
+
+test "no interrupt is raised with its enable clear" {
+    var ppu: Ppu = .powerOn();
+
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232));
+}
+
+test "the display status reads back its enables and compare value, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+
+    ppu.writeDisplayStatus(0xFFFF, 0xFFFF);
+    try expectEqual(0xFF38, ppu.displayStatus());
+    ppu.writeDisplayStatus(0x1200, 0xFF00);
+    try expectEqual(0x1238, ppu.displayStatus());
+    ppu.writeDisplayStatus(0x0000, 0x00FF);
+    try expectEqual(0x1200, ppu.displayStatus());
+}
+
+test "a write changes none of the three status flags" {
+    var ppu: Ppu = .powerOn();
+
+    ppu.writeDisplayStatus(0xFF07, 0xFFFF);
+    try expectEqual(0xFF00, ppu.displayStatus());
+
+    ppu.writeDisplayStatus(0xA000, 0xFFFF);
+    tickTimes(&ppu, 160 * 1232 + 1007);
+    try expectEqual(0xA007, ppu.displayStatus());
+    ppu.writeDisplayStatus(0x0000, 0x00FF);
+    try expectEqual(0xA007, ppu.displayStatus());
 }
 
 test "power-on leaves the display control and all three memories zero" {
