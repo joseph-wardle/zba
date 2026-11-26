@@ -5,7 +5,7 @@ const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const cycle_budget = 30_000_000;
 
 // GBATEK, "BIOS Reset Functions", SoftReset.
-fn runToFinish(machine: *zba.Machine, finish_address: u32) !void {
+fn startGame(machine: *zba.Machine) void {
     const cpu = &machine.cpu;
     cpu.registers.cpsr = .fromWord(0b000_11111);
     cpu.registers.writeIn(.system, 13, 0x0300_7F00);
@@ -13,9 +13,11 @@ fn runToFinish(machine: *zba.Machine, finish_address: u32) !void {
     cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
     cpu.jump(&machine.board, 0x0800_0000);
     machine.board.post_boot_flag = true;
+}
 
-    while (machine.board.cycles < cycle_budget) {
-        if (cpu.decodedAddress() == finish_address) return;
+fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
+    while (machine.board.cycles < budget) {
+        if (machine.cpu.decodedAddress() == address) return;
         machine.step();
     }
     return error.DidNotFinish;
@@ -23,13 +25,19 @@ fn runToFinish(machine: *zba.Machine, finish_address: u32) !void {
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
     var machine = zba.Machine.powerOn(emibios, rom);
-    try runToFinish(&machine, finish_address);
+    startGame(&machine);
+    try runTo(&machine, finish_address, cycle_budget);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
     var machine = zba.Machine.powerOn(emibios, rom);
-    try runToFinish(&machine, finish_address);
+    startGame(&machine);
+    try runTo(&machine, finish_address, cycle_budget);
+    return counters(&machine, counters_address);
+}
+
+fn counters(machine: *const zba.Machine, counters_address: u32) [2]u32 {
     return .{ machine.board.load(u32, counters_address), machine.board.load(u32, counters_address + 4) };
 }
 
@@ -311,4 +319,49 @@ test "nba dma burst-into-tears" {
 
 test "nba ppu vram-mirror" {
     try std.testing.expectEqual(.{ 10, 10 }, try testsRunAndPassed(@embedFile("nba/vram-mirror.gba"), 0x0300_01C0, 0x0300_03F4));
+}
+
+const status_irq_dma = @embedFile("nba/status-irq-dma.gba");
+const status_irq_dma_counters_address = 0x0300_33C4;
+const status_irq_dma_key_poll_address = 0x0800_1602;
+const status_irq_dma_cycle_budget = 450_000_000;
+
+// NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
+fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
+    machine.board.keypad.held = keys;
+    try runPast(machine, status_irq_dma_key_poll_address);
+    machine.board.keypad.held = .{};
+    try runPast(machine, status_irq_dma_key_poll_address);
+}
+
+fn runPast(machine: *zba.Machine, address: u32) !void {
+    try runTo(machine, address, status_irq_dma_cycle_budget);
+    machine.step();
+}
+
+test "nba ppu status-irq-dma, DISPSTAT" {
+    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
+    startGame(&machine);
+    try press(&machine, .{ .a = true });
+    try runTo(&machine, 0x0800_05E4, status_irq_dma_cycle_budget);
+    try std.testing.expectEqual(.{ 5, 5 }, counters(&machine, status_irq_dma_counters_address));
+}
+
+test "nba ppu status-irq-dma, VCOUNT" {
+    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
+    startGame(&machine);
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .a = true });
+    try runTo(&machine, 0x0800_06B0, status_irq_dma_cycle_budget);
+    try std.testing.expectEqual(.{ 1, 1 }, counters(&machine, status_irq_dma_counters_address));
+}
+
+test "nba ppu status-irq-dma, IRQ (IF)" {
+    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
+    startGame(&machine);
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .a = true });
+    try runTo(&machine, 0x0800_07BC, status_irq_dma_cycle_budget);
+    try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
 }

@@ -1,12 +1,14 @@
 const std = @import("std");
 const Cpu = @import("Cpu.zig");
 const Board = @import("Board.zig");
+const Keypad = @import("Keypad.zig");
 const Machine = @This();
 
 cpu: Cpu,
 board: Board,
 
 pub const bios_size = Board.bios_size;
+pub const Keys = Keypad.Keys;
 
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Machine {
     var board: Board = .powerOn(bios, rom);
