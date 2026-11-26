@@ -4,6 +4,7 @@ const CartridgeBus = @import("CartridgeBus.zig");
 const Timers = @import("Timers.zig");
 const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
+const Ppu = @import("Ppu.zig");
 const Board = @This();
 
 cycles: u64,
@@ -18,6 +19,7 @@ locked: bool,
 timers: Timers,
 interrupts: Interrupts,
 dma: Dma,
+ppu: Ppu,
 post_boot_flag: bool,
 halted: bool,
 on_board_ram: [256 * 1024]u8,
@@ -39,6 +41,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
         .timers = .powerOn(),
         .interrupts = .powerOn(),
         .dma = .powerOn(),
+        .ppu = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
         .on_board_ram = @splat(0),
@@ -201,7 +204,10 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
         },
         .bios => @truncate(board.biosOutput(aligned) >> laneShift(aligned)),
         .rom => board.romData(Data, aligned),
-        .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
+        .palette_ram => board.ppu.readPalette(Data, aligned),
+        .video_ram => board.ppu.readVideoRam(Data, aligned),
+        .object_attributes => board.ppu.readObjectAttributes(Data, aligned),
+        .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
 
@@ -224,15 +230,16 @@ fn romByte(board: *const Board, offset: usize) u8 {
     return @truncate(address_lines >> @intCast(8 * (offset & 1)));
 }
 
-// GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM.
+// GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM, and Bus/DMA_OAM_Bus, for object attribute memory.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
-        .on_board_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
         .rom => if (Data == u32) data else onEveryLane(u16, board.romData(u16, alignedFor(u16, board.cartridge_bus.answeredFrom(Data)))),
         .on_chip_ram => board.on_chip_ram_latch,
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
+        .object_attributes => board.load(u32, alignedFor(u32, aligned)),
         .bios => board.biosOutput(aligned),
-        .palette_ram, .video_ram, .object_attributes, .save_memory, .unused => board.bus_latch,
+        .save_memory, .unused => board.bus_latch,
     };
 }
 
@@ -265,12 +272,16 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
             },
             else => comptime unreachable,
         },
-        .bios, .palette_ram, .video_ram, .object_attributes, .rom, .save_memory, .unused => {},
+        .palette_ram => board.ppu.writePalette(Data, aligned, value),
+        .video_ram => board.ppu.writeVideoRam(Data, aligned, value),
+        .object_attributes => board.ppu.writeObjectAttributes(Data, aligned, value),
+        .bios, .rom, .save_memory, .unused => {},
     }
 }
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
+    display_control = 0x00,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -320,6 +331,7 @@ const Register = enum(u10) {
 
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
+        .display_control => board.ppu.displayControl(),
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -345,6 +357,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
+        .display_control => board.writeDisplayControl(value, mask),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -384,6 +397,12 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
         .post_boot_flag_and_halt => board.writePostBootFlagAndHalt(value, mask),
         else => {},
     }
+}
+
+// GBATEK, "LCD I/O Display Control": bit 3 "can be set only by BIOS opcodes"; clearing it is taken the same way.
+fn writeDisplayControl(board: *Board, value: u16, mask: u16) void {
+    const bios_only: u16 = 0x0008;
+    board.ppu.writeDisplayControl(value, if (board.executing_bios) mask else mask & ~bios_only);
 }
 
 // GBATEK, "GBA System Control"; NanoBoyAdvance hw-test, "haltcnt", for the BIOS-only writes. Stop (bit 15) is not built.
@@ -729,10 +748,10 @@ test "a read from an unused area returns the byte lanes of the last value on the
     try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
 }
 
-test "the unbuilt regions read as the last value on the bus and drop writes" {
+test "save memory reads as the last value on the bus and drops writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
-    for ([_]u32{ 0x0500_0000, 0x0600_0000, 0x0700_0000, 0x0E00_0000, 0x0F00_0000 }) |address| {
+    for ([_]u32{ 0x0E00_0000, 0x0F00_0000 }) |address| {
         board.write(u32, address, .nonsequential, 0x1234_5678);
         board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
 
@@ -1043,7 +1062,7 @@ test "the unused half beside the wait-control register reads as zero and drops w
 test "unbuilt registers and the gaps between registers read as the last value on the bus and drop writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
-    for ([_]u32{ 0x0400_0000, 0x0400_0304, 0x0400_020C, 0x0400_03FC }) |address| {
+    for ([_]u32{ 0x0400_0060, 0x0400_0304, 0x0400_020C, 0x0400_03FC }) |address| {
         board.write(u32, address, .nonsequential, 0x1234_5678);
         board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
 
@@ -1953,4 +1972,118 @@ test "the cycle in which a halted board wakes goes to a transfer that holds the 
     try expectEqual(1, try idlesUntilResumed(&board));
 
     try expectEqual(4 * (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+const display_control_address = 0x0400_0000;
+const palette_address = 0x0500_0000;
+const video_ram_address = 0x0600_0000;
+const object_attributes_address = 0x0700_0000;
+
+test "palette RAM, video RAM and object attribute memory are separate memories, read back at every width" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u32, palette_address, .nonsequential, 0x4433_2211);
+    board.write(u32, video_ram_address, .nonsequential, 0x8877_6655);
+    board.write(u32, object_attributes_address, .nonsequential, 0xCCBB_AA99);
+
+    try expectEqual(0x4433_2211, board.read(u32, palette_address, .nonsequential));
+    try expectEqual(0x8877, board.read(u16, video_ram_address + 2, .nonsequential));
+    try expectEqual(0xAA, board.read(u8, object_attributes_address + 1, .nonsequential));
+}
+
+test "each video memory repeats through its whole region" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u32, 0x05FF_FFFC, .nonsequential, 0x4433_2211);
+    board.write(u32, 0x06FF_7FFC, .nonsequential, 0x8877_6655);
+    board.write(u32, 0x07FF_FFFC, .nonsequential, 0xCCBB_AA99);
+
+    try expectEqual(0x4433_2211, board.read(u32, palette_address + 0x3FC, .nonsequential));
+    try expectEqual(0x8877_6655, board.read(u32, video_ram_address + 0x1_7FFC, .nonsequential));
+    try expectEqual(0xCCBB_AA99, board.read(u32, object_attributes_address + 0x3FC, .nonsequential));
+}
+
+// GBATEK, "Writing 8bit Data to Video Memory"; alyosha-tas gba-tests, memory/PAL_8_bit_writes and memory/VRAM_8_bit_writes.
+test "a byte written to palette RAM or video RAM lands on both bytes of its halfword, and one written to object attribute memory is dropped" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    board.write(u8, palette_address + 1, .nonsequential, 0xAB);
+    board.write(u8, video_ram_address, .nonsequential, 0xCD);
+    board.write(u8, object_attributes_address, .nonsequential, 0xEF);
+
+    try expectEqual(0xABAB, board.read(u16, palette_address, .nonsequential));
+    try expectEqual(0xCDCD, board.read(u16, video_ram_address, .nonsequential));
+    try expectEqual(0x0000, board.read(u16, object_attributes_address, .nonsequential));
+}
+
+test "a 16-bit or 8-bit read from palette RAM or video RAM leaves its whole halfword on both halves of the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, palette_address, 0x4433_2211);
+    board.store(u32, video_ram_address, 0x8877_6655);
+
+    _ = board.read(u16, palette_address + 2, .nonsequential);
+    try expectEqual(0x4433_4433, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u8, video_ram_address + 3, .nonsequential);
+    try expectEqual(0x8877_8877, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "a 32-bit read from palette RAM or video RAM leaves the whole word on the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, palette_address, 0x4433_2211);
+    board.store(u32, video_ram_address, 0x8877_6655);
+
+    _ = board.read(u32, palette_address, .nonsequential);
+    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u32, video_ram_address, .nonsequential);
+    try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+// alyosha-tas gba-tests, Bus/DMA_OAM_Bus.
+test "a read from object attribute memory leaves its whole word on the bus at any width" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u32, object_attributes_address, 0x4433_2211);
+    board.store(u32, object_attributes_address + 4, 0x8877_6655);
+
+    _ = board.read(u8, object_attributes_address + 3, .nonsequential);
+    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u16, object_attributes_address + 6, .nonsequential);
+    try expectEqual(0x8877_6655, board.read(u32, 0x1000_0000, .nonsequential));
+    _ = board.read(u32, object_attributes_address, .nonsequential);
+    try expectEqual(0x4433_2211, board.read(u32, 0x1000_0000, .nonsequential));
+}
+
+test "the display control register reads back what was written, a byte at a time too" {
+    var board = executingBios();
+
+    board.write(u16, display_control_address, .nonsequential, 0xFFFF);
+    try expectEqual(0xFFFF, board.read(u16, display_control_address, .nonsequential));
+    board.write(u8, display_control_address + 1, .nonsequential, 0x12);
+    try expectEqual(0x12FF, board.read(u16, display_control_address, .nonsequential));
+    try expectEqual(0x12, board.read(u8, display_control_address + 1, .nonsequential));
+}
+
+// GBATEK, "LCD I/O Display Control".
+test "bit 3 of the display control register changes only while the CPU fetches from the BIOS" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+
+    _ = board.fetch(u32, 0x0300_0000, .nonsequential);
+    board.write(u16, display_control_address, .nonsequential, 0xFFFF);
+    try expectEqual(0xFFF7, board.read(u16, display_control_address, .nonsequential));
+    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    board.write(u16, display_control_address, .nonsequential, 0xFFFF);
+    try expectEqual(0xFFFF, board.read(u16, display_control_address, .nonsequential));
+    _ = board.fetch(u32, 0x0300_0000, .nonsequential);
+    board.write(u16, display_control_address, .nonsequential, 0x0000);
+    try expectEqual(0x0008, board.read(u16, display_control_address, .nonsequential));
+}
+
+// NanoBoyAdvance hw-test, "vram-mirror".
+test "the display control's mode reaches video RAM: 0x18000 repeats the object tiles in mode 0 and reads zero in mode 3" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u32, video_ram_address + 0x1_0000, .nonsequential, 0x4433_2211);
+
+    try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
+    board.write(u16, display_control_address, .nonsequential, 3);
+    try expectEqual(0, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
+    try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_0000, .nonsequential));
 }

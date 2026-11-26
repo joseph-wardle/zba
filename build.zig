@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
     });
     roms.addAnonymousImport("jsmolka/arm.gba", .{ .root_source_file = jsmolka.path(b, "arm/arm.gba") });
     roms.addAnonymousImport("jsmolka/thumb.gba", .{ .root_source_file = jsmolka.path(b, "thumb/thumb.gba") });
+    roms.addAnonymousImport("jsmolka/memory.gba", .{ .root_source_file = jsmolka.path(b, "memory/memory.gba") });
 
     const alyosha = pinnedClone(b, "https://github.com/alyosha-tas/gba-tests", "66f5f1d60cd7030b600606886c76f5c821ecaf9d");
     roms.addAnonymousImport("alyosha/arm.gba", .{ .root_source_file = alyosha.path(b, "arm/arm.gba") });
@@ -88,6 +89,9 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/prefetcher_dma.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_dma.gba") });
     roms.addAnonymousImport("alyosha/dma_long.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_long.gba") });
     roms.addAnonymousImport("alyosha/dma_from_bios.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_from_bios.gba") });
+    roms.addAnonymousImport("alyosha/PAL_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/PAL_8_bit_writes.gba") });
+    roms.addAnonymousImport("alyosha/VRAM_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/VRAM_8_bit_writes.gba") });
+    roms.addAnonymousImport("alyosha/DMA_OAM_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_OAM_Bus.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
@@ -100,6 +104,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("nba/latch.gba", .{ .root_source_file = nba.path(b, "dma/latch/latch.gba") });
     roms.addAnonymousImport("nba/128kb-boundary.gba", .{ .root_source_file = nba.path(b, "bus/128kb-boundary/128kb-boundary.gba") });
     roms.addAnonymousImport("nba/burst-into-tears.gba", .{ .root_source_file = nba.path(b, "dma/burst-into-tears/burst-into-tears.gba") });
+    roms.addAnonymousImport("nba/vram-mirror.gba", .{ .root_source_file = nba.path(b, "ppu/vram-mirror/vram-mirror.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the machine; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
