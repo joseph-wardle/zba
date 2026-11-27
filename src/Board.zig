@@ -129,7 +129,7 @@ fn tick(board: *Board) void {
         .horizontal_blank = video.interrupts.horizontal_blank,
         .vertical_count_match = video.interrupts.vertical_count_match,
         .timers = timer_interrupts,
-        .dma = board.dma.tick(),
+        .dma = board.dma.tick(video.dma_signal),
     });
     board.cartridge_bus.tick();
     board.cycles += 1;
@@ -1989,6 +1989,45 @@ test "the cycle in which a halted board wakes goes to a transfer that holds the 
     try expectEqual(1, try idlesUntilResumed(&board));
 
     try expectEqual(4 * (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+const dma_at_vertical_blank = 0x1000;
+const dma_at_horizontal_blank = 0x2000;
+const dma_at_video_capture = 0x3000;
+const dma_repeating = 0x0200;
+
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+test "the CPU's first access to begin later than two cycles after a channel's display signal waits for its transfer" {
+    const cases = [_]struct { usize, u16, u64 }{
+        .{ 0, dma_at_vertical_blank, 160 * 1232 },
+        .{ 0, dma_at_horizontal_blank, 1007 },
+        .{ 3, dma_at_video_capture, (228 + 2) * 1232 + 3 },
+    };
+    for (cases) |case| {
+        const channel, const start, const signal_cycle = case;
+        var board: Board = .powerOn(&zeroed_bios, &.{});
+        board.store(u16, 0x0300_0000, 0x1234);
+        startTransfer(&board, channel, 0x0300_0000, 0x0300_0100, 1, start);
+
+        while (board.cycles < signal_cycle) board.internal();
+        try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+        try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+        try expectEqual(0, board.load(u16, 0x0300_0100));
+
+        try expectEqual(1 + (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+        try expectEqual(0x1234, board.load(u16, 0x0300_0100));
+    }
+}
+
+test "a repeating channel set to horizontal blank moves its count on each of a frame's 160 visible lines" {
+    const source_fixed = 0x0100;
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.store(u16, 0x0300_0000, 0x1234);
+    startTransfer(&board, 0, 0x0300_0000, 0x0200_0000, 1, dma_at_horizontal_blank | dma_repeating | source_fixed);
+
+    for (0..228 * 1232) |_| board.internal();
+
+    try expectEqual(.{ 0x1234, 0 }, .{ board.load(u16, 0x0200_0000 + 2 * 159), board.load(u16, 0x0200_0000 + 2 * 160) });
 }
 
 const display_control_address = 0x0400_0000;
