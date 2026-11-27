@@ -22,8 +22,8 @@ const Channel = struct {
     request_delay: ?u2,
 
     fn arm(channel: *Channel, start: Control.Start) void {
-        const waiting = channel.control.enabled and channel.request_delay == null;
-        if (waiting and channel.control.start == start) channel.request_delay = 2;
+        const awaiting_signal = channel.control.enabled and channel.request_delay == null;
+        if (awaiting_signal and channel.control.start == start) channel.request_delay = 2;
     }
 };
 
@@ -823,6 +823,18 @@ test "a channel starts on the signal of its start setting and on no other, and c
     }
 }
 
+test "channel 3 starts at vertical blank and at horizontal blank as the others do" {
+    for ([_]struct { start: u16, signal: Signal }{
+        .{ .start = at_vertical_blank, .signal = .vertical_blank },
+        .{ .start = at_horizontal_blank, .signal = .horizontal_blank },
+    }) |row| {
+        var dma: Dma = .powerOn();
+        program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | row.start);
+
+        try expectEqual(true, asksForBusAfter(&dma, row.signal));
+    }
+}
+
 test "a signal starts no channel that is disabled" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, at_vertical_blank);
@@ -840,7 +852,7 @@ test "the start setting is read when a signal arrives, not when the channel was 
     try expectEqual(true, asksForBusAfter(&dma, .horizontal_blank));
 }
 
-test "a second signal does not delay a channel already waiting for the bus" {
+test "a second signal does not restart the delay of a channel the first has started" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled | at_horizontal_blank);
 

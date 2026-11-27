@@ -1996,7 +1996,7 @@ const dma_at_horizontal_blank = 0x2000;
 const dma_at_video_capture = 0x3000;
 const dma_repeating = 0x0200;
 
-// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+// NBA hw-test, ppu/status-irq-dma.
 test "the CPU's first access to begin later than two cycles after a channel's display signal waits for its transfer" {
     const cases = [_]struct { usize, u16, u64 }{
         .{ 0, dma_at_vertical_blank, 160 * 1232 },
@@ -2019,7 +2019,7 @@ test "the CPU's first access to begin later than two cycles after a channel's di
     }
 }
 
-test "a repeating channel set to horizontal blank moves its count on each of a frame's 160 visible lines" {
+test "a repeating channel set to horizontal blank runs its transfer on each of a frame's 160 visible lines" {
     const source_fixed = 0x0100;
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u16, 0x0300_0000, 0x1234);

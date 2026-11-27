@@ -271,6 +271,50 @@ test "alyosha DMA_OAM_Bus" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_OAM_Bus.gba"), 0x0800_0218, 12));
 }
 
+// This ROM also passes when no transfer starts at horizontal blank.
+test "alyosha DMA_pause_timing_end_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_1.gba"), 0x0800_0230, 12));
+}
+
+test "alyosha DMA_pause_timing_end_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_2.gba"), 0x0800_022C, 12));
+}
+
+// This ROM also passes when no transfer starts at horizontal blank.
+test "alyosha DMA_pause_timing_end_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_3.gba"), 0x0800_0230, 12));
+}
+
+test "alyosha DMA_pause_timing_end_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_4.gba"), 0x0800_0230, 12));
+}
+
+// This ROM also passes when no transfer starts at horizontal blank.
+test "alyosha DMA_pause_timing_mid_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_1.gba"), 0x0800_0268, 12));
+}
+
+test "alyosha DMA_pause_timing_mid_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_2.gba"), 0x0800_0268, 12));
+}
+
+test "alyosha DMA_pause_timing_ROM_to_IWRAM" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba"), 0x0800_0268, 12));
+}
+
+// This ROM also passes when the vertical count it reads is zero, as it would be for a display starting at line 0.
+test "alyosha start_up" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up.gba"), 0x0800_0184, 12));
+}
+
+test "alyosha start_up_vbl" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl.gba"), 0x0800_0184, 12));
+}
+
+test "alyosha start_up_vbl_irq_halt" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl_irq_halt.gba"), 0x0800_022C, 7));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
@@ -377,45 +421,4 @@ test "nba ppu status-irq-dma, DMA" {
     try press(&machine, .{ .a = true });
     try runTo(&machine, 0x0800_08D4, status_irq_dma_cycle_budget);
     try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
-}
-
-test "alyosha DMA_pause_timing_end_1" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_1.gba"), 0x0800_0230, 12));
-}
-
-test "alyosha DMA_pause_timing_end_2" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_2.gba"), 0x0800_022C, 12));
-}
-
-test "alyosha DMA_pause_timing_end_3" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_3.gba"), 0x0800_0230, 12));
-}
-
-test "alyosha DMA_pause_timing_end_4" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_4.gba"), 0x0800_0230, 12));
-}
-
-test "alyosha DMA_pause_timing_mid_1" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_1.gba"), 0x0800_0268, 12));
-}
-
-test "alyosha DMA_pause_timing_mid_2" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_2.gba"), 0x0800_0268, 12));
-}
-
-test "alyosha DMA_pause_timing_ROM_to_IWRAM" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba"), 0x0800_0268, 12));
-}
-
-// This ROM also passes when the vertical count it reads is zero, as it is with the display at line 0.
-test "alyosha start_up" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up.gba"), 0x0800_0184, 12));
-}
-
-test "alyosha start_up_vbl" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl.gba"), 0x0800_0184, 12));
-}
-
-test "alyosha start_up_vbl_irq_halt" {
-    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl_irq_halt.gba"), 0x0800_022C, 7));
 }
