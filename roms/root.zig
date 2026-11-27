@@ -4,7 +4,7 @@ const zba = @import("zba");
 const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const cycle_budget = 30_000_000;
 
-// GBATEK, "BIOS Reset Functions", SoftReset.
+// GBATEK, "BIOS Reset Functions", SoftReset; alyosha-tas gba-tests, ppu/start_up*, for where the display is.
 fn startGame(machine: *zba.Machine) void {
     const cpu = &machine.cpu;
     cpu.registers.cpsr = .fromWord(0b000_11111);
@@ -13,6 +13,8 @@ fn startGame(machine: *zba.Machine) void {
     cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
     cpu.jump(&machine.board, 0x0800_0000);
     machine.board.post_boot_flag = true;
+    machine.board.ppu.line = 126;
+    machine.board.ppu.cycle = 841;
 }
 
 fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
@@ -364,4 +366,56 @@ test "nba ppu status-irq-dma, IRQ (IF)" {
     try press(&machine, .{ .a = true });
     try runTo(&machine, 0x0800_07BC, status_irq_dma_cycle_budget);
     try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
+}
+
+test "nba ppu status-irq-dma, DMA" {
+    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
+    startGame(&machine);
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .down = true });
+    try press(&machine, .{ .a = true });
+    try runTo(&machine, 0x0800_08D4, status_irq_dma_cycle_budget);
+    try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
+}
+
+test "alyosha DMA_pause_timing_end_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_1.gba"), 0x0800_0230, 12));
+}
+
+test "alyosha DMA_pause_timing_end_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_2.gba"), 0x0800_022C, 12));
+}
+
+test "alyosha DMA_pause_timing_end_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_3.gba"), 0x0800_0230, 12));
+}
+
+test "alyosha DMA_pause_timing_end_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_end_4.gba"), 0x0800_0230, 12));
+}
+
+test "alyosha DMA_pause_timing_mid_1" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_1.gba"), 0x0800_0268, 12));
+}
+
+test "alyosha DMA_pause_timing_mid_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_mid_2.gba"), 0x0800_0268, 12));
+}
+
+test "alyosha DMA_pause_timing_ROM_to_IWRAM" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba"), 0x0800_0268, 12));
+}
+
+// This ROM also passes when the vertical count it reads is zero, as it is with the display at line 0.
+test "alyosha start_up" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up.gba"), 0x0800_0184, 12));
+}
+
+test "alyosha start_up_vbl" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl.gba"), 0x0800_0184, 12));
+}
+
+test "alyosha start_up_vbl_irq_halt" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl_irq_halt.gba"), 0x0800_022C, 7));
 }

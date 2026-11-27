@@ -92,6 +92,16 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/PAL_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/PAL_8_bit_writes.gba") });
     roms.addAnonymousImport("alyosha/VRAM_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/VRAM_8_bit_writes.gba") });
     roms.addAnonymousImport("alyosha/DMA_OAM_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_OAM_Bus.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_end_1.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_end_1.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_end_2.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_end_2.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_end_3.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_end_3.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_end_4.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_end_4.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_mid_1.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_mid_1.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_mid_2.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_mid_2.gba") });
+    roms.addAnonymousImport("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_ROM_to_IWRAM.gba") });
+    roms.addAnonymousImport("alyosha/start_up.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up.gba") });
+    roms.addAnonymousImport("alyosha/start_up_vbl.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl.gba") });
+    roms.addAnonymousImport("alyosha/start_up_vbl_irq_halt.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl_irq_halt.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
