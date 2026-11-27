@@ -928,6 +928,8 @@ test "a repeating channel whose count register is zero takes 0x4000 units again,
 test "a repeating channel takes its destination again only with step setting 3, from the register as written by then" {
     for ([_]struct { step: u16, second_destination: u32 }{
         .{ .step = 0, .second_destination = 0x0300_0002 },
+        .{ .step = destination_decrements, .second_destination = 0x02FF_FFFE },
+        .{ .step = destination_fixed, .second_destination = 0x0300_0000 },
         .{ .step = destination_step_3, .second_destination = 0x0300_0100 },
     }) |row| {
         var dma: Dma = .powerOn();
@@ -940,6 +942,23 @@ test "a repeating channel takes its destination again only with step setting 3, 
             try expectEqual(destination, moveUnit(&dma, 0).destination);
             _ = transferCycle(&dma, 0);
         }
+    }
+}
+
+test "a destination taken again is 27 bits below channel 3 and 28 on it" {
+    for ([_]struct { number: u2, destination: u32 }{
+        .{ .number = 2, .destination = 0x07FF_FF00 },
+        .{ .number = 3, .destination = 0x0FFF_FF00 },
+    }) |row| {
+        var dma: Dma = .powerOn();
+        program(&dma, row.number, 0x0200_0000, 0xFFFF_FF00, 1, enabled | repeating | at_horizontal_blank | destination_step_3);
+        try expectEqual(true, asksForBusAfter(&dma, .horizontal_blank));
+        _ = transferCycle(&dma, 0);
+
+        _ = moveUnit(&dma, 0);
+        _ = transferCycle(&dma, 0);
+
+        try expectEqual(row.destination, dma.channels[row.number].destination);
     }
 }
 
@@ -1006,12 +1025,25 @@ test "a capture range that ends with channel 3 disabled ends capturing, so one e
     try expectEqual(false, asksForBusAfter(&dma, .capture_line));
 }
 
-test "a capture range that ends with channel 3 enabled for another start does not begin capturing" {
+test "a capture range that ends with channel 3 disabled, or enabled for another start, does not begin capturing" {
+    for ([_]u16{ repeating | at_special, enabled | repeating | at_horizontal_blank }) |control_at_end| {
+        var dma: Dma = .powerOn();
+        program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, control_at_end);
+
+        _ = dma.tick(.capture_ended);
+        dma.writeControl(3, enabled | repeating | at_special, 0xFFFF);
+
+        try expectEqual(false, asksForBusAfter(&dma, .capture_line));
+    }
+}
+
+test "the end of a capture range leaves channel 3 enabled when it has been set to another start" {
     var dma: Dma = .powerOn();
-    program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_horizontal_blank);
+    program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
+    _ = dma.tick(.capture_ended);
+    dma.writeControl(3, enabled | repeating | at_horizontal_blank, 0xFFFF);
 
     _ = dma.tick(.capture_ended);
-    dma.writeControl(3, enabled | repeating | at_special, 0xFFFF);
 
-    try expectEqual(false, asksForBusAfter(&dma, .capture_line));
+    try expectEqual(enabled | repeating | at_horizontal_blank, dma.control(3));
 }
