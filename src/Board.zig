@@ -1619,7 +1619,10 @@ fn idlesUntilResumed(board: *Board) !usize {
 test "a halted board resumes in the cycle the interrupt request reaches the CPU" {
     var running = startingTimer0WithItsInterruptEnabled(1);
     running.internal();
-    while (!running.interruptRequested()) running.internal();
+    for (0..100) |_| {
+        if (running.interruptRequested()) break;
+        running.internal();
+    } else return error.NeverRequested;
 
     var board = startingTimer0WithItsInterruptEnabled(1);
     board.write(u8, halt_address, .nonsequential, 0x00);
