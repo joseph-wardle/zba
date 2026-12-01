@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ZIG_VERSION: 0.17.1
+      ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: https://code.forgejo.org/actions/cache@v4
+        with:
+          path: |
+            ~/zig
+            ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: zig-${{ env.ZIG_VERSION }}-
+
+      - name: Install Zig
+        run: |
+          [ -x ~/zig/zig ] && exit 0
+          curl -fsSL -o zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256  zig.tar.xz" | sha256sum -c -
+          mkdir -p ~/zig
+          tar -xJf zig.tar.xz -C ~/zig --strip-components=1
+          rm zig.tar.xz
+
+      - run: echo "$HOME/zig" >> "$GITHUB_PATH"
+
+      - name: Check formatting
+        run: zig fmt --check build.zig build.zig.zon src corpus roms
+
+      - name: Test
+        run: zig build test --summary all
