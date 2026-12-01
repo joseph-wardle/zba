@@ -628,7 +628,6 @@ fn aboutToExecute(opcode: u32, address: u32) Cpu {
         .registers = .power_on,
         .decoded = opcode,
         .decoded_is_interruptible = true,
-        .interrupt_requested = false,
         .fetched = ~(address +% 4),
         .next_fetch = .sequential,
     };

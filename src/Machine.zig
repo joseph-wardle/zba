@@ -132,7 +132,7 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     const bios = biosRunning(&program);
     var machine: Machine = .powerOn(&bios, &.{});
     for (0..program.len) |_| machine.step();
-    try expectEqual(.{ true, true }, .{ machine.board.halted, machine.cpu.interrupt_requested });
+    try expectEqual(.{ true, true }, .{ machine.board.halted, machine.board.interruptRequested() });
     try stepUntilRunning(&machine);
 
     machine.step();

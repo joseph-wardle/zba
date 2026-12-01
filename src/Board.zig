@@ -80,6 +80,7 @@ pub fn unlock(board: *Board) void {
 }
 
 pub fn internal(board: *Board) void {
+    board.interrupts.cpuCycleBegins();
     board.freeCycle();
 }
 
@@ -170,6 +171,7 @@ const Region = enum {
 const rom_range_size = 32 * 1024 * 1024;
 
 fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) void {
+    board.interrupts.cpuCycleBegins();
     while (board.dma.holdsBus() and !board.locked) board.freeCycle();
     const cycles = board.beginAccess(kind, Data, address, access);
     for (0..cycles) |_| board.tick();
@@ -1177,6 +1179,20 @@ test "the board requests an interrupt in the third cycle after a timer overflows
     try expectEqual(true, board.interruptRequested());
 }
 
+// alyosha-tas, "Interactions/Internal_Cycle_DMA_IRQ_br".
+test "an access of several cycles sees the interrupt request as it stood when the access began" {
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, interrupt_enable_address, .nonsequential, timer_0_interrupt);
+    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
+    board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
+    for (0..3) |_| board.internal();
+
+    try expectEqual(6, cyclesOf(&board, u32, 0x0200_0000, .nonsequential));
+    try expectEqual(false, board.interruptRequested());
+    board.internal();
+    try expectEqual(true, board.interruptRequested());
+}
+
 test "the CPU takes a timer interrupt before the seventh instruction after starting the timer" {
     const add_r2_r1_0x200: u32 = 0xE281_2C02;
     const mov_r0_8: u32 = 0xE3A0_0008;
@@ -1294,7 +1310,7 @@ fn idlesUntilResumed(board: *Board) !usize {
 }
 
 // alyosha-tas, "irq/halt_pc".
-test "a halted board resumes in the cycle the interrupt request reaches the CPU" {
+test "a halted board resumes in the cycle a running CPU would see the interrupt request" {
     var running = startingTimer0WithItsInterruptEnabled(1);
     running.internal();
     for (0..100) |_| {
@@ -1306,7 +1322,19 @@ test "a halted board resumes in the cycle the interrupt request reaches the CPU"
     board.write(u8, halt_address, .nonsequential, 0x00);
     _ = try idlesUntilResumed(&board);
 
-    try expectEqual(.{ running.cycles, true }, .{ board.cycles, board.interruptRequested() });
+    try expectEqual(running.cycles, board.cycles);
+}
+
+// alyosha-tas, "irq/halt_pc_3": a halted CPU has no cycles of its own to sample in.
+test "a request that rises in the cycle of the halt write is not seen until the first cycle after waking" {
+    var board = startingTimer0WithItsInterruptEnabled(1);
+    for (0..4) |_| board.internal();
+    board.write(u8, halt_address, .nonsequential, 0x00);
+
+    board.idle();
+    try expectEqual(.{ false, false }, .{ board.halted, board.interruptRequested() });
+    board.internal();
+    try expectEqual(true, board.interruptRequested());
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
@@ -1320,6 +1348,7 @@ test "a halted board resumes in the same cycle with the master enable clear, req
     for (0..idles) |_| board.idle();
 
     try expectEqual(.{ false, with_master_enable.cycles }, .{ board.halted, board.cycles });
+    board.internal();
     try expectEqual(false, board.interruptRequested());
 }
 
@@ -1444,6 +1473,34 @@ test "the CPU's first access past two cycles after an enabling write waits out t
     try expectEqual(1 + 2 * (6 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
     try expectEqual(.{ 0x1111_1111, 0x2222_2222 }, .{ board.load(u32, 0x0300_0100), board.load(u32, 0x0300_0104) });
     try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+}
+
+fn enablingInterruptsTwoCyclesBeforeATransferHoldsTheBus() Board {
+    var board = startingTimer0WithItsInterruptEnabled(0);
+    for (0..3) |_| board.internal();
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
+    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
+    board.internal();
+    return board;
+}
+
+// alyosha-tas, "Interactions/Internal_Cycle_DMA_IRQ".
+test "an access that waits out a transfer sees the interrupt request as it stood before the wait" {
+    var board = enablingInterruptsTwoCyclesBeforeATransferHoldsTheBus();
+
+    try expectEqual(1 + 2 * (6 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(false, board.interruptRequested());
+    board.internal();
+    try expectEqual(true, board.interruptRequested());
+}
+
+test "an internal cycle given to a transfer still samples the interrupt request" {
+    var board = enablingInterruptsTwoCyclesBeforeATransferHoldsTheBus();
+
+    board.internal();
+    try expectEqual(false, board.interruptRequested());
+    board.internal();
+    try expectEqual(.{ true, true }, .{ board.interruptRequested(), board.dma.holdsBus() });
 }
 
 test "a CPU access under way when a channel asks for the bus runs to its end first" {
