@@ -183,7 +183,7 @@ test "the program counter wraps at the top of the address space" {
 }
 
 // ARM DDI 0029E, 3.7, for bit 0.
-test "a jump in Thumb state fills the pipeline with two halfword fetches, clearing bit 0 of its target and keeping bit 1" {
+test "a Thumb jump fills the pipeline with two halfword fetches, clearing bit 0 but not bit 1" {
     for ([_]struct { target: u32, first: u32, decoded: u32, fetched: u32 }{
         .{ .target = 0x200, .first = 0x200, .decoded = 0xFDFF, .fetched = 0xFDFD },
         .{ .target = 0x203, .first = 0x202, .decoded = 0xFDFD, .fetched = 0xFDFB },
@@ -279,7 +279,7 @@ test "an interrupt fetches once more, then refills the pipeline from address 0x1
 }
 
 // ARM DDI 0029G, Table 2-3 and Table 2-4.
-test "an interrupt enters IRQ mode with IRQs disabled, keeping the unexecuted instruction's address plus 4 in r14 and the interrupted CPSR in the SPSR" {
+test "IRQ entry: IRQ mode, IRQs off, r14 the unexecuted instruction plus 4, SPSR the old CPSR" {
     var cpu = poweredOnWithIrqsEnabled();
     cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6FFF_FF13);
@@ -302,7 +302,7 @@ fn inThumbStateWithIrqsEnabled(address: u32) Cpu {
 }
 
 // ARM DDI 0029G, Table 6-15.
-test "an interrupt in Thumb state fetches one more halfword, then refills the pipeline from address 0x18 with words" {
+test "an interrupt in Thumb state fetches one more halfword, then refills from 0x18 with words" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
     cpu.interrupt_requested = true;
 
@@ -318,7 +318,7 @@ test "an interrupt in Thumb state fetches one more halfword, then refills the pi
 }
 
 // ARM DDI 0029G, Table 2-3.
-test "an interrupt in Thumb state enters ARM state, keeping the unexecuted instruction's address plus 4 in r14 and the T bit in the SPSR" {
+test "IRQ entry from Thumb: ARM state, r14 the unexecuted instruction plus 4, T set in the SPSR" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
     cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6000_0030);

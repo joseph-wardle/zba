@@ -77,7 +77,7 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
 }
 
-test "the instruction that writes the halt register is the last to run, and each step takes one cycle while the machine stays halted" {
+test "the instruction writing the halt register runs last, and each halted step takes one cycle" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
     var machine: Machine = .powerOn(&bios, &.{});
 
@@ -120,7 +120,7 @@ test "a CPU woken with the master enable clear carries on without an interrupt" 
 }
 
 // alyosha-tas, "irq/halt_pc_2".
-test "a CPU that halts with the interrupt already requested takes it on waking, in place of the next instruction" {
+test "a CPU that halts with the interrupt requested takes it on waking, not the next instruction" {
     const program = [_]u32{
         mov_r1_0x04000000, add_r2_r1_0x200,          mov_r0_8,               strh_r0_at_r2,
         mov_r0_1,          strh_r0_at_r2_plus_8,     msr_cpsr_c_system_mode, add_r1_r1_0x100,

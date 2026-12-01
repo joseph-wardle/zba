@@ -44,7 +44,7 @@ pub const Condition = enum(u4) {
 const expectEqual = std.testing.expectEqual;
 
 // ARM DDI 0029E, Table 4-2.
-test "each condition holds for exactly the documented flag combinations, and the reserved one for none" {
+test "each condition holds for exactly its documented flags, and the reserved one for none" {
     const holds_for_nzcv_0000_to_1111 = [16]*const [16]u8{
         "....xxxx....xxxx",
         "xxxx....xxxx....",

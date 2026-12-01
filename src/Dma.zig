@@ -367,7 +367,7 @@ test "power-on leaves every control register zero and the bus free" {
     try expectEqual(false, dma.holdsBus());
 }
 
-test "a control register reads back its documented bits, the Game Pak request bit only on channel 3" {
+test "a control register reads back its documented bits, the Game Pak bit only on channel 3" {
     var dma: Dma = .powerOn();
 
     for (0..4) |number| dma.writeControl(@intCast(number), 0x7FFF, 0xFFFF);
@@ -447,7 +447,7 @@ test "an access lasts the cycles the board gives it, and ends in the last" {
 }
 
 // alyosha-tas gba-tests, timing/dma_long.
-test "the count is 14 bits, or 16 on channel 3, and zero moves 0x4000 units, or 0x10000, at the enable and at each repeat" {
+test "a count is 14 bits (16 on channel 3), zero meaning 0x4000 (0x10000), at every start" {
     for ([_]struct { number: u2, count: u16, units: u32 }{
         .{ .number = 0, .count = 0, .units = 0x4000 },
         .{ .number = 3, .count = 0, .units = 0x1_0000 },
@@ -498,7 +498,7 @@ test "each address steps up, down or not at all by the unit's size after the wri
     }
 }
 
-test "an access is made at its address aligned to the unit, and the address steps from where it was" {
+test "an access is made at its unit-aligned address, and the address steps from where it was" {
     var halfwords = afterTakingBus(1, 0x0200_0101, 0x0300_0103, 2, enabled);
     _ = moveUnit(&halfwords, 0);
     try expectEqual(Unit{ .source = 0x0200_0102, .destination = 0x0300_0104, .access = .sequential, .written = 0 }, moveUnit(&halfwords, 0));
@@ -520,7 +520,7 @@ test "an address that steps past either end of its 32 bits wraps" {
     try expectEqual(0x0000_0000, moveUnit(&up, 0).source);
 }
 
-test "a source is 27 bits on channel 0 and a destination 27 bits below channel 3, the rest 28, at the enable and at each repeat" {
+test "a source is 27 bits on channel 0, a destination 27 below channel 3, else 28, at each start" {
     for ([_]struct { number: u2, source: u32, destination: u32 }{
         .{ .number = 0, .source = 0x07FF_FF00, .destination = 0x07FF_FF00 },
         .{ .number = 1, .source = 0x0FFF_FF00, .destination = 0x07FF_FF00 },
@@ -557,7 +557,7 @@ test "an address written in byte lanes is taken whole" {
 }
 
 // NBA hw-test, dma/latch.
-test "a halfword read fills both halves of the latch, and a halfword write sends the half its address selects" {
+test "a halfword read fills both latch halves; a halfword write sends the half its address picks" {
     for ([_]struct { width: u16, read: u32, destination: u32, written: u32 }{
         .{ .width = 0, .read = 0xBEEF, .destination = 0x0300_0002, .written = 0xBEEF },
         .{ .width = words, .read = 0x1111_2222, .destination = 0x0300_0000, .written = 0x2222 },
@@ -575,7 +575,7 @@ test "a halfword read fills both halves of the latch, and a halfword write sends
 }
 
 // NBA hw-test, dma/latch.
-test "a source below 0x02000000 takes its cycles but is not read, so the write sends what the latch held" {
+test "a source below 0x02000000 takes its cycles unread, so the write sends what the latch held" {
     var dma = afterTakingBus(1, 0x0200_0000, 0x0300_0000, 1, enabled | words);
     _ = moveUnit(&dma, 0xCAFE_BEEF);
     _ = transferCycle(&dma, 0);
@@ -602,7 +602,7 @@ test "each channel has a latch of its own" {
     try expectEqual(0, moveUnit(&dma, 0).written);
 }
 
-test "an immediate transfer clears its enable bit when it finishes, repeat set or not, and can be started again" {
+test "an immediate transfer clears its enable bit on finishing, repeat or not, and can restart" {
     var dma = afterTakingBus(2, 0x0200_0000, 0x0300_0000, 1, enabled | repeating);
     try expectEqual(enabled | repeating, dma.control(2));
 
@@ -618,7 +618,7 @@ test "an immediate transfer clears its enable bit when it finishes, repeat set o
 }
 
 // alyosha-tas gba-tests, DMA/DMA_Mode_Change.
-test "a channel enabled for a later start does not ask for the bus without its signal, even when rewritten to start immediately" {
+test "a channel enabled for a later start waits for its signal, even if set to start at once" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled | at_vertical_blank);
     for (0..4) |_| _ = dma.tick(null);
@@ -642,7 +642,7 @@ test "a channel waiting to start immediately still runs when it is rewritten to 
     try expectEqual(true, dma.holdsBus());
 }
 
-test "addresses and count are taken when the enable bit rises, and writes after that wait for the next rise" {
+test "addresses and count are taken as the enable bit rises; later writes wait for the next rise" {
     var dma: Dma = .powerOn();
     program(&dma, 1, 0x0200_0000, 0x0300_0000, 1, enabled);
 
@@ -714,7 +714,7 @@ test "a transfer with its interrupt enabled requests it in the last cycle of its
     try expectEqual(0, dma.tick(null));
 }
 
-test "a lower-numbered channel that becomes ready takes the next unit with no idle cycle, and each change of channel opens nonsequentially" {
+test "a lower channel becoming ready cuts in with no idle cycle; each switch is nonsequential" {
     var dma = afterTakingBus(2, 0x0200_0000, 0x0300_0000, 3, enabled);
     try expectEqual(Unit{ .source = 0x0200_0000, .destination = 0x0300_0000, .access = .nonsequential, .written = 0 }, moveUnit(&dma, 0));
 
@@ -762,7 +762,7 @@ test "a signalled channel asks for the bus from the second cycle after its signa
     try expectEqual(true, dma.holdsBus());
 }
 
-test "a channel starts on the signal of its start setting and on no other, and none set to special starts from power-on" {
+test "a channel starts on its start setting's signal alone; special starts none from power-on" {
     for ([_]struct { start: u16, started_by: ?Signal }{
         .{ .start = at_vertical_blank, .started_by = .vertical_blank },
         .{ .start = at_horizontal_blank, .started_by = .horizontal_blank },
@@ -820,7 +820,7 @@ test "a signal for the channel that is running changes nothing" {
 }
 
 // NBA hw-test, ppu/status-irq-dma.
-test "a signalled transfer without repeat clears its enable bit when it finishes, and the next signal starts nothing" {
+test "a signalled transfer without repeat clears its enable bit; the next signal starts nothing" {
     var dma: Dma = .powerOn();
     program(&dma, 1, 0x0200_0000, 0x0300_0000, 1, enabled | at_vertical_blank);
     try expectEqual(true, asksForBusAfter(&dma, .vertical_blank));
@@ -833,7 +833,7 @@ test "a signalled transfer without repeat clears its enable bit when it finishes
     try expectEqual(false, asksForBusAfter(&dma, .vertical_blank));
 }
 
-test "a repeating channel keeps its enable bit and runs again on each signal, its source going on from where it stopped" {
+test "a repeating channel stays enabled and reruns on each signal, its source continuing" {
     var dma: Dma = .powerOn();
     program(&dma, 1, 0x0200_0000, 0x0300_0000, 2, enabled | repeating | at_horizontal_blank);
 
@@ -849,7 +849,7 @@ test "a repeating channel keeps its enable bit and runs again on each signal, it
     }
 }
 
-test "a repeating channel takes its count again as its transfer finishes, from the register as written by then" {
+test "a repeating channel retakes its count on finishing, from the register as written by then" {
     var dma: Dma = .powerOn();
     program(&dma, 1, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_horizontal_blank);
     try expectEqual(true, asksForBusAfter(&dma, .horizontal_blank));
@@ -865,7 +865,7 @@ test "a repeating channel takes its count again as its transfer finishes, from t
     try expectEqual(2, unitsMoved(&dma));
 }
 
-test "a repeating channel takes its destination again only with step setting 3, from the register as written by then" {
+test "a repeating channel retakes its destination only with step setting 3, as written by then" {
     for ([_]struct { step: u16, second_destination: u32 }{
         .{ .step = 0, .second_destination = 0x0300_0002 },
         .{ .step = destination_decrements, .second_destination = 0x02FF_FFFE },
@@ -886,7 +886,7 @@ test "a repeating channel takes its destination again only with step setting 3, 
 }
 
 // NBA hw-test, ppu/status-irq-dma.
-test "channel 3 set to video capture starts on a capture line only once a capture range has ended with it enabled" {
+test "channel 3 set to capture starts on a capture line only after a range ends with it enabled" {
     var dma: Dma = .powerOn();
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
     try expectEqual(false, asksForBusAfter(&dma, .capture_line));
@@ -910,7 +910,7 @@ test "video capture starts channel 3 alone" {
     try expectEqual(.{ enabled | at_special, enabled | at_special, enabled | at_special, at_special }, .{ dma.control(0), dma.control(1), dma.control(2), dma.control(3) });
 }
 
-test "the end of a capture range takes the bus request from a capturing channel 3 that has not run" {
+test "a capture range's end withdraws the request of a capturing channel 3 that has not run" {
     var dma: Dma = .powerOn();
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
     _ = dma.tick(.capture_ended);
@@ -921,7 +921,7 @@ test "the end of a capture range takes the bus request from a capturing channel 
     try expectEqual(false, dma.holdsBus());
 }
 
-test "the end of a capture range begins capturing if channel 3 is enabled to capture, or, if capturing, ends it, disabling channel 3 if still set to capture" {
+test "a capture range's end begins or ends capturing, disabling a channel 3 still set to capture" {
     const capture = enabled | repeating | at_special;
     const disabled = repeating | at_special;
     const elsewhere = enabled | repeating | at_horizontal_blank;

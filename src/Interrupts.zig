@@ -218,7 +218,7 @@ test "a master enable written over an enabled set flag is requested in the third
     try expectEqual(true, interrupts.requested());
 }
 
-test "a cleared master enable withdraws the request after three cycles and leaves the flag waking" {
+test "a cleared master enable withdraws the request after three cycles, the flag still waking" {
     var interrupts = requesting();
 
     interrupts.writeMasterEnabled(0, 0xFFFF);
@@ -275,7 +275,7 @@ test "the master enable keeps bit 0 of its low lane and nothing else" {
 }
 
 // alyosha-tas, "irq/IF".
-test "an acknowledged flag reads clear after one cycle, stops waking after two and withdraws the request after three" {
+test "an acknowledge clears the flag after a cycle, the wake after two, the request after three" {
     var interrupts = requesting();
 
     interrupts.acknowledge(timer_0, 0xFFFF);

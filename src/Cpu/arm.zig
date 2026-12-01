@@ -744,7 +744,7 @@ test "a taken branch fetches once more, then refills the pipeline from its targe
     try expectEqual(0, cpu.registers.read(14));
 }
 
-test "a branch offset is a signed count of words from two instructions ahead, and the target wraps around the address space" {
+test "a branch target is PC+8 plus a signed word offset, wrapping around the address space" {
     for ([_]struct { opcode: u32, address: u32, target: u32 }{
         .{ .opcode = 0xEAFF_FFFE, .address = 0x100, .target = 0x100 },
         .{ .opcode = 0xEA7F_FFFF, .address = 0x100, .target = 0x0200_0104 },
@@ -797,7 +797,7 @@ const bx_r0: u32 = 0xE12F_FF10;
 const bx_pc: u32 = 0xE12F_FF1F;
 
 // ARM DDI 0029G, Table 6-3.
-test "a branch and exchange to an odd address enters Thumb state and refills the pipeline with halfwords" {
+test "BX to an odd address enters Thumb state and refills with halfword fetches" {
     var cpu = aboutToExecute(bx_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x6000_0093);
     cpu.registers.write(0, 0x201);
@@ -846,7 +846,7 @@ const bx_r0_into_r1: u32 = 0xE12F_1F10;
 const bx_r0_into_r1_with_no_mask_and_bit_21_clear: u32 = 0xE100_1F10;
 
 // png183 gba-tests, arm/branches.asm, tests 60 to 62.
-test "a branch and exchange with a destination other than r15 writes the register there and the T bit, refilling nothing" {
+test "BX with Rd other than r15 writes Rd and the T bit without a refill" {
     var cpu = aboutToExecute(bx_r0_into_r1, 0x100);
     cpu.registers.write(0, 0x0300_0001);
 
@@ -864,7 +864,7 @@ test "a branch and exchange with a destination other than r15 writes the registe
 }
 
 // png183 gba-tests, arm/branches.asm, test 78.
-test "a branch and exchange with an empty mask and a destination other than r15 only copies the register" {
+test "BX with an empty mask and Rd other than r15 only copies Rm to Rd" {
     var cpu = aboutToExecute(bx_r0_into_r1_with_no_mask_and_bit_21_clear, 0x100);
     cpu.registers.write(0, 0xF000_00F1);
 
@@ -888,7 +888,7 @@ const bx_r0_with_mask_1011: u32 = 0xE12B_FF10;
 const bx_r0_with_mask_1101: u32 = 0xE12D_FF10;
 
 // png183 gba-tests, arm/branches.asm, tests 63 to 74.
-test "a branch and exchange writes Rm to the CPSR bytes its mask selects, the control byte only outside User mode, or only bit 0 to the T bit when the mask has bits 3 and 0" {
+test "BX writes Rm to its mask's CPSR bytes, never control in User mode; mask 1xx1 writes only T" {
     for ([_]struct { opcode: u32, before: u32, r0: u32, cpsr: u32, target: u32, width: u16 }{
         .{ .opcode = bx_r0_with_mask_1001, .before = 0x1F, .r0 = 0xF300_00D1, .cpsr = 0x0000_003F, .target = 0xF300_00D0, .width = 16 },
         .{ .opcode = bx_r0_with_mask_1001, .before = 0x1F, .r0 = 0xF300_00F0, .cpsr = 0x0000_001F, .target = 0xF300_00F0, .width = 32 },
@@ -1076,7 +1076,7 @@ const bics_r0_r1_r2: u32 = 0xE1D1_0002;
 const mvns_r0_r2: u32 = 0xE1F0_0002;
 
 // ARM DDI 0029E, Table 4-3 and 4.5.1.
-test "each operation combines r1 = 5 and r2 = 3, or r1 with itself, into its documented result and flags" {
+test "each data-processing operation gives its documented result and flags" {
     const untouched = 0xDEAD_BEEF;
 
     for ([_]struct { opcode: u32, carry_in: bool, r0: u32, nzcv: u4 }{
@@ -1136,7 +1136,7 @@ const movs_r0_0xff000000: u32 = 0xE3B0_04FF;
 const movs_r0_0x3fc: u32 = 0xE3B0_0FFF;
 
 // ARM DDI 0029E, 4.5.3.
-test "an immediate is eight bits rotated right by twice the rotate field, carrying out bit 31 when rotated" {
+test "an immediate rotates 8 bits right by twice its rotate field; a rotation carries out bit 31" {
     for ([_]struct { opcode: u32, carry_in: bool, r0: u32, carry: bool }{
         .{ .opcode = movs_r0_0xff, .carry_in = false, .r0 = 0xFF, .carry = false },
         .{ .opcode = movs_r0_0xff, .carry_in = true, .r0 = 0xFF, .carry = true },
@@ -1219,7 +1219,7 @@ const add_r0_pc_r2_lsl_r3: u32 = 0xE08F_0312;
 const mov_r0_pc_lsl_r3: u32 = 0xE1A0_031F;
 
 // ARM DDI 0029E, 4.5.5.
-test "with a shift by a register, r15 as either operand reads as the instruction's address plus 12" {
+test "with a register-specified shift, r15 as either operand reads as PC+12" {
     var cpu = aboutToExecute(add_r0_pc_r2_lsl_r3, 0x100);
     var bus: RecordingBus = .{};
     cpu.step(&bus);
@@ -1282,7 +1282,7 @@ test "with the S bit and destination r15, the current mode's SPSR becomes the CP
     }, bus.recorded());
 }
 
-test "with the S bit and destination r15, an SPSR in Thumb state refills the pipeline with halfword fetches" {
+test "an S-bit write to r15 from a Thumb-state SPSR refills with halfword fetches" {
     var cpu = aboutToExecute(subs_pc_r14_4, 0x100);
     cpu.registers.cpsr.mode = .irq;
     cpu.registers.write(14, 0x204);
@@ -1330,7 +1330,7 @@ test "with the S bit and destination r15 in a mode without an SPSR, the flags ta
 const teqp_r1_r2: u32 = 0xE131_F002;
 
 // ARM DDI 0029E, 4.5.6.
-test "a test operation with destination r15 makes the SPSR the CPSR without refilling the pipeline" {
+test "a test operation into r15 makes the SPSR the CPSR without refilling the pipeline" {
     var cpu = aboutToExecute(teqp_r1_r2, 0x100);
     cpu.registers.cpsr.mode = .supervisor;
     cpu.registers.write(15, 0x104);
@@ -1346,7 +1346,7 @@ test "a test operation with destination r15 makes the SPSR the CPSR without refi
     try expectEqual(0x108, cpu.registers.read(15));
 }
 
-test "a test operation with destination r15 that sets the T bit refills nothing and leaves r15 a halfword past the last fetch" {
+test "a test into r15 that sets T refills nothing, leaving r15 a halfword past the last fetch" {
     var cpu = aboutToExecute(teqp_r1_r2, 0x100);
     cpu.registers.cpsr.mode = .supervisor;
     cpu.registers.writeSpsr(.fromWord(0x0000_0030));
@@ -1426,7 +1426,7 @@ test "a multiply without the accumulate bit ignores Rn" {
 }
 
 // ARM DDI 0029E, 4.7 and 4.7.2; for the carry, bmchtech.github.io/post/multiply.
-test "a multiply with the S bit sets N and Z from the result, C from the multiplier array, and leaves V" {
+test "MULS sets N and Z from the result and C from the multiplier array, and keeps V" {
     for ([_]struct { opcode: u32, r1: u32, r2: u32, r3: u32, overflow_in: bool, r0: u32, nzcv: u4 }{
         .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = false, .r0 = 15, .nzcv = 0b0000 },
         .{ .opcode = muls_r0_r1_r2, .r1 = 5, .r2 = 3, .r3 = 7, .overflow_in = true, .r0 = 15, .nzcv = 0b0001 },
@@ -1488,7 +1488,7 @@ test "r15 as any operand of a multiply reads as the instruction's address plus 1
 const mul_pc_r1_r2: u32 = 0xE00F_0291;
 const muls_pc_r1_r2: u32 = 0xE01F_0291;
 
-test "a multiply whose destination is r15 refills the pipeline from its result after the internal cycles" {
+test "MUL into r15 refills from its result after the internal cycles" {
     var cpu = aboutToExecute(mul_pc_r1_r2, 0x100);
     cpu.registers.write(1, 0x10);
     cpu.registers.write(2, 0x20);
@@ -1505,7 +1505,7 @@ test "a multiply whose destination is r15 refills the pipeline from its result a
     try expectEqual(0x204, cpu.registers.read(15));
 }
 
-test "a multiply with the S bit and destination r15 sets the flags and leaves the rest of the CPSR" {
+test "MULS into r15 sets the flags and leaves the rest of the CPSR" {
     var cpu = aboutToExecute(muls_pc_r1_r2, 0x100);
     cpu.registers.cpsr.mode = .irq;
     cpu.registers.write(1, 0);
@@ -1583,7 +1583,7 @@ test "a long multiply accumulate spends one more internal cycle again" {
 }
 
 // ARM DDI 0029E, 4.8.
-test "each long multiply leaves its 64-bit result with the low half in RdLo and the high half in RdHi" {
+test "each long multiply puts its 64-bit result's low half in RdLo and high half in RdHi" {
     for ([_]struct { opcode: u32, r0: u32, r1: u32 }{
         .{ .opcode = umull_r0_r1_r2_r3, .r0 = 0xFFFF_FFFE, .r1 = 1 },
         .{ .opcode = umlal_r0_r1_r2_r3, .r0 = 3, .r1 = 3 },
@@ -1605,7 +1605,7 @@ test "each long multiply leaves its 64-bit result with the low half in RdLo and 
 }
 
 // ARM DDI 0029E, 4.8.2; for the carry, bmchtech.github.io/post/multiply.
-test "a long multiply with the S bit sets N from bit 63, Z only when all 64 bits are zero, C from the multiplier array, and leaves V" {
+test "long multiply flags: N is bit 63, Z all 64 bits, C from the multiplier array, V kept" {
     for ([_]struct { opcode: u32, r0: u32, r1: u32, r2: u32, r3: u32, overflow_in: bool = false, nzcv: u4 }{
         .{ .opcode = umulls_r0_r1_r2_r3, .r0 = 5, .r1 = 1, .r2 = 0x8000_0000, .r3 = 1, .nzcv = 0b0000 },
         .{ .opcode = smulls_r0_r1_r2_r3, .r0 = 0, .r1 = 0, .r2 = 0x8000_0000, .r3 = 0x8000_0000, .overflow_in = true, .nzcv = 0b0001 },
@@ -1678,7 +1678,7 @@ test "r15 as either factor of a long multiply reads as the instruction's address
 const umlal_pc_r1_r2_r3: u32 = 0xE0A1_F392;
 const umlal_r0_pc_r2_r3: u32 = 0xE0AF_0392;
 
-test "r15 as either destination of a long multiply accumulate adds the address plus 12, then refills the pipeline from its half of the result" {
+test "a long multiply accumulate into r15 adds PC+12, then refills from that half of the result" {
     for ([_]u32{ umlal_pc_r1_r2_r3, umlal_r0_pc_r2_r3 }) |opcode| {
         var cpu = aboutToExecute(opcode, 0x100);
         cpu.registers.write(2, 0x10);
@@ -1702,7 +1702,7 @@ test "r15 as either destination of a long multiply accumulate adds the address p
 
 const umulls_r0_pc_r2_r3: u32 = 0xE09F_0392;
 
-test "a long multiply with the S bit and a destination of r15 sets the flags and leaves the rest of the CPSR" {
+test "a long multiply with S into r15 sets the flags and leaves the rest of the CPSR" {
     var cpu = aboutToExecute(umulls_r0_pc_r2_r3, 0x100);
     cpu.registers.cpsr.mode = .irq;
     cpu.registers.write(2, 0);
@@ -1776,7 +1776,7 @@ const store_r0_at_r1_plus_4_in_the_signed_byte_slot: u32 = 0xE1C1_00D4;
 const store_r0_at_r1_plus_4_in_the_signed_halfword_slot: u32 = 0xE1C1_00F4;
 
 // ARM DDI 0029G, Table 6-11; ARM DDI 0029E, 4.9.3; png183 gba-tests, arm/halfword_transfer.asm, tests 422 to 426, for the signed slots.
-test "a store follows its fetch with a nonsequential write of the register's bottom 8, 16 or 32 bits at the address as given, and the next fetch is nonsequential" {
+test "a store writes Rd's low 8, 16 or 32 bits where addressed; the next fetch is nonsequential" {
     for ([_]struct { opcode: u32, width: u16, value: u32 }{
         .{ .opcode = str_r0_at_r1_plus_4, .width = 32, .value = 0x1234_5678 },
         .{ .opcode = strh_r0_at_r1_plus_4, .width = 16, .value = 0x5678 },
@@ -1805,7 +1805,7 @@ const ldrb_r0_at_r1_plus_4: u32 = 0xE5D1_0004;
 const ldrsh_r0_at_r1_plus_4: u32 = 0xE1D1_00F4;
 
 // ARM DDI 0029E, 4.9.3, for the word and the byte.
-test "a load from an odd address reads at that address, rotating a word or halfword, sign-extending a signed halfword's high byte and zero-filling a byte" {
+test "at an odd address LDR and LDRH rotate, LDRSH extends the high byte, LDRB zero-fills" {
     for ([_]struct { opcode: u32, width: u16, value: u32, r0: u32 }{
         .{ .opcode = ldr_r0_at_r1_plus_4, .width = 32, .value = 0x4433_2211, .r0 = 0x1144_3322 },
         .{ .opcode = ldrh_r0_at_r1_plus_4, .width = 16, .value = 0x2211, .r0 = 0x1100_0022 },
@@ -1833,7 +1833,7 @@ const ldr_r0_at_r1_then_minus_4: u32 = 0xE411_0004;
 const ldrt_r0_at_r1_then_plus_4: u32 = 0xE4B1_0004;
 
 // ARM DDI 0029E, 4.9.1.
-test "the offset is added or subtracted before or after the transfer, and written back when asked or when after" {
+test "LDR adds or subtracts its offset pre- or post-index, writing back with W or post-indexed" {
     for ([_]struct { opcode: u32, address: u32, r1: u32 }{
         .{ .opcode = ldr_r0_at_r1_plus_4, .address = 0x0300_0104, .r1 = 0x0300_0100 },
         .{ .opcode = ldr_r0_at_r1_plus_0xfff, .address = 0x0300_10FF, .r1 = 0x0300_0100 },
@@ -2003,7 +2003,7 @@ const ldrh_r0_at_pc_then_plus_4: u32 = 0xE0DF_00B4;
 const strh_r0_at_pc_plus_4_writeback: u32 = 0xE1EF_00B4;
 const ldrh_pc_at_pc_plus_4_writeback: u32 = 0xE1FF_F0B4;
 
-test "a load that writes back into r15 refills the pipeline from the instruction's address plus 12 plus the offset" {
+test "a load writing back into r15 refills from PC+12 plus the offset" {
     for ([_]struct { opcode: u32, address: u32, width: u16 }{
         .{ .opcode = ldr_r0_at_pc_plus_4_writeback, .address = 0x10C, .width = 32 },
         .{ .opcode = ldr_r0_at_pc_then_plus_4, .address = 0x108, .width = 32 },
@@ -2027,7 +2027,7 @@ test "a load that writes back into r15 refills the pipeline from the instruction
     }
 }
 
-test "a store that writes back into r15 refills the pipeline the same way, leaving the next fetch sequential" {
+test "a store writing back into r15 refills the same way, leaving the next fetch sequential" {
     for ([_]struct { opcode: u32, width: u16, value: u32 }{
         .{ .opcode = str_r0_at_pc_plus_4_writeback, .width = 32, .value = 0x1234_5678 },
         .{ .opcode = strh_r0_at_pc_plus_4_writeback, .width = 16, .value = 0x5678 },
@@ -2049,7 +2049,7 @@ test "a store that writes back into r15 refills the pipeline the same way, leavi
     }
 }
 
-test "a load into r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
+test "a load into r15 that also writes back into r15 refills once, from the loaded value" {
     for ([_]struct { opcode: u32, width: u16 }{
         .{ .opcode = ldr_pc_at_pc_plus_4_writeback, .width = 32 },
         .{ .opcode = ldrh_pc_at_pc_plus_4_writeback, .width = 16 },
@@ -2073,7 +2073,7 @@ test "a load into r15 that also writes back into r15 refills the pipeline once, 
 const ldrsb_r0_at_r1_plus_4: u32 = 0xE1D1_00D4;
 
 // ARM DDI 0029E, 4.10.3.
-test "an unsigned halfword load fills the top of the register with zeros, a signed load with the sign bit of what it read" {
+test "LDRH zero-extends what it reads, and LDRSH and LDRSB sign-extend it" {
     for ([_]struct { opcode: u32, width: u16, read_data: u32, r0: u32 }{
         .{ .opcode = ldrh_r0_at_r1_plus_4, .width = 16, .read_data = 0x8001, .r0 = 0x0000_8001 },
         .{ .opcode = ldrsh_r0_at_r1_plus_4, .width = 16, .read_data = 0x8001, .r0 = 0xFFFF_8001 },
@@ -2104,7 +2104,7 @@ const ldrh_r0_at_r1_minus_r2: u32 = 0xE111_00B2;
 const ldrh_r0_at_r1_then_plus_r2: u32 = 0xE091_00B2;
 
 // ARM DDI 0029E, 4.10.1.
-test "a halfword transfer's offset is eight bits split across the instruction or a register, applied as a word transfer's is" {
+test "LDRH's offset is a split 8-bit immediate or a register, applied as LDR's is" {
     for ([_]struct { opcode: u32, address: u32, r1: u32 }{
         .{ .opcode = ldrh_r0_at_r1_plus_4, .address = 0x0300_0104, .r1 = 0x0300_0100 },
         .{ .opcode = ldrh_r0_at_r1_plus_0xa5, .address = 0x0300_01A5, .r1 = 0x0300_0100 },
@@ -2147,7 +2147,7 @@ const swp_r0_r0_at_r1: u32 = 0xE101_0090;
 const swpb_r0_r2_at_r1: u32 = 0xE141_0092;
 
 // ARM DDI 0029G, Table 6-14.
-test "a swap follows its fetch with a locked nonsequential read and write, then an internal cycle" {
+test "SWP makes a locked nonsequential read and write, then spends an internal cycle" {
     var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
     cpu.registers.write(1, 0x0300_0000);
     cpu.registers.write(2, 0x8765_4321);
@@ -2171,7 +2171,7 @@ test "a swap follows its fetch with a locked nonsequential read and write, then 
 }
 
 // ARM DDI 0029E, 4.12.
-test "a swap whose source and destination are one register writes its old value and leaves the value read in it" {
+test "SWP with Rd = Rm writes the old Rm and leaves the value read in Rd" {
     var cpu = aboutToExecute(swp_r0_r0_at_r1, 0x100);
     cpu.registers.write(0, 0x8765_4321);
     cpu.registers.write(1, 0x0300_0000);
@@ -2201,7 +2201,7 @@ test "a byte swap reads and writes eight bits, and fills the rest of the destina
 }
 
 // ARM DDI 0029E, 4.12.1.
-test "a word swap at an unaligned address rotates the word it reads and writes the source as it is" {
+test "SWP at an unaligned address rotates the word it reads and writes Rm as it is" {
     var cpu = aboutToExecute(swp_r0_r2_at_r1, 0x100);
     cpu.registers.write(1, 0x0300_0001);
     cpu.registers.write(2, 0x8765_4321);
@@ -2246,7 +2246,7 @@ test "r15 as the base or the source of a swap reads as the instruction's address
     try expectEqual(0x10C, bus.recorded()[3].write.value);
 }
 
-test "a swap whose destination is r15 refills the pipeline from the value read after the internal cycle" {
+test "SWP into r15 refills from the value read after the internal cycle" {
     var cpu = aboutToExecute(swp_pc_r2_at_r1, 0x100);
     cpu.registers.write(1, 0x0300_0000);
 
@@ -2271,7 +2271,7 @@ const ldmia_r0_list_r1_pc: u32 = 0xE890_8002;
 const stmia_r0_list_r1_r5_r7: u32 = 0xE880_00A2;
 
 // ARM DDI 0029G, Table 6-12.
-test "a block load follows its fetch with a nonsequential read, a sequential read for each further register, and an internal cycle" {
+test "LDM makes an N read, an S read per further register, then an internal cycle" {
     var cpu = aboutToExecute(ldmia_r0_list_r1_r5_r7, 0x100);
     cpu.registers.write(0, 0x0300_0000);
 
@@ -2294,7 +2294,7 @@ test "a block load follows its fetch with a nonsequential read, a sequential rea
 }
 
 // ARM DDI 0029G, Table 6-12.
-test "a block load with r15 in the list refills the pipeline from the loaded value after the internal cycle" {
+test "LDM with r15 in the list refills from the loaded value after the internal cycle" {
     var cpu = aboutToExecute(ldmia_r0_list_r1_pc, 0x100);
     cpu.registers.write(0, 0x0300_0000);
 
@@ -2315,7 +2315,7 @@ test "a block load with r15 in the list refills the pipeline from the loaded val
 }
 
 // ARM DDI 0029G, Table 6-13.
-test "a block store follows its fetch with a nonsequential write and a sequential write for each further register, and the next fetch is nonsequential" {
+test "STM makes an N write, an S write per further register, and the next fetch is nonsequential" {
     var cpu = aboutToExecute(stmia_r0_list_r1_r5_r7, 0x100);
     cpu.registers.write(0, 0x0300_0000);
     cpu.registers.write(1, 0x1111_1111);
@@ -2345,7 +2345,7 @@ const ldmdb_r0_list_r1_r5_r7: u32 = 0xE910_00A2;
 const ldmdb_r0_writeback_list_r1_r5_r7: u32 = 0xE930_00A2;
 
 // ARM DDI 0029E, 4.11.2.
-test "each addressing order transfers the lowest register at the lowest address of its block, and moves the base by the block's size when writing back" {
+test "LDM and STM IA, IB, DA and DB put the lowest register lowest and write back the block size" {
     for ([_]struct { opcode: u32, lowest_address: u32, r0: u32 }{
         .{ .opcode = ldmia_r0_list_r1_r5_r7, .lowest_address = 0x1000, .r0 = 0x1000 },
         .{ .opcode = ldmia_r0_writeback_list_r1_r5_r7, .lowest_address = 0x1000, .r0 = 0x100C },
@@ -2375,7 +2375,7 @@ const ldmia_r0_list_r1_r2: u32 = 0xE890_0006;
 const stmia_r0_list_r1_r2: u32 = 0xE880_0006;
 
 // ARM DDI 0029E, 4.11.3.
-test "a block transfer from an unaligned base puts the unaligned addresses on the bus and transfers the words as they are" {
+test "LDM and STM from an unaligned base pass its addresses unaligned and move words unrotated" {
     var cpu = aboutToExecute(ldmia_r0_list_r1_r2, 0x100);
     cpu.registers.write(0, 0x0300_0001);
 
@@ -2404,7 +2404,7 @@ const ldmia_r0_writeback_list_r0_r1: u32 = 0xE8B0_0003;
 const ldmia_r1_writeback_list_r0_r1: u32 = 0xE8B1_0003;
 
 // ARM DDI 0029E, 4.11.6.
-test "a block store that writes back stores its base unchanged when the base is the first register stored" {
+test "STM with writeback stores the original base when the base is the first register stored" {
     var cpu = aboutToExecute(stmia_r0_writeback_list_r0_r1, 0x100);
     cpu.registers.write(0, 0x0300_0000);
 
@@ -2416,7 +2416,7 @@ test "a block store that writes back stores its base unchanged when the base is 
 }
 
 // ARM DDI 0029E, 4.11.6.
-test "a block store stores the written-back base when the base is a later register, and the unchanged base without writeback" {
+test "STM stores the new base when the base is later in the list, the original without writeback" {
     for ([_]struct { opcode: u32, stored: u32 }{
         .{ .opcode = stmia_r1_writeback_list_r0_r1, .stored = 0x0300_0008 },
         .{ .opcode = stmia_r1_list_r0_r1, .stored = 0x0300_0000 },
@@ -2486,7 +2486,7 @@ const stmia_pc_writeback_list_r0_pc: u32 = 0xE8AF_8001;
 const stmdb_pc_writeback_list_pc: u32 = 0xE92F_8000;
 const ldmia_pc_writeback_list_pc: u32 = 0xE8BF_8000;
 
-test "a block load that writes back into r15 refills the pipeline from the instruction's address plus 8 moved by the block's size" {
+test "LDM writing back into r15 refills from PC+8 moved by the block size" {
     var cpu = aboutToExecute(ldmia_pc_writeback_list_r0_r1, 0x100);
 
     var bus: RecordingBus = .{ .read_data = &.{ 0x1111_1111, 0x2222_2222 } };
@@ -2504,7 +2504,7 @@ test "a block load that writes back into r15 refills the pipeline from the instr
     try expectEqual(0x114, cpu.registers.read(15));
 }
 
-test "a block store that writes back into r15 refills the pipeline the same way, leaving the next fetch sequential" {
+test "STM writing back into r15 refills the same way, leaving the next fetch sequential" {
     var cpu = aboutToExecute(stmia_pc_writeback_list_r0, 0x100);
     cpu.registers.write(0, 0x1234_5678);
 
@@ -2521,7 +2521,7 @@ test "a block store that writes back into r15 refills the pipeline the same way,
     try expectEqual(.sequential, cpu.next_fetch);
 }
 
-test "a block store that writes back into r15 stores r15 as the written-back base when it is a later register, and as the address plus 12 when it is the first" {
+test "STM writing back into r15 stores r15 as the new base, or as PC+12 when it is first" {
     var cpu = aboutToExecute(stmia_pc_writeback_list_r0_pc, 0x100);
 
     var bus: RecordingBus = .{};
@@ -2537,7 +2537,7 @@ test "a block store that writes back into r15 stores r15 as the written-back bas
     try expectEqual(RecordingBus.Cycle{ .fetch = .{ .address = 0x104, .width = 32, .access = .nonsequential } }, bus.recorded()[2]);
 }
 
-test "a block load of r15 that also writes back into r15 refills the pipeline once, from the loaded value" {
+test "LDM of r15 that also writes back into r15 refills once, from the loaded value" {
     var cpu = aboutToExecute(ldmia_pc_writeback_list_pc, 0x100);
 
     var bus: RecordingBus = .{ .read_data = &.{0x200} };
@@ -2558,7 +2558,7 @@ const ldmia_r0_list_r8_r13_user_bank: u32 = 0xE8D0_2100;
 const stmia_r0_list_r13_pc_user_bank: u32 = 0xE8C0_A000;
 
 // ARM DDI 0029E, 4.11.4.
-test "a block store with the S bit stores the User registers, whatever the mode and whether or not r15 is in the list" {
+test "STM with S stores the User registers, whatever the mode and whether r15 is in the list" {
     for ([_]struct { opcode: u32, stored: [2]u32 }{
         .{ .opcode = stmia_r0_list_r8_r13_user_bank, .stored = .{ 0x0000_0008, 0x0000_000D } },
         .{ .opcode = stmia_r0_list_r13_pc_user_bank, .stored = .{ 0x0000_000D, 0x10C } },
@@ -2580,7 +2580,7 @@ test "a block store with the S bit stores the User registers, whatever the mode 
 }
 
 // ARM DDI 0029E, 4.11.4.
-test "a block load with the S bit and without r15 loads the User registers and leaves the current mode's" {
+test "LDM with S and without r15 loads the User registers and leaves the current mode's" {
     var cpu = aboutToExecute(ldmia_r0_list_r8_r13_user_bank, 0x100);
     cpu.registers.cpsr.mode = .fiq;
     cpu.registers.write(8, 0xF000_0008);
@@ -2600,7 +2600,7 @@ test "a block load with the S bit and without r15 loads the User registers and l
 const ldmia_r0_list_r13_pc_restore_status: u32 = 0xE8D0_A000;
 
 // ARM DDI 0029E, 4.11.4.
-test "a block load of r15 with the S bit loads the current mode's registers, then makes its SPSR the CPSR" {
+test "LDM of r15 with S loads the current mode's registers, then makes the SPSR the CPSR" {
     var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
     cpu.registers.cpsr.mode = .irq;
     cpu.registers.cpsr.irq_disabled = true;
@@ -2622,7 +2622,7 @@ test "a block load of r15 with the S bit loads the current mode's registers, the
     }, bus.recorded());
 }
 
-test "a block load of r15 with the S bit and an SPSR in Thumb state refills the pipeline with halfword fetches" {
+test "LDM of r15 with S and a Thumb-state SPSR refills with halfword fetches" {
     var cpu = aboutToExecute(ldmia_r0_list_r13_pc_restore_status, 0x100);
     cpu.registers.cpsr.mode = .irq;
     cpu.registers.writeSpsr(.fromWord(0x0000_0030));
@@ -2668,7 +2668,7 @@ test "a block load of r15 with the S bit in a mode without an SPSR leaves the CP
 const stmdb_r13_writeback_list_r0_user_bank: u32 = 0xE96D_0001;
 const ldmia_r13_writeback_list_r0_user_bank: u32 = 0xE8FD_0001;
 
-test "a block transfer of the User registers takes its address from the current mode's base and writes back the User base" {
+test "LDM and STM with S take the current mode's base and write back the User base" {
     var cpu = aboutToExecute(stmdb_r13_writeback_list_r0_user_bank, 0x100);
     cpu.registers.write(13, 0x0300_6000);
     cpu.registers.cpsr.mode = .irq;
@@ -2772,7 +2772,7 @@ test "a software interrupt fetches once more, then refills the pipeline from add
 }
 
 // ARM DDI 0029G, Table 2-3 and Table 2-4.
-test "a software interrupt enters Supervisor mode with IRQs disabled, keeping the following instruction's address in r14 and the interrupted CPSR in the SPSR" {
+test "SWI entry: Supervisor mode, IRQs off, r14 the next instruction, SPSR the old CPSR" {
     for ([_]struct { before: u32, after: u32 }{
         .{ .before = 0xF000_0010, .after = 0xF000_0093 },
         .{ .before = 0x0FFF_FF5F, .after = 0x0FFF_FFD3 },
@@ -2796,7 +2796,7 @@ test "a software interrupt enters Supervisor mode with IRQs disabled, keeping th
 const undefined_instruction: u32 = 0xE600_0010;
 
 // ARM DDI 0029G, Table 6-21.
-test "an undefined instruction fetches once more, spends an internal cycle, then refills the pipeline from address 4" {
+test "an undefined instruction adds an internal cycle, then refills from address 4" {
     var cpu = aboutToExecute(undefined_instruction, 0x100);
 
     var bus: RecordingBus = .{};
@@ -2813,7 +2813,7 @@ test "an undefined instruction fetches once more, spends an internal cycle, then
 }
 
 // ARM DDI 0029G, Table 2-3 and Table 2-4.
-test "an undefined instruction enters Undefined mode with IRQs disabled, keeping the following instruction's address in r14 and the interrupted CPSR in the SPSR" {
+test "undefined entry: Undefined mode, IRQs off, r14 the next instruction, SPSR the old CPSR" {
     var cpu = aboutToExecute(undefined_instruction, 0x100);
     cpu.registers.cpsr = .fromWord(0xAFFF_FF50);
     cpu.registers.write(14, 0x1234_5678);
@@ -2833,7 +2833,7 @@ const mrs_pc_cpsr: u32 = 0xE10F_F000;
 const mrs_lr_cpsr: u32 = 0xE10F_E000;
 
 // ARM DDI 0029E, 4.6.
-test "a status register read copies every bit of the CPSR into the destination and leaves the CPSR as it was" {
+test "MRS copies every bit of the CPSR into Rd and leaves the CPSR as it was" {
     for ([_]u32{ 0xA5A5_A59F, 0x5A5A_5A50, 0x6000_0012 }) |word| {
         var cpu = aboutToExecute(mrs_r0_cpsr, 0x100);
         cpu.registers.cpsr = .fromWord(word);
@@ -2905,7 +2905,7 @@ const msr_spsr_all_r0: u32 = 0xE169_F000;
 const msr_spsr_no_byte_r0: u32 = 0xE160_F000;
 
 // ARM DDI 0029E, 4.6.
-test "a write of the whole CPSR from a register changes the flags, the interrupt disables and the mode" {
+test "MSR of the whole CPSR from a register sets the flags, the interrupt disables and the mode" {
     var cpu = aboutToExecute(msr_cpsr_all_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x6000_00D3);
     cpu.registers.write(0, 0x9000_0012);
@@ -2920,7 +2920,7 @@ test "a write of the whole CPSR from a register changes the flags, the interrupt
 }
 
 // ARM DDI 0029E, 4.6.
-test "a write of the CPSR flags changes the flags alone, from a register or from a rotated immediate" {
+test "MSR of the CPSR flags changes the flags alone, from a register or a rotated immediate" {
     for ([_]u32{ msr_cpsr_flg_r0, msr_cpsr_flg_0xf0000000 }) |opcode| {
         var cpu = aboutToExecute(opcode, 0x100);
         cpu.registers.cpsr = .fromWord(0x0000_00D3);
@@ -2960,7 +2960,7 @@ test "a write of the SPSR changes the current mode's SPSR and leaves the CPSR as
 }
 
 // ARM DDI 0029E, 4.6.1.
-test "a write of the CPSR changes only its top byte in User mode, and every selected byte, reserved bits included, in a privileged mode" {
+test "MSR CPSR writes only the top byte in User mode, else each selected byte, reserved bits too" {
     for ([_]struct { before: u32, source: u32, after: u32 }{
         .{ .before = 0x0000_0010, .source = 0xFFFF_FFDF, .after = 0xFF00_0010 },
         .{ .before = 0x0000_001F, .source = 0xFFFF_FFD3, .after = 0xFFFF_FFD3 },
@@ -3064,7 +3064,7 @@ test "the shift in a status register write leaves the carry flag as it was" {
     try expectEqual(0x0000_0010, @backingInt(cpu.registers.cpsr));
 }
 
-test "a write that sets the CPSR T bit refills nothing and leaves r15 a halfword past the last fetch" {
+test "setting the CPSR T bit refills nothing and leaves r15 a halfword past the last fetch" {
     var cpu = aboutToExecute(msr_cpsr_all_r0, 0x100);
     cpu.registers.cpsr = .fromWord(0x0000_001F);
     cpu.registers.write(0, 0x0000_003F);

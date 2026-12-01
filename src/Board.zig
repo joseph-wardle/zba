@@ -620,7 +620,7 @@ test "a data burst lasts through an access outside the cartridge, of any length"
 }
 
 // NBA hw-test, dma/burst-into-tears.
-test "a sequential ROM read takes its data, and leaves its bus value, from where the burst has reached" {
+test "a sequential ROM read takes its data and bus value from where the burst has reached" {
     const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
     var board: Board = .powerOn(&zeroed_bios, &rom);
 
@@ -632,7 +632,7 @@ test "a sequential ROM read takes its data, and leaves its bus value, from where
     try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
 }
 
-test "the CPU runs a program in ROM, and its fetch after an internal cycle is timed as nonsequential" {
+test "the CPU runs a program in ROM, its fetch after an internal cycle timed as nonsequential" {
     const mov_r0_3: u32 = 0xE3A0_0003;
     const mul_r1_r0_r0: u32 = 0xE001_0090;
     const rom = imageHolding(12, &.{ mov_r0_3, mul_r1_r0_r0, mov_r0_3 });
@@ -655,7 +655,7 @@ test "the CPU runs a program in ROM, and its fetch after an internal cycle is ti
 }
 
 // GBATEK, "GBA Unpredictable Things".
-test "addresses with nothing behind them read the byte lanes of the last value on the bus and drop writes" {
+test "unmapped addresses read the byte lanes of the last value on the bus and drop writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     try expectEqual(0, openBus(&board));
 
@@ -686,7 +686,7 @@ test "a write puts its value on every byte lane of the bus" {
     try expectEqual(0x5544_5544, openBus(&board));
 }
 
-test "a read from a region with a 16-bit bus leaves the halfwords it moved on the bus, a lone one on both halves" {
+test "a read on a 16-bit bus leaves the halfwords it moved on the bus, a lone one on both halves" {
     var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44 });
     board.store(u32, 0x0200_0000, 0x8877_6655);
     board.store(u32, palette_address, 0x4433_2211);
@@ -711,7 +711,7 @@ test "a read from a region with a 16-bit bus leaves the halfwords it moved on th
 }
 
 // alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus.
-test "a read from on-chip RAM puts on the bus what on-chip RAM last drove, with the byte lanes it reads replaced" {
+test "an on-chip RAM read leaves on-chip RAM's last value on the bus, the lanes it read replaced" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u32, 0x0300_0000, 0x4433_2211);
     board.store(u32, 0x0300_0004, 0x8877_6655);
@@ -790,7 +790,7 @@ test "a data read from the BIOS returns the image while the last opcode fetch wa
     try expectEqual(0x77, board.read(u8, 0x0000_0006, .nonsequential));
 }
 
-test "a data read from the BIOS after an opcode fetch from elsewhere returns the last word the BIOS gave" {
+test "a BIOS data read after a fetch from elsewhere returns the last word the BIOS gave" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
     var board: Board = .powerOn(&bios, &.{});
     try expectEqual(0, board.read(u32, 0x0000_0000, .nonsequential));
@@ -979,7 +979,7 @@ fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
     return cpu;
 }
 
-test "with prefetch enabled, an opcode fetch after idle cycles is served by the prefetcher in one cycle" {
+test "with prefetch enabled, a fetch after idle cycles is served by the prefetcher in one cycle" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
@@ -1018,7 +1018,7 @@ test "a write at the address the prefetcher holds is a data access, and leaves n
     try expectEqual(4, cyclesOf(&board, u16, 0x0800_0004, .sequential));
 }
 
-test "the prefetcher is given the fetch address with its low bits, and a 32-bit fetch with bit 1 set misses it" {
+test "the prefetcher sees the fetch address as given, so a 32-bit fetch with bit 1 set misses it" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
@@ -1113,7 +1113,7 @@ test "the interrupt enable register reads back its fourteen documented bits" {
     try expectEqual(0x00FF, board.read(u16, interrupt_enable_address, .nonsequential));
 }
 
-test "the interrupt master enable keeps bit 0, and the unused half beside it reads as zero and drops writes" {
+test "the master enable keeps bit 0; the unused half beside it reads as zero and drops writes" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
     board.write(u32, interrupt_master_enable_address, .nonsequential, 0xFFFE_FFFF);
@@ -1177,7 +1177,7 @@ test "the board requests an interrupt in the third cycle after a timer overflows
     try expectEqual(true, board.interruptRequested());
 }
 
-test "the CPU takes a timer interrupt to the vector before the seventh instruction after the one that started the timer" {
+test "the CPU takes a timer interrupt before the seventh instruction after starting the timer" {
     const add_r2_r1_0x200: u32 = 0xE281_2C02;
     const mov_r0_8: u32 = 0xE3A0_0008;
     const strh_r0_at_r2: u32 = 0xE1C2_00B0;
@@ -1221,7 +1221,7 @@ fn executingBios() Board {
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
-test "a BIOS write halts the board if it reaches the halt register with bit 7, the stop bit, clear, and sets the post-boot flag from bit 0" {
+test "a BIOS write halts via the halt register unless stop is set; bit 0 sets the post-boot flag" {
     inline for (.{
         .{ u8, halt_address, 0x00, true, false },
         .{ u8, halt_address, 0x7F, true, false },
@@ -1252,7 +1252,7 @@ test "halt and post-boot flag writes are dropped once the CPU fetches from outsi
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
-test "the post-boot flag keeps bit 0 once the BIOS sets it, and the three bytes beside it read as zero" {
+test "the post-boot flag keeps bit 0 once the BIOS sets it; the three bytes beside it read zero" {
     var board = executingBios();
 
     board.write(u8, post_boot_flag_address, .nonsequential, 0xFE);
@@ -1310,7 +1310,7 @@ test "a halted board resumes in the cycle the interrupt request reaches the CPU"
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
-test "a halted board resumes in the same cycle with the master enable clear, and requests nothing" {
+test "a halted board resumes in the same cycle with the master enable clear, requesting nothing" {
     var with_master_enable = startingTimer0WithItsInterruptEnabled(1);
     with_master_enable.write(u8, halt_address, .nonsequential, 0x00);
     const idles = try idlesUntilResumed(&with_master_enable);
@@ -1335,7 +1335,7 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
     try expectEqual(.{ false, halted_at + 2 }, .{ board.halted, board.cycles });
 }
 
-test "the Game Pak prefetcher keeps reading while the board is halted, no faster than while it runs" {
+test "the Game Pak prefetcher keeps reading while halted, no faster than while running" {
     for ([_]struct { idles: usize, cycles: u64 }{ .{ .idles = 1, .cycles = 5 }, .{ .idles = 20, .cycles = 4 } }) |row| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
         board.write(u16, wait_control_address, .nonsequential, 0x4014);
@@ -1373,7 +1373,7 @@ fn startTransfer(board: *Board, channel: usize, source: u32, destination: u32, c
     board.write(u32, address + 8, .nonsequential, @as(u32, dma_enabled | control) << 16 | count);
 }
 
-test "each DMA channel's control register reads back its own value, its count as zero and its addresses as the last value on the bus" {
+test "each DMA control reads back, its count as zero and its addresses as the last bus value" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     const controls = [_]u16{ 0x0020, 0x0040, 0x0080, 0x0100 };
     for (controls, 0..) |control, channel| {
@@ -1408,7 +1408,7 @@ test "each DMA channel moves its count of units from its source to its destinati
     }
 }
 
-test "each DMA channel takes its addresses, count and control whole when they are written a byte at a time" {
+test "each DMA channel takes its addresses, count and control whole when written bytewise" {
     const destination_fixed = 0x0040;
     const registers = [_]u32{ 0x0201_1140, 0x0202_0504, @as(u32, dma_enabled | destination_fixed) << 16 | 0x0201 };
 
@@ -1431,7 +1431,7 @@ test "each DMA channel takes its addresses, count and control whole when they ar
 }
 
 // NBA hw-test, dma/start-delay.
-test "the CPU's first access to begin later than two cycles after an enabling write waits for the transfer, an idle cycle on each side of it" {
+test "the CPU's first access past two cycles after an enabling write waits out the transfer" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u32, 0x0200_0000, 0x1111_1111);
     board.store(u32, 0x0200_0004, 0x2222_2222);
@@ -1546,7 +1546,7 @@ test "a transfer's accesses leave their values on the bus as the CPU's do" {
     try expectEqual(0xBBAA_BBAA, openBus(&board));
 }
 
-test "an access the CPU has locked does not wait for a transfer, and the first one after the unlock does" {
+test "an access the CPU has locked does not wait for a transfer; the first after the unlock does" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u16, 0x0300_0000, 0x1234);
     startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, 0);
@@ -1563,7 +1563,7 @@ test "an access the CPU has locked does not wait for a transfer, and the first o
     try expectEqual(0x1256, board.load(u16, 0x0300_0100));
 }
 
-test "a transfer with its interrupt bit set raises its channel's interrupt flag, which the CPU's first read after it sees" {
+test "a transfer with its interrupt bit set raises its flag, seen by the CPU's next read" {
     for (0..4) |channel| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
 
@@ -1620,7 +1620,7 @@ const dma_at_video_capture = 0x3000;
 const dma_repeating = 0x0200;
 
 // NBA hw-test, ppu/status-irq-dma.
-test "the CPU's first access to begin later than two cycles after a channel's display signal waits for its transfer" {
+test "the CPU's first access past two cycles after a display signal waits out the transfer" {
     const cases = [_]struct { usize, u16, u64 }{
         .{ 0, dma_at_vertical_blank, 160 * 1232 },
         .{ 0, dma_at_horizontal_blank, 1007 },
@@ -1642,7 +1642,7 @@ test "the CPU's first access to begin later than two cycles after a channel's di
     }
 }
 
-test "a repeating channel set to horizontal blank runs its transfer on each of a frame's 160 visible lines" {
+test "a repeating horizontal-blank channel runs on each of a frame's 160 visible lines" {
     const source_fixed = 0x0100;
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.store(u16, 0x0300_0000, 0x1234);
@@ -1658,7 +1658,7 @@ const palette_address = 0x0500_0000;
 const video_ram_address = 0x0600_0000;
 const object_attributes_address = 0x0700_0000;
 
-test "palette RAM, video RAM and object attribute memory are separate memories, read back at every width" {
+test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
     board.write(u32, palette_address, .nonsequential, 0x4433_2211);
@@ -1683,7 +1683,7 @@ test "each video memory repeats through its whole region" {
 }
 
 // GBATEK, "Writing 8bit Data to Video Memory"; alyosha-tas gba-tests, memory/PAL_8_bit_writes and memory/VRAM_8_bit_writes.
-test "a byte written to palette RAM or video RAM lands on both bytes of its halfword, and one written to object attribute memory is dropped" {
+test "palette and video RAM write a byte to both halves of a halfword; object attributes drop it" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
 
     board.write(u8, palette_address + 1, .nonsequential, 0xAB);
@@ -1735,7 +1735,7 @@ test "bit 3 of the display control register changes only while the CPU fetches f
 }
 
 // NanoBoyAdvance hw-test, "vram-mirror".
-test "the display control's mode reaches video RAM: 0x18000 repeats the object tiles in mode 0 and reads zero in mode 3" {
+test "video RAM's 0x18000 repeats the object tiles in mode 0 and reads zero in mode 3" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u32, video_ram_address + 0x1_0000, .nonsequential, 0x4433_2211);
 
@@ -1769,7 +1769,7 @@ test "the vertical count register reads the display's line, and a write to it ch
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
-test "each video interrupt sets its own interrupt flag, readable two cycles after its status flag" {
+test "each video interrupt sets its own flag, readable two cycles after its status flag" {
     const cases = [_]struct { u16, u16, u16, u64 }{
         .{ 0xFF08, 0x0001, 0x0001, 160 * 1232 },
         .{ 0xFF10, 0x0002, 0x0002, 1007 },

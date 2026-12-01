@@ -230,7 +230,7 @@ fn counterElevenCyclesAfterStart(reload: u16, cycles_before_new_reload: usize) u
     return timers.counter(0);
 }
 
-test "an overflow takes a new reload from the second cycle after its write, as NBA's reload ROM measures" {
+test "an overflow takes a new reload two cycles after its write, as NBA's reload ROM measures" {
     try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 2));
     try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 8));
     try expectEqual(0xFFF9, counterElevenCyclesAfterStart(0xFFF8, 9));
@@ -338,7 +338,7 @@ test "an overflow reaches only the timer directly above" {
 }
 
 // alyosha-tas, "timer/timer_disable"; NBA hw-test, "timer/tick-before-reload".
-test "a starting timer counts in its second cycle before it loads, so a stale 0xFFFF overflows, requesting its interrupt and carrying into a cascade timer" {
+test "a starting timer counts before it loads: a stale 0xFFFF overflows, interrupts and carries" {
     var timers: Timers = .powerOn();
     timers.all[0].counter = 0xFFFF;
     timers.writeReload(0, 0x1234, 0xFFFF);
