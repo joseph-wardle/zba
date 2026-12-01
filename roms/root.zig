@@ -315,6 +315,75 @@ test "alyosha start_up_vbl_irq_halt" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl_irq_halt.gba"), 0x0800_022C, 7));
 }
 
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ.gba"), 0x0800_0224, 12));
+}
+
+// This ROM also passes when no transfer runs, or when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_7" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_7.gba"), 0x0800_0224, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_ST" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_ST.gba"), 0x0800_0224, 12));
+}
+
+// This ROM also passes when no transfer runs, or when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_ST_p3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_ST_p3.gba"), 0x0800_0224, 12));
+}
+
+// This ROM also passes when no transfer runs, or when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_br" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_br.gba"), 0x0800_0230, 12));
+}
+
+// This ROM also passes when no transfer runs, or when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_Br_pre" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_Br_pre.gba"), 0x0800_0238, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_Br_pre_tim" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_Br_pre_tim.gba"), 0x0800_0238, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_TIM_Br_pre" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_TIM_Br_pre.gba"), 0x0800_0238, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_br1_IWRAM" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_br1_IWRAM.gba"), 0x0800_0278, 12));
+}
+
+// This ROM also passes when no transfer runs, or when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_ldr_IWRAM" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_ldr_IWRAM.gba"), 0x0800_027C, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_IRQ_nop_IWRAM" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_IRQ_nop_IWRAM.gba"), 0x0800_027C, 12));
+}
+
+test "alyosha Internal_Cycle_DMA_Mul" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_Mul.gba"), 0x0800_0208, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Internal_Cycle_DMA_MUL_IRQ" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Internal_Cycle_DMA_MUL_IRQ.gba"), 0x0800_0244, 12));
+}
+
+// This ROM also passes when no interrupt is ever taken.
+test "alyosha Halt_IRQ" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Halt_IRQ.gba"), 0x0800_0210, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
