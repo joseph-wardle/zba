@@ -207,11 +207,11 @@ fn prefetchingAtFourAndTwoCycles() CartridgeBus {
     return bus;
 }
 
-test "power-on leaves the wait-control register zero and no burst" {
-    const bus: CartridgeBus = .powerOn();
+test "power-on leaves the wait-control register zero and no burst to continue" {
+    var bus: CartridgeBus = .powerOn();
 
     try expectEqual(0, bus.waitControl());
-    try expectEqual(.none, bus.burst);
+    try expectEqual(5, perform(&bus, .data, u16, 0x0800_0002, .sequential));
 }
 
 test "the wait-control register keeps its documented bits, in the lanes of the mask" {
@@ -222,6 +222,59 @@ test "the wait-control register keeps its documented bits, in the lanes of the m
 
     bus.writeWaitControl(0x00AB, 0x00FF);
     try expectEqual(0x5FAB, bus.waitControl());
+}
+
+const rom_ranges = [_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 };
+const slow_second_access_cycles = [_]u8{ 3, 5, 9 };
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets each ROM range's first-access time at every width" {
+    for (rom_ranges, 0..) |range, index| {
+        for ([_]u8{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+            var bus: CartridgeBus = .powerOn();
+            bus.writeWaitControl(@intCast(setting << @intCast(2 + 3 * index)), 0xFFFF);
+
+            for (rom_ranges, slow_second_access_cycles) |probed, second| {
+                const first = if (probed == range) cycles else 5;
+                try expectEqual(.{ first, first, first + second }, .{
+                    perform(&bus, .data, u8, probed, .nonsequential),
+                    perform(&bus, .data, u16, probed, .nonsequential),
+                    perform(&bus, .data, u32, probed, .nonsequential),
+                });
+            }
+        }
+    }
+}
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets each ROM range's second-access time at every width" {
+    for (rom_ranges, slow_second_access_cycles, 0..) |range, slow, index| {
+        const fast_bit = @as(u16, 0x0010) << @intCast(3 * index);
+        for ([_]u16{ 0, ~fast_bit }) |others| {
+            for ([_]bool{ false, true }) |fast| {
+                var bus: CartridgeBus = .powerOn();
+                bus.writeWaitControl(if (fast) others | fast_bit else others, 0xFFFF);
+                const second: u8 = if (fast) 2 else slow;
+
+                _ = perform(&bus, .data, u16, range, .nonsequential);
+                try expectEqual(.{ second, second, 2 * second }, .{
+                    perform(&bus, .data, u8, range + 2, .sequential),
+                    perform(&bus, .data, u16, range + 4, .sequential),
+                    perform(&bus, .data, u32, range + 8, .sequential),
+                });
+            }
+        }
+    }
+}
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets the save memory access time" {
+    for ([_]u8{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+        var bus: CartridgeBus = .powerOn();
+        bus.writeWaitControl(@intCast(setting), 0xFFFF);
+
+        try expectEqual(cycles, perform(&bus, .data, u8, 0x0E00_0000, .nonsequential));
+    }
 }
 
 test "a burst lasts while the CPU holds the bus and ends on the first idle cycle" {
@@ -294,7 +347,7 @@ test "an access elsewhere keeps no opcode burst from the prefetcher" {
 }
 
 // NBA hw-test, dma/burst-into-tears.
-test "a nonsequential ROM access is answered from its address, and a sequential one from where the burst has reached" {
+test "nonsequential ROM accesses read at their address, sequential ones where the burst is" {
     var bus: CartridgeBus = .powerOn();
 
     _ = perform(&bus, .data, u16, 0x0800_0100, .nonsequential);
@@ -349,7 +402,7 @@ test "with prefetch disabled, an idle cycle ends an opcode burst" {
     try expectEqual(5, fetch(&bus, u16, 0x0800_0002, .sequential));
 }
 
-test "with prefetch enabled, opcode fetches with no idle cycle between them stay the CPU's own burst" {
+test "with prefetch enabled, back-to-back opcode fetches stay the CPU's own burst" {
     var bus = prefetchingAtFourAndTwoCycles();
 
     try expectEqual(4, fetch(&bus, u16, 0x0800_0000, .nonsequential));
@@ -357,7 +410,7 @@ test "with prefetch enabled, opcode fetches with no idle cycle between them stay
     try expectEqual(Burst{ .opcodes = 0x0800_0004 }, bus.burst);
 }
 
-test "the first idle cycle hands an opcode burst to the prefetcher, which reads a halfword every sequential time" {
+test "the first idle cycle hands the burst to the prefetcher, a halfword per sequential time" {
     var bus = prefetchingAtFourAndTwoCycles();
     _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
 
@@ -380,7 +433,7 @@ test "the prefetcher reads at the sequential time of the range it is reading" {
     try expectEqual(2, bus.burst.prefetched.bytesHeld());
 }
 
-test "a fetch at the head of a prefetched burst takes one cycle when its halfwords are held, and the prefetcher reads on" {
+test "a fetch at the prefetch head takes one cycle when held, and the prefetcher reads on" {
     var bus = prefetchingAtFourAndTwoCycles();
     _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
     pass(&bus, 4);
@@ -413,7 +466,7 @@ test "a fetch at the head of a prefetched burst is served whatever access the CP
 }
 
 // alyosha-tas gba-tests, prefetcher/prefetcher_branch_thumb; a sequential claim, prefetcher_branch_thumb_arm_3.
-test "an opcode fetch away from the head drops the prefetcher: nonsequential, and a cycle more in the last cycle of a read" {
+test "a fetch off the head drops the prefetcher: nonsequential, +1 cycle in a read's last cycle" {
     for ([_]struct { idle: usize, cycles: u8 }{
         .{ .idle = 1, .cycles = 4 + 1 },
         .{ .idle = 2, .cycles = 4 },
@@ -429,7 +482,7 @@ test "an opcode fetch away from the head drops the prefetcher: nonsequential, an
 }
 
 // alyosha-tas gba-tests, prefetcher/prefetcher_full_arm_2.
-test "a data access to ROM drops the prefetcher with the same extra cycle and hands it nothing afterwards" {
+test "a data access to ROM drops the prefetcher with that extra cycle and hands it nothing after" {
     for ([_]struct { idle: usize, cycles: u8 }{
         .{ .idle = 1, .cycles = 4 + 1 },
         .{ .idle = 2, .cycles = 4 },
@@ -477,7 +530,7 @@ test "a data access to ROM continues the CPU's own opcode burst, with no extra c
 }
 
 // alyosha-tas gba-tests, prefetcher/prefetcher_full_thumb and prefetcher_branch_thumb_4.
-test "the prefetcher stops for good with eight halfwords held; they are served, then the next fetch is nonsequential" {
+test "the prefetcher stops at eight halfwords, serves them, and the fetch after is nonsequential" {
     var bus = prefetchingAtFourAndTwoCycles();
     _ = fetch(&bus, u16, 0x0800_0000, .nonsequential);
 
@@ -506,7 +559,7 @@ test "a prefetcher fetched from as its eighth halfword arrives finds room and re
     try expectEqual(Burst{ .prefetched = .{ .head = 0x0800_0004, .reading = 0x0800_0014, .elapsed = 0, .stopped = false } }, bus.burst);
 }
 
-test "a 32-bit fetch from a stopped prefetcher holding one halfword is an ordinary nonsequential fetch" {
+test "a 32-bit fetch from a stopped prefetcher with one halfword is a plain nonsequential fetch" {
     var bus = prefetchingAtFourAndTwoCycles();
     _ = fetch(&bus, u16, 0x0800_0002, .nonsequential);
     pass(&bus, 17);
@@ -518,7 +571,7 @@ test "a 32-bit fetch from a stopped prefetcher holding one halfword is an ordina
 }
 
 // alyosha-tas gba-tests, prefetcher/bounday_test_1, prefetcher_boundary_1 and _3.
-test "at a 128 KB boundary the prefetcher cycles without storing, and a fetch there is nonsequential with the extra cycle by phase" {
+test "at a 128 KB boundary prefetch stores nothing; a fetch is nonsequential plus a phase cycle" {
     for ([_]struct { idle: usize, cycles: u8 }{
         .{ .idle = 1, .cycles = 4 + 1 },
         .{ .idle = 2, .cycles = 4 },
@@ -553,7 +606,7 @@ test "a prefetcher that reaches the end of ROM cycles there at the last range's 
     try expectEqual(Burst{ .prefetched = .{ .head = 0x0E00_0000, .reading = 0x0E00_0000, .elapsed = 0, .stopped = false } }, bus.burst);
 }
 
-test "a prefetcher that reaches the next range cycles there at the sequential time of the range it left" {
+test "a prefetcher crossing into the next range keeps the sequential time of the range it left" {
     for ([_]struct { idle: usize, cycles: u8 }{
         .{ .idle = 1, .cycles = 5 + 1 },
         .{ .idle = 2, .cycles = 5 },
@@ -567,7 +620,7 @@ test "a prefetcher that reaches the next range cycles there at the sequential ti
 }
 
 // alyosha-tas gba-tests, prefetcher/prefetcher_branch_thumb_arm_3.
-test "the head is compared with the fetch address as given, so 32-bit fetches at addresses with bit 1 set never match it" {
+test "the head matches the fetch address as given, so a 32-bit fetch with bit 1 set never hits" {
     var unaligned = prefetchingAtFourAndTwoCycles();
     try expectEqual(4 + 2, fetch(&unaligned, u32, 0x0800_0002, .nonsequential));
     pass(&unaligned, 2);

@@ -182,37 +182,27 @@ test "the program counter wraps at the top of the address space" {
     try expectEqual(0, cpu.registers.read(15));
 }
 
-test "a jump in Thumb state fills the pipeline with two halfword fetches" {
-    var power_on_bus: RecordingBus = .{};
-    var cpu: Cpu = .powerOn(&power_on_bus);
-    cpu.registers.cpsr.thumb = true;
+// ARM DDI 0029E, 3.7, for bit 0.
+test "a Thumb jump fills the pipeline with two halfword fetches, clearing bit 0 but not bit 1" {
+    for ([_]struct { target: u32, first: u32, decoded: u32, fetched: u32 }{
+        .{ .target = 0x200, .first = 0x200, .decoded = 0xFDFF, .fetched = 0xFDFD },
+        .{ .target = 0x203, .first = 0x202, .decoded = 0xFDFD, .fetched = 0xFDFB },
+    }) |row| {
+        var power_on_bus: RecordingBus = .{};
+        var cpu: Cpu = .powerOn(&power_on_bus);
+        cpu.registers.cpsr.thumb = true;
 
-    var bus: RecordingBus = .{};
-    cpu.jump(&bus, 0x200);
+        var bus: RecordingBus = .{};
+        cpu.jump(&bus, row.target);
 
-    try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .fetch = .{ .address = 0x200, .width = 16, .access = .nonsequential } },
-        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .sequential } },
-    }, bus.recorded());
-    try expectEqual(0x202, cpu.registers.read(15));
-    try expectEqual(0xFDFF, cpu.decoded);
-    try expectEqual(0xFDFD, cpu.fetched);
-}
-
-// ARM DDI 0029E, 3.7.
-test "a jump in Thumb state clears bit 0 of its target and keeps bit 1" {
-    var power_on_bus: RecordingBus = .{};
-    var cpu: Cpu = .powerOn(&power_on_bus);
-    cpu.registers.cpsr.thumb = true;
-
-    var bus: RecordingBus = .{};
-    cpu.jump(&bus, 0x203);
-
-    try expectEqualSlices(RecordingBus.Cycle, &.{
-        .{ .fetch = .{ .address = 0x202, .width = 16, .access = .nonsequential } },
-        .{ .fetch = .{ .address = 0x204, .width = 16, .access = .sequential } },
-    }, bus.recorded());
-    try expectEqual(0x204, cpu.registers.read(15));
+        try expectEqualSlices(RecordingBus.Cycle, &.{
+            .{ .fetch = .{ .address = row.first, .width = 16, .access = .nonsequential } },
+            .{ .fetch = .{ .address = row.first + 2, .width = 16, .access = .sequential } },
+        }, bus.recorded());
+        try expectEqual(row.first + 2, cpu.registers.read(15));
+        try expectEqual(row.decoded, cpu.decoded);
+        try expectEqual(row.fetched, cpu.fetched);
+    }
 }
 
 test "an opcode fetch in Thumb state passes r15 to the bus with bit 0" {
@@ -233,7 +223,7 @@ test "an opcode fetch in Thumb state passes r15 to the bus with bit 0" {
     try expectEqual(0x205, cpu.registers.read(15));
 }
 
-test "the decoded address is that of the next instruction to execute in ARM state" {
+test "the decoded address is that of the next instruction to execute" {
     var bus: RecordingBus = .{};
     var cpu: Cpu = .powerOn(&bus);
     try expectEqual(0, cpu.decodedAddress());
@@ -242,24 +232,20 @@ test "the decoded address is that of the next instruction to execute in ARM stat
     try expectEqual(4, cpu.decodedAddress());
 }
 
-test "the decoded address is that of the next instruction to execute in Thumb state" {
-    var bus: RecordingBus = .{};
-    var cpu: Cpu = .powerOn(&bus);
-    cpu.registers.cpsr.thumb = true;
-    cpu.jump(&bus, 0x200);
+test "the decoded address is r15 less one instruction, aligned to the instruction width" {
+    for ([_]struct { thumb: bool, r15: u32, decoded: u32 }{
+        .{ .thumb = false, .r15 = 0x204, .decoded = 0x200 },
+        .{ .thumb = false, .r15 = 0x207, .decoded = 0x200 },
+        .{ .thumb = true, .r15 = 0x202, .decoded = 0x200 },
+        .{ .thumb = true, .r15 = 0x205, .decoded = 0x202 },
+    }) |row| {
+        var bus: RecordingBus = .{};
+        var cpu: Cpu = .powerOn(&bus);
+        cpu.registers.cpsr.thumb = row.thumb;
+        cpu.registers.write(15, row.r15);
 
-    try expectEqual(0x200, cpu.decodedAddress());
-}
-
-test "the decoded address is aligned while r15 keeps its low bits" {
-    var bus: RecordingBus = .{};
-    var cpu: Cpu = .powerOn(&bus);
-    cpu.jump(&bus, 0x203);
-    try expectEqual(0x200, cpu.decodedAddress());
-
-    cpu.registers.cpsr.thumb = true;
-    cpu.registers.write(15, 0x205);
-    try expectEqual(0x202, cpu.decodedAddress());
+        try expectEqual(row.decoded, cpu.decodedAddress());
+    }
 }
 
 const mov_r0_1: u32 = 0xE3A0_0001;
@@ -293,7 +279,7 @@ test "an interrupt fetches once more, then refills the pipeline from address 0x1
 }
 
 // ARM DDI 0029G, Table 2-3 and Table 2-4.
-test "an interrupt enters IRQ mode with IRQs disabled, keeping the unexecuted instruction's address plus 4 in r14 and the interrupted CPSR in the SPSR" {
+test "IRQ entry: IRQ mode, IRQs off, r14 the unexecuted instruction plus 4, SPSR the old CPSR" {
     var cpu = poweredOnWithIrqsEnabled();
     cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6FFF_FF13);
@@ -316,7 +302,7 @@ fn inThumbStateWithIrqsEnabled(address: u32) Cpu {
 }
 
 // ARM DDI 0029G, Table 6-15.
-test "an interrupt in Thumb state fetches one more halfword, then refills the pipeline from address 0x18 with words" {
+test "an interrupt in Thumb state fetches one more halfword, then refills from 0x18 with words" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
     cpu.interrupt_requested = true;
 
@@ -332,7 +318,7 @@ test "an interrupt in Thumb state fetches one more halfword, then refills the pi
 }
 
 // ARM DDI 0029G, Table 2-3.
-test "an interrupt in Thumb state enters ARM state, keeping the unexecuted instruction's address plus 4 in r14 and the T bit in the SPSR" {
+test "IRQ entry from Thumb: ARM state, r14 the unexecuted instruction plus 4, T set in the SPSR" {
     var cpu = inThumbStateWithIrqsEnabled(0x200);
     cpu.interrupt_requested = true;
     cpu.registers.cpsr = .fromWord(0x6000_0030);

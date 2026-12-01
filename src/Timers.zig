@@ -102,12 +102,13 @@ test "a control register reads back its documented bits at once and its unused b
     try expectEqual(0x00C7, timers.control(1));
 }
 
-test "timer 0's cascade bit reads zero" {
+test "timer 0's cascade bit reads zero and is ignored" {
     var timers: Timers = .powerOn();
 
-    timers.writeControl(0, 0xFFFF, 0xFFFF);
-
-    try expectEqual(0x00C3, timers.control(0));
+    timers.writeControl(0, enabled | cascade, 0xFFFF);
+    try expectEqual(enabled, timers.control(0));
+    tickTimes(&timers, 3);
+    try expectEqual(1, timers.counter(0));
 }
 
 test "a control write changes only the lanes in its mask" {
@@ -128,15 +129,6 @@ test "a control register belongs to one timer" {
 
     try expectEqual(.{ 0, 0, 0, enabled }, .{ timers.control(0), timers.control(1), timers.control(2), timers.control(3) });
     try expectEqual(.{ 0, 0, 0, 1 }, .{ timers.counter(0), timers.counter(1), timers.counter(2), timers.counter(3) });
-}
-
-test "a stopped timer holds its counter whatever is written to its reload" {
-    var timers: Timers = .powerOn();
-
-    timers.writeReload(0, 0x1234, 0xFFFF);
-    tickTimes(&timers, 3);
-
-    try expectEqual(0, timers.counter(0));
 }
 
 test "a started timer loads its reload in the second cycle and first counts in the third" {
@@ -162,19 +154,6 @@ test "a reload written in two byte lanes is loaded whole" {
     tickTimes(&timers, 2);
 
     try expectEqual(0x1234, timers.counter(0));
-}
-
-test "a stopped timer counts once more and then holds its counter" {
-    var timers: Timers = .powerOn();
-    timers.writeControl(0, enabled, 0xFFFF);
-    tickTimes(&timers, 4);
-    try expectEqual(2, timers.counter(0));
-
-    timers.writeControl(0, 0, 0xFFFF);
-    _ = timers.tick(unaligned_cycle);
-    try expectEqual(3, timers.counter(0));
-    tickTimes(&timers, 5);
-    try expectEqual(3, timers.counter(0));
 }
 
 test "the counts of NBA's start-stop ROM are 3 and 8" {
@@ -251,7 +230,7 @@ fn counterElevenCyclesAfterStart(reload: u16, cycles_before_new_reload: usize) u
     return timers.counter(0);
 }
 
-test "an overflow takes a new reload from the second cycle after its write, as NBA's reload ROM measures" {
+test "an overflow takes a new reload two cycles after its write, as NBA's reload ROM measures" {
     try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 2));
     try expectEqual(0xDEAE, counterElevenCyclesAfterStart(0xFFF8, 8));
     try expectEqual(0xFFF9, counterElevenCyclesAfterStart(0xFFF8, 9));
@@ -358,17 +337,18 @@ test "an overflow reaches only the timer directly above" {
     try expectEqual(.{ 0, 0 }, .{ timers.counter(1), timers.counter(2) });
 }
 
-test "a starting timer counts in its second cycle before it loads, so a stale 0xFFFF overflows into a cascade timer" {
+// alyosha-tas, "timer/timer_disable"; NBA hw-test, "timer/tick-before-reload".
+test "a starting timer counts before it loads: a stale 0xFFFF overflows, interrupts and carries" {
     var timers: Timers = .powerOn();
     timers.all[0].counter = 0xFFFF;
     timers.writeReload(0, 0x1234, 0xFFFF);
     timers.writeControl(1, enabled | cascade, 0xFFFF);
     tickTimes(&timers, 2);
 
-    timers.writeControl(0, enabled, 0xFFFF);
-    _ = timers.tick(unaligned_cycle);
+    timers.writeControl(0, enabled | interrupt_enabled, 0xFFFF);
+    try expectEqual(0b0000, timers.tick(unaligned_cycle));
     try expectEqual(.{ 0xFFFF, 0 }, .{ timers.counter(0), timers.counter(1) });
-    _ = timers.tick(unaligned_cycle);
+    try expectEqual(0b0001, timers.tick(unaligned_cycle));
     try expectEqual(.{ 0x1234, 1 }, .{ timers.counter(0), timers.counter(1) });
 }
 
@@ -397,15 +377,6 @@ test "a reload written in a timer's first starting cycle is not the one it loads
     _ = timers.tick(unaligned_cycle);
 
     try expectEqual(0x1234, timers.counter(0));
-}
-
-test "timer 0 counts every cycle though its cascade bit is written" {
-    var timers: Timers = .powerOn();
-
-    timers.writeControl(0, enabled | cascade, 0xFFFF);
-    tickTimes(&timers, 3);
-
-    try expectEqual(1, timers.counter(0));
 }
 
 test "a cascade bit is obeyed from the second cycle after its write" {
@@ -469,15 +440,6 @@ test "a timer overflowing with its interrupt enabled requests one in that cycle 
     try expectEqual(0b0001, timers.tick(unaligned_cycle));
 }
 
-test "a timer overflowing with its interrupt disabled requests none" {
-    var timers: Timers = .powerOn();
-    timers.writeReload(0, 0xFFFF, 0xFFFF);
-    timers.writeControl(0, enabled, 0xFFFF);
-    tickTimes(&timers, 2);
-
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-}
-
 test "only the timer whose interrupt is enabled requests one, on its own bit" {
     for (0..4) |requesting| {
         var timers: Timers = .powerOn();
@@ -527,16 +489,4 @@ test "an interrupt enable bit is obeyed from the second cycle after its write" {
     timers.writeControl(0, enabled, 0xFFFF);
     try expectEqual(0b0001, timers.tick(unaligned_cycle));
     try expectEqual(0b0000, timers.tick(unaligned_cycle));
-}
-
-// alyosha-tas, "timer/timer_disable"; NBA hw-test, "timer/tick-before-reload".
-test "a starting timer whose stale 0xFFFF overflows before it loads requests its interrupt" {
-    var timers: Timers = .powerOn();
-    timers.all[0].counter = 0xFFFF;
-    timers.writeReload(0, 0x1234, 0xFFFF);
-
-    timers.writeControl(0, enabled | interrupt_enabled, 0xFFFF);
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
-    try expectEqual(0x1234, timers.counter(0));
 }

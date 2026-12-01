@@ -188,11 +188,7 @@ test "the documented mode encodings select the named modes" {
     try expectEqual(Mode.system, ProgramStatus.fromWord(0b11111).mode);
 }
 
-test "mode bit 4 reads as one whatever is written" {
-    try expectEqual(0x13, @backingInt(ProgramStatus.fromWord(0x03)));
-}
-
-test "every other bit survives conversion, for all sixteen mode patterns" {
+test "conversion sets mode bit 4 and keeps every other bit, for all sixteen mode patterns" {
     for (every_u4) |pattern| {
         const mode_bits: u32 = pattern;
 

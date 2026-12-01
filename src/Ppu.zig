@@ -241,7 +241,7 @@ test "the horizontal blank flag rises 1007 cycles into every line and falls when
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
-test "the vertical blank flag is set from the start of line 160 and clear from the start of line 227" {
+test "the vertical blank flag is set from the start of line 160 and clear from line 227" {
     var ppu = atStartOfLine(159);
 
     tickTimes(&ppu, 1231);
@@ -339,7 +339,7 @@ test "a line signals DMA at its cycles 0, 3 and 1007, by where it is in the fram
     }
 }
 
-test "the display status reads back its enables and compare value, changing only the lanes in the mask" {
+test "the display status reads back its enables and compare value, writing only the masked lanes" {
     var ppu: Ppu = .powerOn();
 
     ppu.writeDisplayStatus(0xFFFF, 0xFFFF);
@@ -446,7 +446,7 @@ test "in a tile mode the last 0x8000 of video RAM's 0x20000 is the 0x8000 before
 }
 
 // NanoBoyAdvance hw-test, "vram-mirror".
-test "in a bitmap mode the first 0x4000 of video RAM's last 0x8000 reads zero and drops writes, and the rest still repeats" {
+test "in a bitmap mode the first 0x4000 of video RAM's last 0x8000 reads zero and drops writes" {
     for (bitmap_modes) |mode| {
         var ppu = inMode(mode);
         ppu.writeVideoRam(u32, 0x1_0000, 0x1111_1111);

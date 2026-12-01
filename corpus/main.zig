@@ -246,33 +246,12 @@ fn stateWith(changes: []const Change) [4 * state_words]u8 {
     return state;
 }
 
-test "identical states have no differences" {
-    const state = stateWith(&.{ .{ .index = 24, .value = 1 }, .{ .index = cpsr_at, .value = 0x13 } });
-
-    var buffer: [64]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try writeStateDifferences(&writer, cpuFromState(&state), cpuFromState(&state));
-
-    try expectEqualStrings("", writer.buffered());
-}
-
 test "r15 is loaded four behind the corpus value in ARM state and two behind in Thumb state" {
     const arm_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x10 } });
     const thumb_state = stateWith(&.{ .{ .index = 15, .value = 0x108 }, .{ .index = cpsr_at, .value = 0x30 } });
 
     try std.testing.expectEqual(0x104, cpuFromState(&arm_state).registers.read(15));
     try std.testing.expectEqual(0x106, cpuFromState(&thumb_state).registers.read(15));
-}
-
-test "a differing register is reported by its number and the mode that owns it" {
-    const expected = stateWith(&.{.{ .index = 24, .value = 0x962763CC }});
-    const actual = stateWith(&.{.{ .index = 24, .value = 0x6EF35A2B }});
-
-    var buffer: [128]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try writeStateDifferences(&writer, cpuFromState(&expected), cpuFromState(&actual));
-
-    try expectEqualStrings("    r14 (supervisor): expected 962763cc, found 6ef35a2b\n", writer.buffered());
 }
 
 test "a differing r15 in Thumb state is reported as the corpus values" {
@@ -291,6 +270,7 @@ test "every kind of state difference is reported" {
     const actual = stateWith(&.{
         .{ .index = 15, .value = 8 },
         .{ .index = 16, .value = 1 },
+        .{ .index = 24, .value = 4 },
         .{ .index = cpsr_at, .value = 0x8000_0000 },
         .{ .index = 35, .value = 0x4000_0000 },
         .{ .index = decoded_at, .value = 2 },
@@ -305,6 +285,7 @@ test "every kind of state difference is reported" {
     try expectEqualStrings(
         \\    r15 (user): expected 00000000, found 00000008
         \\    r8 (fiq): expected 00000000, found 00000001
+        \\    r14 (supervisor): expected 00000000, found 00000004
         \\    SPSR (irq): expected 00000010, found 40000010
         \\    CPSR: expected 00000010, found 80000010
         \\    decoded: expected 00000000, found 00000002

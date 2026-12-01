@@ -166,7 +166,7 @@ test "a shift by zero leaves the value and the carry as they were" {
 }
 
 // ARM DDI 0029E, 4.5.2.
-test "a logical shift left carries out the last bit shifted past bit 31, and nothing beyond 32 places" {
+test "LSL carries out the last bit shifted past bit 31, and nothing beyond 32 places" {
     try expectShifts(.logical_left, 0xA000_0005, &.{
         .{ 1, .{ .value = 0x4000_000A, .carry = true } },
         .{ 2, .{ .value = 0x8000_0014, .carry = false } },
@@ -182,7 +182,7 @@ test "a logical shift left carries out the last bit shifted past bit 31, and not
 }
 
 // ARM DDI 0029E, 4.5.2.
-test "a logical shift right carries out the last bit shifted past bit 0, and nothing beyond 32 places" {
+test "LSR carries out the last bit shifted past bit 0, and nothing beyond 32 places" {
     try expectShifts(.logical_right, 0xA000_0005, &.{
         .{ 1, .{ .value = 0x5000_0002, .carry = true } },
         .{ 2, .{ .value = 0x2800_0001, .carry = false } },
@@ -290,7 +290,7 @@ test "adding the complement with a carry in subtracts, and the carry out means n
 }
 
 // ARM DDI 0029E, 4.9.3.
-test "a word loaded from an unaligned address is rotated so that the addressed byte is the lowest" {
+test "an unaligned word load is rotated so that the addressed byte is lowest" {
     try expectEqual(0x4433_2211, wordAsLoaded(0x0300_0000, 0x4433_2211));
     try expectEqual(0x1144_3322, wordAsLoaded(0x0300_0001, 0x4433_2211));
     try expectEqual(0x2211_4433, wordAsLoaded(0x0300_0002, 0x4433_2211));
@@ -299,7 +299,7 @@ test "a word loaded from an unaligned address is rotated so that the addressed b
 }
 
 // ARM DDI 0029E, 4.10.4.
-test "a halfword loaded from an even address is extended with zeros, or with its sign when signed" {
+test "an even-address halfword load is zero-extended, or sign-extended when signed" {
     for ([_]u32{ 0x0300_0000, 0x0300_0002 }) |address| {
         try expectEqual(0x0000_80F1, halfwordAsLoaded(address, 0x80F1));
         try expectEqual(0xFFFF_80F1, signedHalfwordAsLoaded(address, 0x80F1));
@@ -333,7 +333,7 @@ test "a multiply keeps the low 32 bits of the product plus the addend" {
 }
 
 // ARM DDI 0029E, 4.8.
-test "a long multiply reads its operands as unsigned or as two's complement and adds a 64-bit addend" {
+test "a long multiply reads unsigned or two's complement operands and adds a 64-bit addend" {
     try expectEqual(0xFFFF_FFFE_0000_0001, multiplyLong(.unsigned, 0xFFFF_FFFF, 0xFFFF_FFFF, 0).value);
     try expectEqual(1, multiplyLong(.signed, 0xFFFF_FFFF, 0xFFFF_FFFF, 0).value);
     try expectEqual(0x0000_0001_FFFF_FFFE, multiplyLong(.unsigned, 0xFFFF_FFFF, 2, 0).value);
@@ -346,7 +346,7 @@ test "a long multiply reads its operands as unsigned or as two's complement and 
 }
 
 // ARM DDI 0029E, 4.7.3 and 4.8.3.
-test "a multiply takes a cycle for each byte of the multiplier below the ones that only repeat zero, or the sign when signed" {
+test "a multiply takes a cycle per multiplier byte, less top bytes of zeros (or sign, if signed)" {
     for ([_]struct { multiplier: u32, signed: u3, unsigned: u3 }{
         .{ .multiplier = 0x0000_0000, .signed = 1, .unsigned = 1 },
         .{ .multiplier = 0x0000_00FF, .signed = 1, .unsigned = 1 },
@@ -391,7 +391,7 @@ test "a multiply takes its carry from bit 31 of the carries its multiplier array
 }
 
 // bmchtech.github.io/post/multiply.
-test "a long multiply takes its carry from bit 63 of the carries after four cycles, and from bit 31 after fewer" {
+test "a long multiply takes C from carry bit 63 after four cycles, or bit 31 after fewer" {
     for ([_]struct { signedness: Signedness, multiplicand: u32, multiplier: u32, addend: u64, carry: bool }{
         .{ .signedness = .signed, .multiplicand = 0x8000_0000, .multiplier = 0xAAAA_AAAA, .addend = 0x1234_5678_9ABC_DEF0, .carry = false },
         .{ .signedness = .signed, .multiplicand = 0x8000_0000, .multiplier = 0xAAAA_AAAA, .addend = 0x5555_5555_AAAA_AAAA, .carry = true },
