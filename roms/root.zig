@@ -385,40 +385,27 @@ fn runPast(machine: *zba.Machine, address: u32) !void {
     machine.step();
 }
 
-test "nba ppu status-irq-dma, DISPSTAT" {
+fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
     var machine = zba.Machine.powerOn(emibios, status_irq_dma);
     startGame(&machine);
+    for (0..entry) |_| try press(&machine, .{ .down = true });
     try press(&machine, .{ .a = true });
-    try runTo(&machine, 0x0800_05E4, status_irq_dma_cycle_budget);
-    try std.testing.expectEqual(.{ 5, 5 }, counters(&machine, status_irq_dma_counters_address));
+    try runTo(&machine, finish_address, status_irq_dma_cycle_budget);
+    return counters(&machine, status_irq_dma_counters_address);
+}
+
+test "nba ppu status-irq-dma, DISPSTAT" {
+    try std.testing.expectEqual(.{ 5, 5 }, try menuEntryCounters(0, 0x0800_05E4));
 }
 
 test "nba ppu status-irq-dma, VCOUNT" {
-    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
-    startGame(&machine);
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .a = true });
-    try runTo(&machine, 0x0800_06B0, status_irq_dma_cycle_budget);
-    try std.testing.expectEqual(.{ 1, 1 }, counters(&machine, status_irq_dma_counters_address));
+    try std.testing.expectEqual(.{ 1, 1 }, try menuEntryCounters(1, 0x0800_06B0));
 }
 
 test "nba ppu status-irq-dma, IRQ (IF)" {
-    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
-    startGame(&machine);
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .a = true });
-    try runTo(&machine, 0x0800_07BC, status_irq_dma_cycle_budget);
-    try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
+    try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(2, 0x0800_07BC));
 }
 
 test "nba ppu status-irq-dma, DMA" {
-    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
-    startGame(&machine);
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .down = true });
-    try press(&machine, .{ .a = true });
-    try runTo(&machine, 0x0800_08D4, status_irq_dma_cycle_budget);
-    try std.testing.expectEqual(.{ 3, 3 }, counters(&machine, status_irq_dma_counters_address));
+    try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(3, 0x0800_08D4));
 }

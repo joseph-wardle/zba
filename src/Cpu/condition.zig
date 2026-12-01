@@ -44,8 +44,8 @@ pub const Condition = enum(u4) {
 const expectEqual = std.testing.expectEqual;
 
 // ARM DDI 0029E, Table 4-2.
-test "each documented condition holds for exactly the documented flag combinations" {
-    const holds_for_nzcv_0000_to_1111 = [15]*const [16]u8{
+test "each condition holds for exactly the documented flag combinations, and the reserved one for none" {
+    const holds_for_nzcv_0000_to_1111 = [16]*const [16]u8{
         "....xxxx....xxxx",
         "xxxx....xxxx....",
         "..xx..xx..xx..xx",
@@ -61,6 +61,7 @@ test "each documented condition holds for exactly the documented flag combinatio
         "x.x......x.x....",
         ".x.xxxxxx.x.xxxx",
         "xxxxxxxxxxxxxxxx",
+        "................",
     };
 
     for (holds_for_nzcv_0000_to_1111, 0..) |row, code| {
@@ -70,12 +71,5 @@ test "each documented condition holds for exactly the documented flag combinatio
             const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
             try expectEqual(mark == 'x', condition.holds(flags));
         }
-    }
-}
-
-test "the reserved condition holds for no flag combination" {
-    for (0..16) |nzcv| {
-        const flags: ProgramStatus = .fromWord(@as(u32, @intCast(nzcv)) << 28);
-        try expectEqual(false, Condition.reserved.holds(flags));
     }
 }

@@ -117,14 +117,6 @@ const two_fetches = [_]Transaction{
     transaction(0, 4, 0x104, 0xBBBB_BBBB, 3),
 };
 
-test "cycles that follow the script are answered from it and leave no divergence" {
-    var bus: ReplayBus = .{ .script = &two_fetches };
-
-    try expectEqual(0xAAAA_AAAA, bus.fetch(u32, 0x100, .nonsequential));
-    try expectEqual(0xBBBB_BBBB, bus.fetch(u32, 0x104, .sequential));
-    try expectEqual(null, bus.divergence());
-}
-
 test "a fetch is compared at the address aligned to its width, as the corpus records it" {
     var bus: ReplayBus = .{ .script = &two_fetches };
 

@@ -207,11 +207,11 @@ fn prefetchingAtFourAndTwoCycles() CartridgeBus {
     return bus;
 }
 
-test "power-on leaves the wait-control register zero and no burst" {
-    const bus: CartridgeBus = .powerOn();
+test "power-on leaves the wait-control register zero and no burst to continue" {
+    var bus: CartridgeBus = .powerOn();
 
     try expectEqual(0, bus.waitControl());
-    try expectEqual(.none, bus.burst);
+    try expectEqual(5, perform(&bus, .data, u16, 0x0800_0002, .sequential));
 }
 
 test "the wait-control register keeps its documented bits, in the lanes of the mask" {
@@ -222,6 +222,59 @@ test "the wait-control register keeps its documented bits, in the lanes of the m
 
     bus.writeWaitControl(0x00AB, 0x00FF);
     try expectEqual(0x5FAB, bus.waitControl());
+}
+
+const rom_ranges = [_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 };
+const slow_second_access_cycles = [_]u8{ 3, 5, 9 };
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets each ROM range's first-access time at every width" {
+    for (rom_ranges, 0..) |range, index| {
+        for ([_]u8{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+            var bus: CartridgeBus = .powerOn();
+            bus.writeWaitControl(@intCast(setting << @intCast(2 + 3 * index)), 0xFFFF);
+
+            for (rom_ranges, slow_second_access_cycles) |probed, second| {
+                const first = if (probed == range) cycles else 5;
+                try expectEqual(.{ first, first, first + second }, .{
+                    perform(&bus, .data, u8, probed, .nonsequential),
+                    perform(&bus, .data, u16, probed, .nonsequential),
+                    perform(&bus, .data, u32, probed, .nonsequential),
+                });
+            }
+        }
+    }
+}
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets each ROM range's second-access time at every width" {
+    for (rom_ranges, slow_second_access_cycles, 0..) |range, slow, index| {
+        const fast_bit = @as(u16, 0x0010) << @intCast(3 * index);
+        for ([_]u16{ 0, ~fast_bit }) |others| {
+            for ([_]bool{ false, true }) |fast| {
+                var bus: CartridgeBus = .powerOn();
+                bus.writeWaitControl(if (fast) others | fast_bit else others, 0xFFFF);
+                const second: u8 = if (fast) 2 else slow;
+
+                _ = perform(&bus, .data, u16, range, .nonsequential);
+                try expectEqual(.{ second, second, 2 * second }, .{
+                    perform(&bus, .data, u8, range + 2, .sequential),
+                    perform(&bus, .data, u16, range + 4, .sequential),
+                    perform(&bus, .data, u32, range + 8, .sequential),
+                });
+            }
+        }
+    }
+}
+
+// GBATEK, "GBA System Control".
+test "the wait-control register sets the save memory access time" {
+    for ([_]u8{ 5, 4, 3, 9 }, 0..) |cycles, setting| {
+        var bus: CartridgeBus = .powerOn();
+        bus.writeWaitControl(@intCast(setting), 0xFFFF);
+
+        try expectEqual(cycles, perform(&bus, .data, u8, 0x0E00_0000, .nonsequential));
+    }
 }
 
 test "a burst lasts while the CPU holds the bus and ends on the first idle cycle" {

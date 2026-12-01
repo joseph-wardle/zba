@@ -83,6 +83,19 @@ const expectEqual = std.testing.expectEqual;
 
 const timer_0 = 0x0008;
 
+const Observed = struct { u16, bool, bool };
+
+fn observed(interrupts: *const Interrupts) Observed {
+    return .{ interrupts.flags(), interrupts.wakes(), interrupts.requested() };
+}
+
+fn expectEachCycle(interrupts: *Interrupts, states: []const Observed) !void {
+    for (states) |state| {
+        try expectEqual(state, observed(interrupts));
+        interrupts.tick(.{});
+    }
+}
+
 fn tickTimes(interrupts: *Interrupts, count: usize) void {
     for (0..count) |_| interrupts.tick(.{});
 }
@@ -121,44 +134,36 @@ test "each source has the bit GBATEK gives it" {
 }
 
 // alyosha-tas, "irq/IF" and "irq/BL_IRQ_3".
-test "a raised flag is readable in the next cycle and requested two cycles after that" {
+test "a raised flag is readable after one cycle, wakes after two and is requested after three" {
     var interrupts = withTimer0AndMasterEnabled();
 
     interrupts.tick(.{ .timers = 0b0001 });
-    try expectEqual(.{ 0, false }, .{ interrupts.flags(), interrupts.requested() });
-    interrupts.tick(.{});
-    try expectEqual(.{ timer_0, false }, .{ interrupts.flags(), interrupts.requested() });
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.requested());
+    try expectEachCycle(&interrupts, &.{
+        .{ 0, false, false },
+        .{ timer_0, false, false },
+        .{ timer_0, true, false },
+        .{ timer_0, true, true },
+    });
 }
 
-test "a flag stays set and requested until it is acknowledged" {
-    var interrupts = requesting();
-
-    tickTimes(&interrupts, 10);
-
-    try expectEqual(.{ timer_0, true }, .{ interrupts.flags(), interrupts.requested() });
-}
-
-test "a flag whose source is not enabled is set but requests nothing" {
+test "a flag whose source is not enabled is set but neither wakes nor is requested" {
     var interrupts = withTimer0AndMasterEnabled();
 
     interrupts.tick(.{ .timers = 0b0010 });
     tickTimes(&interrupts, 3);
 
-    try expectEqual(.{ 0x0010, false }, .{ interrupts.flags(), interrupts.requested() });
+    try expectEqual(.{ 0x0010, false, false }, observed(&interrupts));
 }
 
-test "an enabled flag requests nothing while the master enable is clear" {
+// NanoBoyAdvance hw-test, "haltcnt".
+test "an enabled flag wakes but is not requested while the master enable is clear" {
     var interrupts: Interrupts = .powerOn();
     interrupts.writeEnabled(timer_0, 0xFFFF);
 
     interrupts.tick(.{ .timers = 0b0001 });
     tickTimes(&interrupts, 3);
 
-    try expectEqual(.{ timer_0, false }, .{ interrupts.flags(), interrupts.requested() });
+    try expectEqual(.{ timer_0, true, false }, observed(&interrupts));
 }
 
 test "a written enable register reads back in the next cycle, its two unused bits as zero" {
@@ -182,17 +187,19 @@ test "an enable write changes only the lanes in its mask" {
     try expectEqual(0x3F00, interrupts.enabled());
 }
 
-test "an enable written over a set flag is requested in the third cycle after" {
+test "an enable written over a set flag wakes after two cycles and is requested after three" {
     var interrupts: Interrupts = .powerOn();
     interrupts.writeMasterEnabled(1, 0xFFFF);
     interrupts.tick(.{ .timers = 0b0001 });
     tickTimes(&interrupts, 3);
 
     interrupts.writeEnabled(timer_0, 0xFFFF);
-    tickTimes(&interrupts, 2);
-    try expectEqual(false, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.requested());
+    try expectEachCycle(&interrupts, &.{
+        .{ timer_0, false, false },
+        .{ timer_0, false, false },
+        .{ timer_0, true, false },
+        .{ timer_0, true, true },
+    });
 }
 
 test "a master enable written over an enabled set flag is requested in the third cycle after" {
@@ -211,28 +218,32 @@ test "a master enable written over an enabled set flag is requested in the third
     try expectEqual(true, interrupts.requested());
 }
 
-test "a cleared master enable withdraws the request in the third cycle after" {
+test "a cleared master enable withdraws the request after three cycles and leaves the flag waking" {
     var interrupts = requesting();
 
     interrupts.writeMasterEnabled(0, 0xFFFF);
-    tickTimes(&interrupts, 2);
-    try expectEqual(true, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
+    try expectEachCycle(&interrupts, &.{
+        .{ timer_0, true, true },
+        .{ timer_0, true, true },
+        .{ timer_0, true, true },
+        .{ timer_0, true, false },
+    });
 }
 
 // alyosha-tas, "irq/IE".
-test "a cleared enable withdraws the request in the third cycle after" {
+test "a cleared enable stops waking after two cycles and withdraws the request after three" {
     var interrupts = requesting();
 
     interrupts.writeEnabled(0, 0xFFFF);
-    tickTimes(&interrupts, 2);
-    try expectEqual(true, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
+    try expectEachCycle(&interrupts, &.{
+        .{ timer_0, true, true },
+        .{ timer_0, true, true },
+        .{ timer_0, false, true },
+        .{ timer_0, false, false },
+    });
 }
 
-test "every source is requested through its own enable bit" {
+test "every source wakes and is requested through its own enable bit" {
     for (0..14) |bit| {
         const source = @as(u16, 1) << @intCast(bit);
         var interrupts: Interrupts = .powerOn();
@@ -242,7 +253,7 @@ test "every source is requested through its own enable bit" {
         interrupts.tick(@fromBackingInt(source));
         tickTimes(&interrupts, 3);
 
-        try expectEqual(.{ source, true }, .{ interrupts.flags(), interrupts.requested() });
+        try expectEqual(.{ source, true, true }, observed(&interrupts));
     }
 }
 
@@ -264,17 +275,16 @@ test "the master enable keeps bit 0 of its low lane and nothing else" {
 }
 
 // alyosha-tas, "irq/IF".
-test "an acknowledged flag still reads set until the next cycle, and its request falls two cycles after that" {
+test "an acknowledged flag reads clear after one cycle, stops waking after two and withdraws the request after three" {
     var interrupts = requesting();
 
     interrupts.acknowledge(timer_0, 0xFFFF);
-    try expectEqual(.{ timer_0, true }, .{ interrupts.flags(), interrupts.requested() });
-    interrupts.tick(.{});
-    try expectEqual(.{ 0, true }, .{ interrupts.flags(), interrupts.requested() });
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
+    try expectEachCycle(&interrupts, &.{
+        .{ timer_0, true, true },
+        .{ 0, true, true },
+        .{ 0, false, true },
+        .{ 0, false, false },
+    });
 }
 
 test "an acknowledge clears only the flags written as one in the lanes of its mask" {
@@ -298,11 +308,8 @@ test "a flag acknowledged after the tick that raised it is never readable" {
 
     interrupts.tick(.{ .timers = 0b0001 });
     interrupts.acknowledge(timer_0, 0xFFFF);
-
-    for (0..4) |_| {
-        interrupts.tick(.{});
-        try expectEqual(.{ 0, false }, .{ interrupts.flags(), interrupts.requested() });
-    }
+    const never: [5]Observed = @splat(.{ 0, false, false });
+    try expectEachCycle(&interrupts, &never);
 }
 
 test "a flag raised in the tick after its acknowledge is set again" {
@@ -312,7 +319,7 @@ test "a flag raised in the tick after its acknowledge is set again" {
     interrupts.tick(.{ .timers = 0b0001 });
     tickTimes(&interrupts, 3);
 
-    try expectEqual(.{ timer_0, true }, .{ interrupts.flags(), interrupts.requested() });
+    try expectEqual(.{ timer_0, true, true }, observed(&interrupts));
 }
 
 test "a flag acknowledged and raised again one cycle later drops its request for two cycles" {
@@ -321,88 +328,10 @@ test "a flag acknowledged and raised again one cycle later drops its request for
     interrupts.acknowledge(timer_0, 0xFFFF);
     interrupts.tick(.{});
     interrupts.tick(.{ .timers = 0b0001 });
-    try expectEqual(true, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.requested());
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.requested());
-}
-
-test "an enabled flag wakes in the second cycle after it is raised, a cycle before it is requested" {
-    var interrupts = withTimer0AndMasterEnabled();
-
-    interrupts.tick(.{ .timers = 0b0001 });
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.wakes());
-    interrupts.tick(.{});
-    try expectEqual(.{ true, false }, .{ interrupts.wakes(), interrupts.requested() });
-    interrupts.tick(.{});
-    try expectEqual(.{ true, true }, .{ interrupts.wakes(), interrupts.requested() });
-}
-
-// NanoBoyAdvance hw-test, "haltcnt".
-test "an enabled flag wakes while the master enable is clear" {
-    var interrupts: Interrupts = .powerOn();
-    interrupts.writeEnabled(timer_0, 0xFFFF);
-
-    interrupts.tick(.{ .timers = 0b0001 });
-    tickTimes(&interrupts, 2);
-
-    try expectEqual(.{ true, false }, .{ interrupts.wakes(), interrupts.requested() });
-}
-
-test "a flag whose source is not enabled does not wake" {
-    var interrupts = withTimer0AndMasterEnabled();
-
-    interrupts.tick(.{ .timers = 0b0010 });
-    tickTimes(&interrupts, 3);
-
-    try expectEqual(false, interrupts.wakes());
-}
-
-test "an acknowledged flag stops waking in the second cycle after" {
-    var interrupts = requesting();
-
-    interrupts.acknowledge(timer_0, 0xFFFF);
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.wakes());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.wakes());
-}
-
-test "every source wakes through its own enable bit" {
-    for (0..14) |bit| {
-        const source = @as(u16, 1) << @intCast(bit);
-        var interrupts: Interrupts = .powerOn();
-        interrupts.writeEnabled(source, 0xFFFF);
-
-        interrupts.tick(@fromBackingInt(source));
-        tickTimes(&interrupts, 2);
-
-        try expectEqual(true, interrupts.wakes());
-    }
-}
-
-test "an enable written over a set flag wakes in the second cycle after" {
-    var interrupts: Interrupts = .powerOn();
-    interrupts.tick(.{ .timers = 0b0001 });
-    tickTimes(&interrupts, 3);
-
-    interrupts.writeEnabled(timer_0, 0xFFFF);
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.wakes());
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.wakes());
-}
-
-test "a cleared enable stops waking in the second cycle after" {
-    var interrupts = requesting();
-
-    interrupts.writeEnabled(0, 0xFFFF);
-    interrupts.tick(.{});
-    try expectEqual(true, interrupts.wakes());
-    interrupts.tick(.{});
-    try expectEqual(false, interrupts.wakes());
+    try expectEachCycle(&interrupts, &.{
+        .{ 0, false, true },
+        .{ timer_0, false, false },
+        .{ timer_0, true, false },
+        .{ timer_0, true, true },
+    });
 }
