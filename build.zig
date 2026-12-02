@@ -108,7 +108,6 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_ST_p3.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_ST_p3.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_br.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_br.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_Br_pre.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_Br_pre.gba") });
-    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_Br_pre_tim.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_Br_pre_tim.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_TIM_Br_pre.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_TIM_Br_pre.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_br1_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_br1_IWRAM.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_ldr_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_ldr_IWRAM.gba") });

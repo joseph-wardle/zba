@@ -405,7 +405,7 @@ test "an interrupt requested while an instruction disables IRQs is still taken a
     try expectEqual(0x0000_0093, @backingInt(cpu.registers.readSpsr()));
 }
 
-test "an interrupt requested by an instruction's last cycle is taken after it" {
+test "an interrupt the bus reports once an instruction has run is taken in place of the next" {
     var cpu = poweredOnWithIrqsEnabled();
     cpu.decoded = b_0x20_from_0;
 

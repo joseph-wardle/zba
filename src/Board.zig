@@ -85,7 +85,7 @@ pub fn internal(board: *Board) void {
 }
 
 pub fn interruptRequested(board: *const Board) bool {
-    return board.interrupts.requested();
+    return board.interrupts.seenByCpu();
 }
 
 pub fn idle(board: *Board) void {
@@ -1495,7 +1495,7 @@ test "an access that waits out a transfer sees the interrupt request as it stood
 }
 
 // alyosha-tas, "Interactions/Internal_Cycle_DMA_IRQ_7".
-test "an access about to wait out a transfer has already seen a request that rose the cycle before" {
+test "an access that begins while a transfer holds the bus sees a request that rose the cycle before" {
     var board = startingTimer0WithItsInterruptEnabled(1);
     startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
     for (0..2) |_| board.internal();
@@ -1509,6 +1509,7 @@ test "a locked access samples the interrupt request though it does not wait for 
     var board = startingTimer0WithItsInterruptEnabled(1);
     startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
     for (0..2) |_| board.internal();
+    try expectEqual(false, board.interruptRequested());
 
     board.lock();
     try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
