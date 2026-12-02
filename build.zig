@@ -89,6 +89,8 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/prefetcher_dma.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_dma.gba") });
     roms.addAnonymousImport("alyosha/dma_long.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_long.gba") });
     roms.addAnonymousImport("alyosha/dma_from_bios.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_from_bios.gba") });
+    roms.addAnonymousImport("alyosha/cpy_data_bios.gba", .{ .root_source_file = alyosha.path(b, "timing/cpy_data_bios.gba") });
+    roms.addAnonymousImport("alyosha/bios.gba", .{ .root_source_file = alyosha.path(b, "bios/bios.gba") });
     roms.addAnonymousImport("alyosha/PAL_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/PAL_8_bit_writes.gba") });
     roms.addAnonymousImport("alyosha/VRAM_8_bit_writes.gba", .{ .root_source_file = alyosha.path(b, "memory/VRAM_8_bit_writes.gba") });
     roms.addAnonymousImport("alyosha/DMA_OAM_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_OAM_Bus.gba") });
@@ -101,6 +103,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "DMA/DMA_pause_timing_ROM_to_IWRAM.gba") });
     roms.addAnonymousImport("alyosha/start_up.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up.gba") });
     roms.addAnonymousImport("alyosha/start_up_vbl.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl.gba") });
+    roms.addAnonymousImport("alyosha/start_up_vbl_irq.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl_irq.gba") });
     roms.addAnonymousImport("alyosha/start_up_vbl_irq_halt.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl_irq_halt.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_7.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_7.gba") });
