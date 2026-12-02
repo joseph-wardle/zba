@@ -102,6 +102,19 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/start_up.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up.gba") });
     roms.addAnonymousImport("alyosha/start_up_vbl.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl.gba") });
     roms.addAnonymousImport("alyosha/start_up_vbl_irq_halt.gba", .{ .root_source_file = alyosha.path(b, "ppu/start_up_vbl_irq_halt.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_7.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_7.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_ST.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_ST.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_ST_p3.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_ST_p3.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_br.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_br.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_Br_pre.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_Br_pre.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_TIM_Br_pre.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_TIM_Br_pre.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_br1_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_br1_IWRAM.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_ldr_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_ldr_IWRAM.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_IRQ_nop_IWRAM.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_IRQ_nop_IWRAM.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_Mul.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_Mul.gba") });
+    roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_MUL_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_MUL_IRQ.gba") });
+    roms.addAnonymousImport("alyosha/Halt_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Halt_IRQ.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });

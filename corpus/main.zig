@@ -170,7 +170,6 @@ fn cpuFromState(state: *const [4 * state_words]u8) Cpu {
         .registers = .power_on,
         .decoded = word(state, decoded_at),
         .decoded_is_interruptible = false,
-        .interrupt_requested = false,
         .fetched = word(state, fetched_at),
         .next_fetch = ReplayBus.accessFromBits(word(state, next_fetch_at)),
     };
