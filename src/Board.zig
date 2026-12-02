@@ -1494,6 +1494,27 @@ test "an access that waits out a transfer sees the interrupt request as it stood
     try expectEqual(true, board.interruptRequested());
 }
 
+// alyosha-tas, "Interactions/Internal_Cycle_DMA_IRQ_7".
+test "an access about to wait out a transfer has already seen a request that rose the cycle before" {
+    var board = startingTimer0WithItsInterruptEnabled(1);
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
+    for (0..2) |_| board.internal();
+    try expectEqual(false, board.interruptRequested());
+
+    try expectEqual(1 + 2 * (6 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(true, board.interruptRequested());
+}
+
+test "a locked access samples the interrupt request though it does not wait for the transfer" {
+    var board = startingTimer0WithItsInterruptEnabled(1);
+    startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 2, dma_words);
+    for (0..2) |_| board.internal();
+
+    board.lock();
+    try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(true, board.interruptRequested());
+}
+
 test "an internal cycle given to a transfer still samples the interrupt request" {
     var board = enablingInterruptsTwoCyclesBeforeATransferHoldsTheBus();
 
