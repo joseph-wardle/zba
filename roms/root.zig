@@ -3,16 +3,16 @@ const zba = @import("zba");
 
 const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const game_entry = 0x0800_0000;
-const cycle_budget = 110_000_000;
+const cycle_deadline = 110_000_000;
 
 fn boot(rom: []const u8) !zba.Machine {
     var machine = zba.Machine.powerOn(emibios, rom);
-    try runTo(&machine, game_entry, cycle_budget);
+    try runTo(&machine, game_entry, cycle_deadline);
     return machine;
 }
 
-fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
-    while (machine.board.cycles < budget) {
+fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
+    while (machine.board.cycles < deadline) {
         if (machine.cpu.decodedAddress() == address) return;
         machine.step();
     }
@@ -21,19 +21,19 @@ fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
     var machine = try boot(rom);
-    try runTo(&machine, finish_address, cycle_budget);
+    try runTo(&machine, finish_address, cycle_deadline);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
     var machine = try boot(rom);
-    try runTo(&machine, finish_address, cycle_budget);
+    try runTo(&machine, finish_address, cycle_deadline);
     return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
     var machine = try boot(rom);
-    try runTo(&machine, finish_address, cycle_budget);
+    try runTo(&machine, finish_address, cycle_deadline);
     return counters(&machine, counters_address);
 }
 
@@ -309,7 +309,7 @@ test "alyosha DMA_pause_timing_ROM_to_IWRAM" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/DMA_pause_timing_ROM_to_IWRAM.gba"), 0x0800_0268, 12));
 }
 
-// This ROM also passes when the vertical count it reads is zero, as it would be for a display starting at line 0.
+// This ROM also passes when the vertical count it reads is zero.
 test "alyosha start_up" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up.gba"), 0x0800_0184, 12));
 }
@@ -440,7 +440,7 @@ test "nba ppu vram-mirror" {
 const status_irq_dma = @embedFile("nba/status-irq-dma.gba");
 const status_irq_dma_counters_address = 0x0300_33C4;
 const status_irq_dma_key_poll_address = 0x0800_1602;
-const status_irq_dma_cycle_budget = 1_200_000_000;
+const status_irq_dma_cycle_deadline = 1_200_000_000;
 
 // NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
 fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
@@ -451,7 +451,7 @@ fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
 }
 
 fn runPast(machine: *zba.Machine, address: u32) !void {
-    try runTo(machine, address, status_irq_dma_cycle_budget);
+    try runTo(machine, address, status_irq_dma_cycle_deadline);
     machine.step();
 }
 
@@ -459,7 +459,7 @@ fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
     var machine = try boot(status_irq_dma);
     for (0..entry) |_| try press(&machine, .{ .down = true });
     try press(&machine, .{ .a = true });
-    try runTo(&machine, finish_address, status_irq_dma_cycle_budget);
+    try runTo(&machine, finish_address, status_irq_dma_cycle_deadline);
     return counters(&machine, status_irq_dma_counters_address);
 }
 
