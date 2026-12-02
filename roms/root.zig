@@ -2,19 +2,13 @@ const std = @import("std");
 const zba = @import("zba");
 
 const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
-const cycle_budget = 30_000_000;
+const game_entry = 0x0800_0000;
+const cycle_budget = 110_000_000;
 
-// GBATEK, "BIOS Reset Functions", SoftReset; alyosha-tas gba-tests, ppu/start_up*, for where the display is.
-fn startGame(machine: *zba.Machine) void {
-    const cpu = &machine.cpu;
-    cpu.registers.cpsr = .fromWord(0b000_11111);
-    cpu.registers.writeIn(.system, 13, 0x0300_7F00);
-    cpu.registers.writeIn(.irq, 13, 0x0300_7FA0);
-    cpu.registers.writeIn(.supervisor, 13, 0x0300_7FE0);
-    cpu.jump(&machine.board, 0x0800_0000);
-    machine.board.post_boot_flag = true;
-    machine.board.ppu.line = 126;
-    machine.board.ppu.cycle = 841;
+fn boot(rom: []const u8) !zba.Machine {
+    var machine = zba.Machine.powerOn(emibios, rom);
+    try runTo(&machine, game_entry, cycle_budget);
+    return machine;
 }
 
 fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
@@ -26,22 +20,19 @@ fn runTo(machine: *zba.Machine, address: u32, budget: u64) !void {
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var machine = zba.Machine.powerOn(emibios, rom);
-    startGame(&machine);
+    var machine = try boot(rom);
     try runTo(&machine, finish_address, cycle_budget);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
-    var machine = zba.Machine.powerOn(emibios, rom);
-    startGame(&machine);
+    var machine = try boot(rom);
     try runTo(&machine, finish_address, cycle_budget);
     return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
-    var machine = zba.Machine.powerOn(emibios, rom);
-    startGame(&machine);
+    var machine = try boot(rom);
     try runTo(&machine, finish_address, cycle_budget);
     return counters(&machine, counters_address);
 }
@@ -266,6 +257,15 @@ test "alyosha dma_from_bios" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/dma_from_bios.gba"), 0x0800_026C, 12));
 }
 
+// This ROM also passes when the timer byte it checks reads zero.
+test "alyosha cpy_data_bios" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/cpy_data_bios.gba"), 0x0800_017C, 12));
+}
+
+test "alyosha bios" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/bios.gba"), 0x0800_0248, 12));
+}
+
 test "alyosha PAL_8_bit_writes" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/PAL_8_bit_writes.gba"), 0x0800_0204, 12));
 }
@@ -316,6 +316,11 @@ test "alyosha start_up" {
 
 test "alyosha start_up_vbl" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl.gba"), 0x0800_0184, 12));
+}
+
+// This ROM also passes when either timer byte it checks reads zero.
+test "alyosha start_up_vbl_irq" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/start_up_vbl_irq.gba"), 0x0800_024C, 7));
 }
 
 test "alyosha start_up_vbl_irq_halt" {
@@ -435,7 +440,7 @@ test "nba ppu vram-mirror" {
 const status_irq_dma = @embedFile("nba/status-irq-dma.gba");
 const status_irq_dma_counters_address = 0x0300_33C4;
 const status_irq_dma_key_poll_address = 0x0800_1602;
-const status_irq_dma_cycle_budget = 1_100_000_000;
+const status_irq_dma_cycle_budget = 1_200_000_000;
 
 // NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
 fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
@@ -451,8 +456,7 @@ fn runPast(machine: *zba.Machine, address: u32) !void {
 }
 
 fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
-    var machine = zba.Machine.powerOn(emibios, status_irq_dma);
-    startGame(&machine);
+    var machine = try boot(status_irq_dma);
     for (0..entry) |_| try press(&machine, .{ .down = true });
     try press(&machine, .{ .a = true });
     try runTo(&machine, finish_address, status_irq_dma_cycle_budget);
