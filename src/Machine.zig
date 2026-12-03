@@ -17,7 +17,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Machine {
 }
 
 pub fn step(machine: *Machine) void {
-    if (machine.board.halted) machine.board.idle() else machine.cpu.step(&machine.board);
+    if (machine.board.halted) machine.board.stepHalted() else machine.cpu.step(&machine.board);
 }
 
 const expectEqual = std.testing.expectEqual;

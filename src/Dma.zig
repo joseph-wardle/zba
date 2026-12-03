@@ -63,8 +63,8 @@ pub const Beginning = struct { width: Width, address: u32, access: Access };
 
 pub const Ended = union(enum) {
     nothing,
-    read: struct { width: Width, address: u32 },
-    wrote: struct { width: Width, address: u32, data: u32 },
+    load: struct { width: Width, address: u32 },
+    store: struct { width: Width, address: u32, data: u32 },
 };
 
 const first_readable_source = 0x0200_0000;
@@ -172,7 +172,7 @@ fn heed(dma: *Dma, signal: Signal) void {
         .vertical_blank => for (&dma.channels) |*channel| channel.arm(.vertical_blank),
         .horizontal_blank => for (&dma.channels) |*channel| channel.arm(.horizontal_blank),
         .capture_line => if (dma.capturing) capture.arm(.special),
-        .capture_ended => {
+        .capture_boundary => {
             const set_to_capture = capture.control.enabled and capture.control.start == .special;
             if (dma.capturing) {
                 dma.capturing = false;
@@ -241,7 +241,7 @@ pub fn endCycle(dma: *Dma) Ended {
         .taking_bus => return .nothing,
         .reading => {
             if (channel.source < first_readable_source) return .nothing;
-            return .{ .read = .{ .width = width, .address = channel.source & ~(width.bytes() - 1) } };
+            return .{ .load = .{ .width = width, .address = channel.source & ~(width.bytes() - 1) } };
         },
         .writing => {
             const address = channel.destination & ~(width.bytes() - 1);
@@ -249,7 +249,7 @@ pub fn endCycle(dma: *Dma) Ended {
                 .halfword => (channel.latch >> @intCast(8 * (address & 2))) & 0xFFFF,
                 .word => channel.latch,
             };
-            return .{ .wrote = .{ .width = width, .address = address, .data = data } };
+            return .{ .store = .{ .width = width, .address = address, .data = data } };
         },
         .releasing => {
             dma.phase = .idle;
@@ -342,15 +342,15 @@ const Unit = struct { source: u32, destination: u32, access: Access, written: u3
 
 fn moveUnit(dma: *Dma, data: u32) Unit {
     const read = transferCycle(dma, 1);
-    if (read.ended == .read) dma.keep(data);
+    if (read.ended == .load) dma.keep(data);
     const write = transferCycle(dma, 1);
     std.debug.assert(read.began.?.access == write.began.?.access);
-    std.debug.assert(read.ended != .read or read.ended.read.address == read.began.?.address);
+    std.debug.assert(read.ended != .load or read.ended.load.address == read.began.?.address);
     return .{
         .source = read.began.?.address,
-        .destination = write.ended.wrote.address,
+        .destination = write.ended.store.address,
         .access = read.began.?.access,
-        .written = write.ended.wrote.data,
+        .written = write.ended.store.data,
     };
 }
 
@@ -409,25 +409,25 @@ test "a transfer is an idle cycle, a read and a write for each unit, and an idle
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0200_0000, .access = .nonsequential },
         .interrupts = 0,
-        .ended = .{ .read = .{ .width = .halfword, .address = 0x0200_0000 } },
+        .ended = .{ .load = .{ .width = .halfword, .address = 0x0200_0000 } },
     }, transferCycle(&dma, 1));
     dma.keep(0x1234);
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0300_0000, .access = .nonsequential },
         .interrupts = 0,
-        .ended = .{ .wrote = .{ .width = .halfword, .address = 0x0300_0000, .data = 0x1234 } },
+        .ended = .{ .store = .{ .width = .halfword, .address = 0x0300_0000, .data = 0x1234 } },
     }, transferCycle(&dma, 1));
 
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0200_0002, .access = .sequential },
         .interrupts = 0,
-        .ended = .{ .read = .{ .width = .halfword, .address = 0x0200_0002 } },
+        .ended = .{ .load = .{ .width = .halfword, .address = 0x0200_0002 } },
     }, transferCycle(&dma, 1));
     dma.keep(0x5678);
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0300_0002, .access = .sequential },
         .interrupts = 0,
-        .ended = .{ .wrote = .{ .width = .halfword, .address = 0x0300_0002, .data = 0x5678 } },
+        .ended = .{ .store = .{ .width = .halfword, .address = 0x0300_0002, .data = 0x5678 } },
     }, transferCycle(&dma, 1));
 
     try expectEqual(true, dma.holdsBus());
@@ -440,10 +440,10 @@ test "an access lasts the cycles the board gives it, and ends in the last" {
 
     try expectEqual(0x0800_0000, transferCycle(&dma, 3).began.?.address);
     try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
-    try expectEqual(Ended{ .read = .{ .width = .halfword, .address = 0x0800_0000 } }, transferCycle(&dma, 0).ended);
+    try expectEqual(Ended{ .load = .{ .width = .halfword, .address = 0x0800_0000 } }, transferCycle(&dma, 0).ended);
 
     try expectEqual(0x0200_0000, transferCycle(&dma, 2).began.?.address);
-    try expectEqual(Ended{ .wrote = .{ .width = .halfword, .address = 0x0200_0000, .data = 0 } }, transferCycle(&dma, 0).ended);
+    try expectEqual(Ended{ .store = .{ .width = .halfword, .address = 0x0200_0000, .data = 0 } }, transferCycle(&dma, 0).ended);
 }
 
 // alyosha-tas gba-tests, timing/dma_long.
@@ -586,9 +586,9 @@ test "a source below 0x02000000 takes its cycles unread, so the write sends what
     const below = transferCycle(&dma, 1);
     try expectEqual(0x01FF_FFFC, below.began.?.address);
     try expectEqual(.nothing, below.ended);
-    try expectEqual(0xCAFE_BEEF, transferCycle(&dma, 1).ended.wrote.data);
+    try expectEqual(0xCAFE_BEEF, transferCycle(&dma, 1).ended.store.data);
 
-    try expectEqual(Ended{ .read = .{ .width = .word, .address = 0x0200_0000 } }, transferCycle(&dma, 1).ended);
+    try expectEqual(Ended{ .load = .{ .width = .word, .address = 0x0200_0000 } }, transferCycle(&dma, 1).ended);
 }
 
 test "each channel has a latch of its own" {
@@ -891,7 +891,7 @@ test "channel 3 set to capture starts on a capture line only after a range ends 
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
     try expectEqual(false, asksForBusAfter(&dma, .capture_line));
 
-    _ = dma.tick(.capture_ended);
+    _ = dma.tick(.capture_boundary);
 
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
 }
@@ -899,7 +899,7 @@ test "channel 3 set to capture starts on a capture line only after a range ends 
 test "video capture starts channel 3 alone" {
     var dma: Dma = .powerOn();
     for (0..4) |number| program(&dma, @intCast(number), 0x0200_0000, 0x0300_0000, 1, enabled | at_special);
-    _ = dma.tick(.capture_ended);
+    _ = dma.tick(.capture_boundary);
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
     _ = transferCycle(&dma, 0);
 
@@ -913,10 +913,10 @@ test "video capture starts channel 3 alone" {
 test "a capture range's end withdraws the request of a capturing channel 3 that has not run" {
     var dma: Dma = .powerOn();
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
-    _ = dma.tick(.capture_ended);
+    _ = dma.tick(.capture_boundary);
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
 
-    _ = dma.tick(.capture_ended);
+    _ = dma.tick(.capture_boundary);
 
     try expectEqual(false, dma.holdsBus());
 }
@@ -936,10 +936,10 @@ test "a capture range's end begins or ends capturing, disabling a channel 3 stil
     }) |row| {
         var dma: Dma = .powerOn();
         program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, capture);
-        for (0..row.ends_before) |_| _ = dma.tick(.capture_ended);
+        for (0..row.ends_before) |_| _ = dma.tick(.capture_boundary);
         dma.writeControl(3, row.at_end, 0xFFFF);
 
-        _ = dma.tick(.capture_ended);
+        _ = dma.tick(.capture_boundary);
 
         try expectEqual(row.after_end, dma.control(3));
         dma.writeControl(3, capture, 0xFFFF);

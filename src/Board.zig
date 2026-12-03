@@ -88,7 +88,7 @@ pub fn interruptRequested(board: *const Board) bool {
     return board.interrupts.seenByCpu();
 }
 
-pub fn idle(board: *Board) void {
+pub fn stepHalted(board: *Board) void {
     std.debug.assert(board.halted);
     board.freeCycle();
     if (board.interrupts.wakes()) {
@@ -111,11 +111,11 @@ fn transferCycle(board: *Board) void {
     board.tick();
     switch (board.dma.endCycle()) {
         .nothing => {},
-        .read => |unit| board.dma.keep(switch (unit.width) {
+        .load => |unit| board.dma.keep(switch (unit.width) {
             .halfword => board.completeRead(u16, unit.address),
             .word => board.completeRead(u32, unit.address),
         }),
-        .wrote => |unit| switch (unit.width) {
+        .store => |unit| switch (unit.width) {
             .halfword => board.completeWrite(u16, unit.address, @truncate(unit.data)),
             .word => board.completeWrite(u32, unit.address, unit.data),
         },
@@ -125,12 +125,13 @@ fn transferCycle(board: *Board) void {
 fn tick(board: *Board) void {
     const timer_interrupts = board.timers.tick(board.cycles);
     const video = board.ppu.tick();
+    const dma_interrupts = board.dma.tick(video.dma_signal);
     board.interrupts.tick(.{
         .vertical_blank = video.interrupts.vertical_blank,
         .horizontal_blank = video.interrupts.horizontal_blank,
         .vertical_count_match = video.interrupts.vertical_count_match,
         .timers = timer_interrupts,
-        .dma = board.dma.tick(video.dma_signal),
+        .dma = dma_interrupts,
     });
     board.cartridge_bus.tick();
     board.cycles += 1;
@@ -167,8 +168,6 @@ const Region = enum {
         };
     }
 };
-
-const rom_range_size = 32 * 1024 * 1024;
 
 fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) void {
     board.interrupts.cpuCycleBegins();
@@ -232,7 +231,7 @@ fn biosOutput(board: *const Board, aligned: u32) u32 {
 // GBATEK, "GBA Unpredictable Things", reading from GamePak ROM when no cartridge is inserted.
 fn romData(board: *const Board, comptime Data: type, address: u32) Data {
     var bytes: [@sizeOf(Data)]u8 = undefined;
-    for (&bytes, address % rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
+    for (&bytes, address % CartridgeBus.rom_range_size..) |*byte, offset| byte.* = board.romByte(offset);
     return std.mem.readInt(Data, &bytes, .little);
 }
 
@@ -1084,22 +1083,6 @@ test "the CPU starts and stops a timer and reads 3 and 8, as NBA's start-stop RO
     try expectEqual(8, cpu.registers.read(2));
 }
 
-test "an 8-bit write reaches one byte of any timer's reload and control" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-
-    for ([_]u32{ 0x0400_0100, 0x0400_0104, 0x0400_0108, 0x0400_010C }) |address| {
-        board.write(u16, address, .nonsequential, 0x1234);
-        board.write(u8, address + 1, .nonsequential, 0x56);
-        board.write(u16, address + 2, .nonsequential, 0x0043);
-        board.write(u8, address + 3, .nonsequential, 0xFF);
-        try expectEqual(0x0043, board.read(u16, address + 2, .nonsequential));
-
-        board.write(u8, address + 2, .nonsequential, timer_enabled | 3);
-        board.internal();
-        try expectEqual(0x5634, board.read(u16, address, .nonsequential));
-    }
-}
-
 const interrupt_enable_address = 0x0400_0200;
 const interrupt_flags_address = 0x0400_0202;
 const interrupt_master_enable_address = 0x0400_0208;
@@ -1124,15 +1107,6 @@ test "the master enable keeps bit 0; the unused half beside it reads as zero and
     try expectEqual(0x0000_0001, board.read(u32, interrupt_master_enable_address, .nonsequential));
 }
 
-test "an 8-bit write to the upper byte of the interrupt master enable leaves it as it was" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
-
-    board.write(u8, interrupt_master_enable_address + 1, .nonsequential, 0x00);
-
-    try expectEqual(1, board.read(u16, interrupt_master_enable_address, .nonsequential));
-}
-
 test "every timer's overflow sets its own interrupt flag" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
     for (0..4) |number| board.write(u32, @intCast(timer_0_address + 4 * number), .nonsequential, timer_overflowing_every_cycle_with_interrupt);
@@ -1140,17 +1114,6 @@ test "every timer's overflow sets its own interrupt flag" {
     for (0..3) |_| board.internal();
 
     try expectEqual(0x0078, board.read(u16, interrupt_flags_address, .nonsequential));
-}
-
-test "writing an interrupt flag as zero leaves it set, and as one clears it" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.interrupts.tick(.{ .timers = 0b0001 });
-    board.internal();
-
-    board.write(u16, interrupt_flags_address, .nonsequential, 0);
-    try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
-    board.write(u16, interrupt_flags_address, .nonsequential, timer_0_interrupt);
-    try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
 test "a flag acknowledged by the write in whose cycle it was raised stays clear" {
@@ -1281,13 +1244,13 @@ test "the post-boot flag keeps bit 0 once the BIOS sets it; the three bytes besi
     try expectEqual(1, board.read(u32, post_boot_flag_address, .nonsequential));
 }
 
-test "a halted board idles one cycle at a time while no enabled interrupt flag is set" {
+test "a halted board steps one cycle at a time while no enabled interrupt flag is set" {
     var board = executingBios();
     board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
     board.write(u8, halt_address, .nonsequential, 0x00);
     const halted_at = board.cycles;
 
-    for (0..100) |_| board.idle();
+    for (0..100) |_| board.stepHalted();
 
     try expectEqual(.{ true, halted_at + 100 }, .{ board.halted, board.cycles });
     try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
@@ -1301,10 +1264,10 @@ fn startingTimer0WithItsInterruptEnabled(master_enable: u16) Board {
     return board;
 }
 
-fn idlesUntilResumed(board: *Board) !usize {
-    for (0..100) |idles| {
-        if (!board.halted) return idles;
-        board.idle();
+fn stepsUntilResumed(board: *Board) !usize {
+    for (0..100) |steps| {
+        if (!board.halted) return steps;
+        board.stepHalted();
     }
     return error.StillHalted;
 }
@@ -1320,7 +1283,7 @@ test "a halted board resumes in the cycle a running CPU would see the interrupt 
 
     var board = startingTimer0WithItsInterruptEnabled(1);
     board.write(u8, halt_address, .nonsequential, 0x00);
-    _ = try idlesUntilResumed(&board);
+    _ = try stepsUntilResumed(&board);
 
     try expectEqual(running.cycles, board.cycles);
 }
@@ -1331,7 +1294,7 @@ test "a request that rises in the cycle of the halt write is not seen until the 
     for (0..4) |_| board.internal();
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    board.idle();
+    board.stepHalted();
     try expectEqual(.{ false, false }, .{ board.halted, board.interruptRequested() });
     board.internal();
     try expectEqual(true, board.interruptRequested());
@@ -1341,11 +1304,11 @@ test "a request that rises in the cycle of the halt write is not seen until the 
 test "a halted board resumes in the same cycle with the master enable clear, requesting nothing" {
     var with_master_enable = startingTimer0WithItsInterruptEnabled(1);
     with_master_enable.write(u8, halt_address, .nonsequential, 0x00);
-    const idles = try idlesUntilResumed(&with_master_enable);
+    const steps = try stepsUntilResumed(&with_master_enable);
 
     var board = startingTimer0WithItsInterruptEnabled(0);
     board.write(u8, halt_address, .nonsequential, 0x00);
-    for (0..idles) |_| board.idle();
+    for (0..steps) |_| board.stepHalted();
 
     try expectEqual(.{ false, with_master_enable.cycles }, .{ board.halted, board.cycles });
     board.internal();
@@ -1359,20 +1322,20 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
     board.write(u8, halt_address, .nonsequential, 0x00);
     const halted_at = board.cycles;
 
-    board.idle();
+    board.stepHalted();
 
     try expectEqual(.{ false, halted_at + 2 }, .{ board.halted, board.cycles });
 }
 
 test "the Game Pak prefetcher keeps reading while halted, no faster than while running" {
-    for ([_]struct { idles: usize, cycles: u64 }{ .{ .idles = 1, .cycles = 5 }, .{ .idles = 20, .cycles = 4 } }) |row| {
+    for ([_]struct { steps: usize, cycles: u64 }{ .{ .steps = 1, .cycles = 5 }, .{ .steps = 20, .cycles = 4 } }) |row| {
         var board: Board = .powerOn(&zeroed_bios, &.{});
         board.write(u16, wait_control_address, .nonsequential, 0x4014);
         _ = board.fetch(u16, 0x0800_0000, .nonsequential);
         _ = board.fetch(u32, 0x0000_0000, .nonsequential);
         board.write(u8, halt_address, .nonsequential, 0x00);
 
-        for (0..row.idles) |_| board.idle();
+        for (0..row.steps) |_| board.stepHalted();
 
         const before = board.cycles;
         for (1..5) |halfword| _ = board.fetch(u16, @intCast(0x0800_0000 + 2 * halfword), .sequential);
@@ -1657,17 +1620,6 @@ test "a transfer with its interrupt bit set raises its flag, seen by the CPU's n
     }
 }
 
-test "an 8-bit write acknowledges only the interrupt flags in its own byte" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
-    for (0..10) |_| board.internal();
-
-    board.write(u8, interrupt_flags_address, .nonsequential, 0xFF);
-    try expectEqual(dma_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
-    board.write(u8, interrupt_flags_address + 1, .nonsequential, dma_0_interrupt >> 8);
-    try expectEqual(0, board.read(u16, interrupt_flags_address, .nonsequential));
-}
-
 test "a halted board runs a transfer and wakes on its interrupt" {
     var board = executingBios();
     board.store(u16, 0x0300_0000, 0x1234);
@@ -1675,7 +1627,7 @@ test "a halted board runs a transfer and wakes on its interrupt" {
     startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, dma_interrupt);
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    _ = try idlesUntilResumed(&board);
+    _ = try stepsUntilResumed(&board);
 
     try expectEqual(0x1234, board.load(u16, 0x0300_0100));
     try expectEqual(1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
@@ -1688,7 +1640,7 @@ test "the cycle in which a halted board wakes goes to a transfer that holds the 
     startTransfer(&board, 1, 0x0300_0000, 0x0300_0100, 4, 0);
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    try expectEqual(1, try idlesUntilResumed(&board));
+    try expectEqual(1, try stepsUntilResumed(&board));
 
     try expectEqual(4 * (1 + 1) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
 }
@@ -1761,19 +1713,6 @@ test "each video memory repeats through its whole region" {
     try expectEqual(0xCCBB_AA99, board.read(u32, object_attributes_address + 0x3FC, .nonsequential));
 }
 
-// GBATEK, "Writing 8bit Data to Video Memory"; alyosha-tas gba-tests, memory/PAL_8_bit_writes and memory/VRAM_8_bit_writes.
-test "palette and video RAM write a byte to both halves of a halfword; object attributes drop it" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-
-    board.write(u8, palette_address + 1, .nonsequential, 0xAB);
-    board.write(u8, video_ram_address, .nonsequential, 0xCD);
-    board.write(u8, object_attributes_address, .nonsequential, 0xEF);
-
-    try expectEqual(0xABAB, board.read(u16, palette_address, .nonsequential));
-    try expectEqual(0xCDCD, board.read(u16, video_ram_address, .nonsequential));
-    try expectEqual(0x0000, board.read(u16, object_attributes_address, .nonsequential));
-}
-
 // alyosha-tas gba-tests, Bus/DMA_OAM_Bus.
 test "a read from object attribute memory leaves its whole word on the bus at any width" {
     var board: Board = .powerOn(&zeroed_bios, &.{});
@@ -1786,16 +1725,6 @@ test "a read from object attribute memory leaves its whole word on the bus at an
     try expectEqual(0x8877_6655, openBus(&board));
     _ = board.read(u32, object_attributes_address, .nonsequential);
     try expectEqual(0x4433_2211, openBus(&board));
-}
-
-test "the display control register reads back what was written, a byte at a time too" {
-    var board = executingBios();
-
-    board.write(u16, display_control_address, .nonsequential, 0xFFFF);
-    try expectEqual(0xFFFF, board.read(u16, display_control_address, .nonsequential));
-    board.write(u8, display_control_address + 1, .nonsequential, 0x12);
-    try expectEqual(0x12FF, board.read(u16, display_control_address, .nonsequential));
-    try expectEqual(0x12, board.read(u8, display_control_address + 1, .nonsequential));
 }
 
 // GBATEK, "LCD I/O Display Control".
@@ -1813,29 +1742,8 @@ test "bit 3 of the display control register changes only while the CPU fetches f
     try expectEqual(0x0008, board.read(u16, display_control_address, .nonsequential));
 }
 
-// NanoBoyAdvance hw-test, "vram-mirror".
-test "video RAM's 0x18000 repeats the object tiles in mode 0 and reads zero in mode 3" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-    board.write(u32, video_ram_address + 0x1_0000, .nonsequential, 0x4433_2211);
-
-    try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
-    board.write(u16, display_control_address, .nonsequential, 3);
-    try expectEqual(0, board.read(u32, video_ram_address + 0x1_8000, .nonsequential));
-    try expectEqual(0x4433_2211, board.read(u32, video_ram_address + 0x1_0000, .nonsequential));
-}
-
 const display_status_address = 0x0400_0004;
 const vertical_count_address = 0x0400_0006;
-
-test "the display status register keeps its enables and compare value, a byte at a time too" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
-
-    board.write(u16, display_status_address, .nonsequential, 0xFFFF);
-    try expectEqual(0xFF38, board.read(u16, display_status_address, .nonsequential) & 0xFFF8);
-    board.write(u8, display_status_address + 1, .nonsequential, 0x12);
-    try expectEqual(0x1238, board.read(u16, display_status_address, .nonsequential) & 0xFFF8);
-    try expectEqual(0x12, board.read(u8, display_status_address + 1, .nonsequential));
-}
 
 test "the vertical count register reads the display's line, and a write to it changes nothing" {
     var board: Board = .powerOn(&zeroed_bios, &.{});

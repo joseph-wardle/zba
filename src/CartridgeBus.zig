@@ -3,7 +3,7 @@ const Access = @import("Cpu.zig").Access;
 const CartridgeBus = @This();
 
 wait_control: WaitControl,
-cpu_holds: u8,
+access_cycles_left: u8,
 burst: Burst,
 continues_at: u32,
 
@@ -42,7 +42,7 @@ const WaitControl = packed struct(u16) {
 };
 
 const rom_start = 0x0800_0000;
-const rom_range_size = 32 * 1024 * 1024;
+pub const rom_range_size = 32 * 1024 * 1024;
 const rom_burst_size = 128 * 1024;
 const prefetch_capacity = 8 * @sizeOf(u16);
 const save_memory_start = 0x0E00_0000;
@@ -50,7 +50,7 @@ const first_access_cycles = [4]u8{ 5, 4, 3, 9 };
 const second_access_cycles = [3][2]u8{ .{ 3, 2 }, .{ 5, 2 }, .{ 9, 2 } };
 
 pub fn powerOn() CartridgeBus {
-    return .{ .wait_control = @fromBackingInt(0), .cpu_holds = 0, .burst = .none, .continues_at = rom_start };
+    return .{ .wait_control = @fromBackingInt(0), .access_cycles_left = 0, .burst = .none, .continues_at = rom_start };
 }
 
 pub fn waitControl(bus: *const CartridgeBus) u16 {
@@ -69,7 +69,7 @@ pub fn begin(bus: *CartridgeBus, kind: Kind, comptime Data: type, address: u32, 
         const interrupted_read_cycles = bus.dropPrefetcher();
         break :driven interrupted_read_cycles + bus.drive(kind, Data, address, access);
     };
-    bus.cpu_holds = cycles;
+    bus.access_cycles_left = cycles;
     return cycles;
 }
 
@@ -80,12 +80,12 @@ pub fn answeredFrom(bus: *const CartridgeBus, comptime Data: type) u32 {
 
 // NBA hw-test, bus/128kb-boundary.
 pub fn keepDataBurst(bus: *CartridgeBus, cycles: u8) void {
-    if (bus.burst == .data) bus.cpu_holds = cycles;
+    if (bus.burst == .data) bus.access_cycles_left = cycles;
 }
 
 pub fn tick(bus: *CartridgeBus) void {
-    if (bus.cpu_holds > 0) {
-        bus.cpu_holds -= 1;
+    if (bus.access_cycles_left > 0) {
+        bus.access_cycles_left -= 1;
         return;
     }
     switch (bus.burst) {

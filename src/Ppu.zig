@@ -33,7 +33,7 @@ pub const Interrupts = struct {
     vertical_count_match: bool = false,
 };
 
-pub const DmaSignal = enum { vertical_blank, horizontal_blank, capture_line, capture_ended };
+pub const DmaSignal = enum { vertical_blank, horizontal_blank, capture_line, capture_boundary };
 
 pub const Events = struct {
     interrupts: Interrupts = .{},
@@ -68,7 +68,7 @@ pub fn tick(ppu: *Ppu) Events {
             status.vertical_blank = ppu.line >= 160 and ppu.line < 227;
             events.dma_signal = switch (ppu.line) {
                 160 => .vertical_blank,
-                162 => .capture_ended,
+                162 => .capture_boundary,
                 else => null,
             };
         },
@@ -320,7 +320,7 @@ test "a line signals DMA at its cycles 0, 3 and 1007, by where it is in the fram
         .{ .line = 159, .at_3 = .capture_line, .at_1007 = .horizontal_blank },
         .{ .line = 160, .at_0 = .vertical_blank, .at_3 = .capture_line },
         .{ .line = 161, .at_3 = .capture_line },
-        .{ .line = 162, .at_0 = .capture_ended },
+        .{ .line = 162, .at_0 = .capture_boundary },
         .{ .line = 163 },
         .{ .line = 227 },
     }) |row| {
