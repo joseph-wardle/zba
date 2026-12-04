@@ -5,8 +5,8 @@ const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const game_entry = 0x0800_0000;
 const cycle_deadline = 110_000_000;
 
-fn boot(rom: []const u8) !zba.Machine {
-    var machine = zba.Machine.powerOn(emibios, rom, .none);
+fn boot(rom: []const u8, save_memory: zba.Machine.SaveMemoryKind) !zba.Machine {
+    var machine = zba.Machine.powerOn(emibios, rom, save_memory);
     try runTo(&machine, game_entry, cycle_deadline);
     return machine;
 }
@@ -20,19 +20,19 @@ fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var machine = try boot(rom);
+    var machine = try boot(rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
-    var machine = try boot(rom);
+    var machine = try boot(rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
-    var machine = try boot(rom);
+    var machine = try boot(rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return counters(&machine, counters_address);
 }
@@ -51,6 +51,16 @@ test "jsmolka thumb" {
 
 test "jsmolka memory" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("jsmolka/memory.gba"), 0x0800_0350, 12));
+}
+
+test "jsmolka save sram" {
+    var machine = try boot(@embedFile("jsmolka/sram.gba"), .static_ram);
+    try runTo(&machine, 0x0800_02F8, cycle_deadline);
+    try std.testing.expectEqual(0, machine.cpu.registers.read(12));
+}
+
+test "jsmolka save none" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("jsmolka/none.gba"), 0x0800_0130, 12));
 }
 
 test "alyosha arm" {
@@ -456,7 +466,7 @@ fn runPast(machine: *zba.Machine, address: u32) !void {
 }
 
 fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
-    var machine = try boot(status_irq_dma);
+    var machine = try boot(status_irq_dma, .none);
     for (0..entry) |_| try press(&machine, .{ .down = true });
     try press(&machine, .{ .a = true });
     try runTo(&machine, finish_address, status_irq_dma_cycle_deadline);
@@ -488,7 +498,7 @@ fn runToLine(machine: *zba.Machine, line: u8) !void {
 }
 
 fn frameAtVerticalBlank(rom: []const u8, number: usize) ![160][240]zba.Machine.Colour {
-    var machine = try boot(rom);
+    var machine = try boot(rom, .none);
     for (0..number) |_| {
         try runToLine(&machine, 0);
         try runToLine(&machine, 160);

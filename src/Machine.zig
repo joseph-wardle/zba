@@ -12,6 +12,7 @@ board: Board,
 pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
+pub const SaveMemoryKind = SaveMemory.Kind;
 
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_memory: SaveMemory.Kind) Machine {
     var board: Board = .powerOn(bios, rom, save_memory);
