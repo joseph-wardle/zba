@@ -12,10 +12,10 @@ board: Board,
 pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
-pub const SaveMemoryKind = SaveMemory.Kind;
+pub const SaveChip = SaveMemory.Kind;
 
-pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_memory: SaveMemory.Kind) Machine {
-    var board: Board = .powerOn(bios, rom, save_memory);
+pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveChip) Machine {
+    var board: Board = .powerOn(bios, rom, save_chip);
     const cpu: Cpu = .powerOn(&board);
     return .{ .cpu = cpu, .board = board };
 }
@@ -81,11 +81,11 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
 }
 
-test "power-on fits the save chip it is told the cartridge has" {
+test "power-on gives the board the save chip it is told the cartridge has" {
     const bios = biosRunning(&.{});
     const machine: Machine = .powerOn(&bios, &.{}, .static_ram);
 
-    try std.testing.expect(machine.board.save_memory.chip == .static_ram);
+    try expectEqual(.static_ram, std.meta.activeTag(machine.board.save_memory.chip));
 }
 
 test "the instruction writing the halt register runs last, and each halted step takes one cycle" {

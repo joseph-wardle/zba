@@ -5,8 +5,8 @@ const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const game_entry = 0x0800_0000;
 const cycle_deadline = 110_000_000;
 
-fn boot(rom: []const u8, save_memory: zba.Machine.SaveMemoryKind) !zba.Machine {
-    var machine = zba.Machine.powerOn(emibios, rom, save_memory);
+fn boot(rom: []const u8, save_chip: zba.Machine.SaveChip) !zba.Machine {
+    var machine = zba.Machine.powerOn(emibios, rom, save_chip);
     try runTo(&machine, game_entry, cycle_deadline);
     return machine;
 }

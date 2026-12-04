@@ -31,14 +31,14 @@ on_chip_ram: [32 * 1024]u8,
 
 pub const bios_size = 16 * 1024;
 
-pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_memory: SaveMemory.Kind) Board {
+pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemory.Kind) Board {
     return .{
         .cycles = 0,
         .bios = bios,
         .executing_bios = false,
         .bios_latch = 0,
         .rom = rom,
-        .save_memory = .powerOn(save_memory),
+        .save_memory = .powerOn(save_chip),
         .cartridge_bus = .powerOn(),
         .bus_latch = 0,
         .on_chip_ram_latch = 0,
@@ -64,13 +64,14 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
     return board.readAs(.data, Data, address, access);
 }
 
-// GBATEK, "GBA Unpredictable Things", reading or writing 8-bit save memory with a wider access.
+// GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
 fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
     board.timeAccess(kind, Data, address, access);
     if (Region.of(address) == .save_memory) return @truncate(onEveryLane(u8, board.completeRead(u8, address)));
     return board.completeRead(Data, alignedFor(Data, address));
 }
 
+// GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
     if (Region.of(address) == .save_memory) return board.completeWrite(u8, address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
@@ -779,7 +780,7 @@ test "a wide write to save memory stores one byte, the one its address selects, 
     try expectEqual(.{ 0xFF, 0xDD, 0xFF }, .{ bytes[0x63], bytes[0x64], bytes[0x65] });
 }
 
-test "a save memory access leaves its byte on every lane of the bus" {
+test "a CPU access to save memory leaves its byte on every lane of the bus" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
 
     board.write(u32, 0x0E00_0001, .nonsequential, 0x4433_2211);
@@ -797,6 +798,7 @@ test "a cartridge with no save chip reads 0xFF at every width" {
     board.write(u32, 0x0E00_0000, .nonsequential, 0);
 
     try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0000, .nonsequential));
+    try expectEqual(0xFFFF, board.read(u16, 0x0E00_0002, .nonsequential));
     try expectEqual(0xFF, board.read(u8, 0x0F00_0001, .nonsequential));
 }
 
@@ -1449,7 +1451,7 @@ test "each DMA channel moves its count of units from its source to its destinati
     }
 }
 
-test "a transfer reads save memory as a byte on every lane and writes its low byte there" {
+test "a transfer reads save memory as a byte on every lane of its unit and stores its unit's low byte there" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
     board.write(u8, 0x0E00_0020, .nonsequential, 0x11);
     board.write(u8, 0x0E00_0022, .nonsequential, 0x22);
