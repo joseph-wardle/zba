@@ -74,7 +74,11 @@ fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: 
 // GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
-    if (Region.of(address) == .save_memory) return board.completeWrite(u8, address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
+    if (Region.of(address) == .save_memory) {
+        board.save_memory.write(address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
+        board.bus_latch = onEveryLane(Data, value);
+        return;
+    }
     board.completeWrite(Data, alignedFor(Data, address), value);
 }
 
@@ -780,11 +784,11 @@ test "a wide write to save memory stores one byte, the one its address selects, 
     try expectEqual(.{ 0xFF, 0xDD, 0xFF }, .{ bytes[0x63], bytes[0x64], bytes[0x65] });
 }
 
-test "a CPU access to save memory leaves its byte on every lane of the bus" {
+test "a wide write to save memory leaves its whole value on the bus, and a read its byte on every lane" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
 
     board.write(u32, 0x0E00_0001, .nonsequential, 0x4433_2211);
-    try expectEqual(0x2222_2222, openBus(&board));
+    try expectEqual(0x4433_2211, openBus(&board));
 
     board.write(u32, 0x0300_0000, .nonsequential, 0);
     _ = board.read(u8, 0x0E00_0001, .nonsequential);
