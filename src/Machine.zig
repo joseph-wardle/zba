@@ -81,6 +81,13 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
 }
 
+test "power-on fits the save chip it is told the cartridge has" {
+    const bios = biosRunning(&.{});
+    const machine: Machine = .powerOn(&bios, &.{}, .static_ram);
+
+    try std.testing.expect(machine.board.save_memory.chip == .static_ram);
+}
+
 test "the instruction writing the halt register runs last, and each halted step takes one cycle" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
     var machine: Machine = .powerOn(&bios, &.{}, .none);
