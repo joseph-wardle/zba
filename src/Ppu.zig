@@ -210,8 +210,8 @@ pub fn usedPalette(ppu: *const Ppu) bool {
     return ppu.used.palette;
 }
 
-pub fn usedVideoRam(ppu: *const Ppu, aligned: u32) bool {
-    const index = ppu.videoRamIndex(aligned) orelse return false;
+pub fn usedVideoRam(ppu: *const Ppu, address: u32) bool {
+    const index = ppu.videoRamIndex(address) orelse return false;
     return ppu.used.background_video_ram and index < ppu.objectTilesStart();
 }
 

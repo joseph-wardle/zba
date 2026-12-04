@@ -990,5 +990,8 @@ test "the last write's interrupt is held off while its access waits" {
     _ = dma.beginCycle();
     dma.accessTakes(1);
 
-    try expectEqual(.{ 0, 0b0010 }, .{ dma.tick(null, true), dma.tick(null, false) });
+    const while_waiting = dma.tick(null, true);
+    const once_made = dma.tick(null, false);
+
+    try expectEqual(.{ 0, 0b0010 }, .{ while_waiting, once_made });
 }

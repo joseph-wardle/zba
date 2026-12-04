@@ -470,7 +470,7 @@ fn chooseMenuEntry(machine: *zba.Machine, entry: usize, key_poll_address: u32) !
     try press(machine, .{ .a = true }, key_poll_address);
 }
 
-fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
+fn statusIrqDmaCounters(entry: usize, finish_address: u32) ![2]u32 {
     var machine = try boot(status_irq_dma, .none);
     try chooseMenuEntry(&machine, entry, status_irq_dma_key_poll_address);
     try runTo(&machine, finish_address, menu_cycle_deadline);
@@ -478,26 +478,26 @@ fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
 }
 
 test "nba ppu status-irq-dma, DISPSTAT" {
-    try std.testing.expectEqual(.{ 5, 5 }, try menuEntryCounters(0, 0x0800_05E4));
+    try std.testing.expectEqual(.{ 5, 5 }, try statusIrqDmaCounters(0, 0x0800_05E4));
 }
 
 test "nba ppu status-irq-dma, VCOUNT" {
-    try std.testing.expectEqual(.{ 1, 1 }, try menuEntryCounters(1, 0x0800_06B0));
+    try std.testing.expectEqual(.{ 1, 1 }, try statusIrqDmaCounters(1, 0x0800_06B0));
 }
 
 test "nba ppu status-irq-dma, IRQ (IF)" {
-    try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(2, 0x0800_07BC));
+    try std.testing.expectEqual(.{ 3, 3 }, try statusIrqDmaCounters(2, 0x0800_07BC));
 }
 
 test "nba ppu status-irq-dma, DMA" {
-    try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(3, 0x0800_08D4));
+    try std.testing.expectEqual(.{ 3, 3 }, try statusIrqDmaCounters(3, 0x0800_08D4));
 }
 
 const ram_access_timing = @embedFile("nba/ram-access-timing.gba");
 const ram_access_timing_key_poll_address = 0x0800_1876;
 const ram_access_timing_cycles = 1231;
 
-// NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM saves one byte for each cycle of a line, 1 where its access waited.
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM delays its access by each of 1 to 1,231 cycles and saves a byte for each, 1 where it waited.
 fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
     var machine = try boot(ram_access_timing, .static_ram);
     for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
@@ -511,20 +511,24 @@ fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles
     return waits;
 }
 
+const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(173, 243);
+const waiting_at_each_palette_read = waitingEveryFourthCycle(185, 240);
+const never_waiting: [ram_access_timing_cycles]u8 = @splat(0);
+
 test "nba ppu ram-access-timing, Mode 3" {
-    try std.testing.expectEqual(waitingEveryFourthCycle(173, 243), try accessWaits(&.{2}));
+    try std.testing.expectEqual(waiting_at_each_bitmap_fetch, try accessWaits(&.{2}));
 }
 
 test "nba ppu ram-access-timing, Mode 5" {
-    try std.testing.expectEqual(waitingEveryFourthCycle(173, 243), try accessWaits(&.{4}));
+    try std.testing.expectEqual(waiting_at_each_bitmap_fetch, try accessWaits(&.{4}));
 }
 
 test "nba ppu ram-access-timing, PRAM (OFF)" {
-    try std.testing.expectEqual(waitingEveryFourthCycle(185, 240), try accessWaits(&.{ 5, 0 }));
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 0 }));
 }
 
 test "nba ppu ram-access-timing, PRAM Mode 3" {
-    try std.testing.expectEqual(waitingEveryFourthCycle(0, 0), try accessWaits(&.{ 5, 9 }));
+    try std.testing.expectEqual(never_waiting, try accessWaits(&.{ 5, 9 }));
 }
 
 fn runToLine(machine: *zba.Machine, line: u8) !void {

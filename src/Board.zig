@@ -120,7 +120,10 @@ fn transferCycle(board: *Board) void {
         });
     }
     board.tick();
-    if (board.transferWaits()) return;
+    if (board.transferWaits()) {
+        board.cartridge_bus.keepDataBurst(1);
+        return;
+    }
     switch (board.dma.endCycle()) {
         .nothing => {},
         .load => |unit| board.dma.keep(switch (unit.width) {
@@ -187,7 +190,10 @@ fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, addre
     const cycles = board.beginAccess(kind, Data, address, access);
     for (0..cycles) |_| {
         board.tick();
-        while (board.displayUsedMemoryAt(address)) board.tick();
+        while (board.displayUsedMemoryAt(address)) {
+            board.cartridge_bus.keepDataBurst(1);
+            board.tick();
+        }
     }
 }
 
@@ -1781,8 +1787,8 @@ const object_tiles_address = 0x0601_4000;
 const forced_blank = 0x0080;
 const mode_0 = 0x0000;
 const mode_3_with_background_2 = 0x0403;
-const palette_read_cycle = 46;
-const bitmap_fetch_cycle = 34;
+const first_palette_read_cycle = 46;
+const first_bitmap_fetch_cycle = 34;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
@@ -1920,11 +1926,11 @@ fn displayingAtCycle(display_control: u16, cycle: u64) Board {
 }
 
 test "a palette read, write or opcode fetch repeats a cycle in which the display reads the palette" {
-    var early = displayingAtCycle(mode_0, palette_read_cycle - 1);
-    var reading = displayingAtCycle(mode_0, palette_read_cycle);
-    var writing = displayingAtCycle(mode_0, palette_read_cycle);
-    var fetching = displayingAtCycle(mode_0, palette_read_cycle);
-    var late = displayingAtCycle(mode_0, palette_read_cycle + 1);
+    var early = displayingAtCycle(mode_0, first_palette_read_cycle - 1);
+    var reading = displayingAtCycle(mode_0, first_palette_read_cycle);
+    var writing = displayingAtCycle(mode_0, first_palette_read_cycle);
+    var fetching = displayingAtCycle(mode_0, first_palette_read_cycle);
+    var late = displayingAtCycle(mode_0, first_palette_read_cycle + 1);
 
     try expectEqual(.{ 1, 2, 1 }, .{
         cyclesOf(&early, u16, palette_address, .nonsequential),
@@ -1933,13 +1939,13 @@ test "a palette read, write or opcode fetch repeats a cycle in which the display
     });
     writing.write(u8, palette_address, .nonsequential, 0);
     _ = fetching.fetch(u16, palette_address, .nonsequential);
-    try expectEqual(.{ palette_read_cycle + 2, palette_read_cycle + 2 }, .{ writing.cycles, fetching.cycles });
+    try expectEqual(.{ first_palette_read_cycle + 2, first_palette_read_cycle + 2 }, .{ writing.cycles, fetching.cycles });
 }
 
 test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, unless it is to the object tiles" {
-    var background = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
-    var objects = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
-    var late = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle + 1);
+    var background = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
+    var objects = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
+    var late = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle + 1);
 
     try expectEqual(.{ 2, 1, 1 }, .{
         cyclesOf(&background, u16, video_ram_address, .nonsequential),
@@ -1949,9 +1955,9 @@ test "a video RAM access repeats a cycle in which the display fetches a bitmap p
 }
 
 test "either cycle of a 32-bit access to video memory repeats, the second as well as the first" {
-    var first = displayingAtCycle(mode_0, palette_read_cycle);
-    var second = displayingAtCycle(mode_0, palette_read_cycle - 1);
-    var neither = displayingAtCycle(mode_0, palette_read_cycle + 1);
+    var first = displayingAtCycle(mode_0, first_palette_read_cycle);
+    var second = displayingAtCycle(mode_0, first_palette_read_cycle - 1);
+    var neither = displayingAtCycle(mode_0, first_palette_read_cycle + 1);
 
     try expectEqual(.{ 3, 3, 2 }, .{
         cyclesOf(&first, u32, palette_address, .nonsequential),
@@ -1961,104 +1967,135 @@ test "either cycle of a 32-bit access to video memory repeats, the second as wel
 }
 
 test "an access waits only for the memory it addresses, and never for the object attributes" {
-    var palette_in_use = displayingAtCycle(mode_0, palette_read_cycle);
-    var video_ram_in_use = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
-    var attributes_at_fetch = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
-    var attributes_at_palette_read = displayingAtCycle(mode_0, palette_read_cycle);
+    var video_ram_at_palette_read = displayingAtCycle(mode_0, first_palette_read_cycle);
+    var palette_at_fetch = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
+    var attributes_at_fetch = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
+    var attributes_at_palette_read = displayingAtCycle(mode_0, first_palette_read_cycle);
 
     try expectEqual(.{ 1, 1, 1, 1 }, .{
-        cyclesOf(&palette_in_use, u16, video_ram_address, .nonsequential),
-        cyclesOf(&video_ram_in_use, u16, palette_address, .nonsequential),
+        cyclesOf(&video_ram_at_palette_read, u16, video_ram_address, .nonsequential),
+        cyclesOf(&palette_at_fetch, u16, palette_address, .nonsequential),
         cyclesOf(&attributes_at_fetch, u16, object_attributes_address, .nonsequential),
         cyclesOf(&attributes_at_palette_read, u16, object_attributes_address, .nonsequential),
     });
 }
 
-test "no access waits under forced blank, in horizontal blank or in vertical blank" {
-    var blanked = displayingAtCycle(forced_blank, palette_read_cycle);
-    var horizontal_blank = displayingAtCycle(mode_0, palette_read_cycle + 4 * 240);
-    var vertical_blank = displayingAtCycle(mode_0, 160 * 1232 + palette_read_cycle);
+test "no palette access waits under forced blank, after a line's last pixel or in vertical blank" {
+    var blanked = displayingAtCycle(forced_blank, first_palette_read_cycle);
+    var after_last_pixel = displayingAtCycle(mode_0, first_palette_read_cycle + 4 * 240);
+    var vertical_blank = displayingAtCycle(mode_0, 160 * 1232 + first_palette_read_cycle);
 
     try expectEqual(.{ 1, 1, 1 }, .{
         cyclesOf(&blanked, u16, palette_address, .nonsequential),
-        cyclesOf(&horizontal_blank, u16, palette_address, .nonsequential),
+        cyclesOf(&after_last_pixel, u16, palette_address, .nonsequential),
         cyclesOf(&vertical_blank, u16, palette_address, .nonsequential),
     });
 }
 
-const transfer_read_after_start = 3 + 2 + 1;
-const transfer_write_after_start = transfer_read_after_start + 1;
+// NBA hw-test, bus/128kb-boundary.
+test "a data burst lasts through an access that waits for the display" {
+    const rom_read_cycles = 5;
+    var board = displayingAtCycle(mode_0, first_palette_read_cycle - rom_read_cycles);
 
-fn cyclesWaitingOutOneUnit(start: u64, source: u32, destination: u32, control: u16) u64 {
-    var board = displayingAtCycle(mode_3_with_background_2, start);
-    startTransfer(&board, 0, source, destination, 1, control);
+    _ = board.read(u16, 0x0800_0000, .nonsequential);
+    board.write(u16, palette_address, .nonsequential, 0);
+
+    try expectEqual(first_palette_read_cycle + 2, board.cycles);
+    try expectEqual(3, cyclesOf(&board, u16, 0x0800_0002, .sequential));
+}
+
+const registers_written_by_start_transfer = 3;
+const start_delay = 2;
+const idle_cycle = 1;
+const transfer_read_after_start = registers_written_by_start_transfer + start_delay + idle_cycle;
+const transfer_write_after_start = transfer_read_after_start + 1;
+const cpu_read = 1;
+const behind_one_halfword = idle_cycle + (1 + 1) + idle_cycle + cpu_read;
+const behind_one_word_to_video_ram = idle_cycle + (1 + 2) + idle_cycle + cpu_read;
+
+fn cyclesOfAReadBehindATransfer(board: *Board, source: u32, destination: u32, count: u16, control: u16) u64 {
+    startTransfer(board, 3, source, destination, count, control);
     board.internal();
     board.internal();
-    return cyclesOf(&board, u8, 0x0300_0000, .nonsequential);
+    return cyclesOf(board, u8, 0x0300_0000, .nonsequential);
 }
 
 test "a transfer's write to video RAM repeats a cycle in which the display fetches a bitmap pixel, then stores its unit" {
-    var board = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle - transfer_write_after_start);
-    board.store(u16, 0x0300_0000, 0x1234);
+    const write_at_fetch = first_bitmap_fetch_cycle - transfer_write_after_start;
+    var waiting = displayingAtCycle(mode_3_with_background_2, write_at_fetch);
+    var late = displayingAtCycle(mode_3_with_background_2, write_at_fetch + 1);
+    waiting.store(u16, 0x0300_0000, 0x1234);
 
-    startTransfer(&board, 0, 0x0300_0000, video_ram_address, 1, 0);
-    board.internal();
-    board.internal();
-
-    try expectEqual(1 + (1 + 2) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
-    try expectEqual(0x1234, board.load(u16, video_ram_address));
-    try expectEqual(1 + (1 + 1) + 1 + 1, cyclesWaitingOutOneUnit(bitmap_fetch_cycle - transfer_write_after_start + 1, 0x0300_0000, video_ram_address, 0));
+    try expectEqual(.{ behind_one_halfword + 1, behind_one_halfword }, .{
+        cyclesOfAReadBehindATransfer(&waiting, 0x0300_0000, video_ram_address, 1, 0),
+        cyclesOfAReadBehindATransfer(&late, 0x0300_0000, video_ram_address, 1, 0),
+    });
+    try expectEqual(0x1234, waiting.load(u16, video_ram_address));
 }
 
 test "a transfer's write to the palette repeats a cycle in which the display reads the palette" {
-    var waiting = displayingAtCycle(mode_0, palette_read_cycle - transfer_write_after_start);
-    var late = displayingAtCycle(mode_0, palette_read_cycle - transfer_write_after_start + 1);
+    const write_at_palette_read = first_palette_read_cycle - transfer_write_after_start;
+    var waiting = displayingAtCycle(mode_0, write_at_palette_read);
+    var late = displayingAtCycle(mode_0, write_at_palette_read + 1);
 
-    for ([_]*Board{ &waiting, &late }) |board| {
-        startTransfer(board, 0, 0x0300_0000, palette_address, 1, 0);
-        board.internal();
-        board.internal();
-    }
-
-    try expectEqual(.{ 1 + (1 + 2) + 1 + 1, 1 + (1 + 1) + 1 + 1 }, .{
-        cyclesOf(&waiting, u8, 0x0300_0000, .nonsequential),
-        cyclesOf(&late, u8, 0x0300_0000, .nonsequential),
+    try expectEqual(.{ behind_one_halfword + 1, behind_one_halfword }, .{
+        cyclesOfAReadBehindATransfer(&waiting, 0x0300_0000, palette_address, 1, 0),
+        cyclesOfAReadBehindATransfer(&late, 0x0300_0000, palette_address, 1, 0),
     });
 }
 
 test "a transfer's read from video RAM repeats a cycle in which the display fetches a bitmap pixel" {
-    const reading_at_fetch = bitmap_fetch_cycle - transfer_read_after_start;
+    const read_at_fetch = first_bitmap_fetch_cycle - transfer_read_after_start;
+    var waiting = displayingAtCycle(mode_3_with_background_2, read_at_fetch);
+    var late = displayingAtCycle(mode_3_with_background_2, read_at_fetch + 1);
 
-    try expectEqual(.{ 1 + (2 + 1) + 1 + 1, 1 + (1 + 1) + 1 + 1 }, .{
-        cyclesWaitingOutOneUnit(reading_at_fetch, video_ram_address, 0x0300_0100, 0),
-        cyclesWaitingOutOneUnit(reading_at_fetch + 1, video_ram_address, 0x0300_0100, 0),
+    try expectEqual(.{ behind_one_halfword + 1, behind_one_halfword }, .{
+        cyclesOfAReadBehindATransfer(&waiting, video_ram_address, 0x0300_0100, 1, 0),
+        cyclesOfAReadBehindATransfer(&late, video_ram_address, 0x0300_0100, 1, 0),
     });
 }
 
 test "either cycle of a transfer's 32-bit write to video RAM repeats, the second as well as the first" {
-    const first_at_fetch = bitmap_fetch_cycle - transfer_write_after_start;
+    const first_at_fetch = first_bitmap_fetch_cycle - transfer_write_after_start;
+    const second_at_fetch = first_at_fetch - 1;
+    var first = displayingAtCycle(mode_3_with_background_2, first_at_fetch);
+    var second = displayingAtCycle(mode_3_with_background_2, second_at_fetch);
+    var neither = displayingAtCycle(mode_3_with_background_2, first_at_fetch + 1);
 
-    try expectEqual(.{ 1 + (1 + 3) + 1 + 1, 1 + (1 + 3) + 1 + 1, 1 + (1 + 2) + 1 + 1 }, .{
-        cyclesWaitingOutOneUnit(first_at_fetch, 0x0300_0000, video_ram_address, dma_words),
-        cyclesWaitingOutOneUnit(first_at_fetch - 1, 0x0300_0000, video_ram_address, dma_words),
-        cyclesWaitingOutOneUnit(first_at_fetch + 1, 0x0300_0000, video_ram_address, dma_words),
+    try expectEqual(.{ behind_one_word_to_video_ram + 1, behind_one_word_to_video_ram + 1, behind_one_word_to_video_ram }, .{
+        cyclesOfAReadBehindATransfer(&first, 0x0300_0000, video_ram_address, 1, dma_words),
+        cyclesOfAReadBehindATransfer(&second, 0x0300_0000, video_ram_address, 1, dma_words),
+        cyclesOfAReadBehindATransfer(&neither, 0x0300_0000, video_ram_address, 1, dma_words),
     });
 }
 
-fn stepsUntilATransferToVideoRamWakes(start: u64) !usize {
-    var board = displayingAtCycle(mode_3_with_background_2, start);
+// NBA hw-test, bus/128kb-boundary.
+test "a data burst lasts through a transfer's access that waits for the display" {
+    const rom_read_cycles = 5;
+    const write_at_fetch = first_bitmap_fetch_cycle - transfer_read_after_start - rom_read_cycles;
+    var waiting = displayingAtCycle(mode_3_with_background_2, write_at_fetch);
+    var never_waiting = displayingAtCycle(forced_blank, write_at_fetch);
+
+    const unwaited = cyclesOfAReadBehindATransfer(&never_waiting, 0x0800_0000, video_ram_address, 2, 0);
+    try expectEqual(unwaited + 1, cyclesOfAReadBehindATransfer(&waiting, 0x0800_0000, video_ram_address, 2, 0));
+}
+
+fn stepsUntilATransferToVideoRamWakes(transfer_start: u64) !usize {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u16, display_control_address, .nonsequential, mode_3_with_background_2);
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     board.write(u16, interrupt_enable_address, .nonsequential, dma_0_interrupt);
+    while (board.cycles < transfer_start) board.internal();
     startTransfer(&board, 0, 0x0300_0000, video_ram_address, 1, dma_interrupt);
     board.write(u8, halt_address, .nonsequential, 0x00);
     return stepsUntilResumed(&board);
 }
 
 test "a transfer whose last write waits raises its interrupt a cycle later" {
-    const halted_write_at_fetch = bitmap_fetch_cycle - transfer_write_after_start - 2;
+    const write_at_fetch = first_bitmap_fetch_cycle - transfer_write_after_start;
 
     try expectEqual(.{ 7, 6 }, .{
-        try stepsUntilATransferToVideoRamWakes(halted_write_at_fetch),
-        try stepsUntilATransferToVideoRamWakes(halted_write_at_fetch + 1),
+        try stepsUntilATransferToVideoRamWakes(write_at_fetch),
+        try stepsUntilATransferToVideoRamWakes(write_at_fetch + 1),
     });
 }
