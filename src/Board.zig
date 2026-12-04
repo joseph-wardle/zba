@@ -6,6 +6,7 @@ const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
 const Ppu = @import("Ppu.zig");
 const Keypad = @import("Keypad.zig");
+const SaveMemory = @import("SaveMemory.zig");
 const Board = @This();
 
 cycles: u64,
@@ -13,6 +14,7 @@ bios: *const [bios_size]u8,
 executing_bios: bool,
 bios_latch: u32,
 rom: []const u8,
+save_memory: SaveMemory,
 cartridge_bus: CartridgeBus,
 bus_latch: u32,
 on_chip_ram_latch: u32,
@@ -29,13 +31,14 @@ on_chip_ram: [32 * 1024]u8,
 
 pub const bios_size = 16 * 1024;
 
-pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Board {
+pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_memory: SaveMemory.Kind) Board {
     return .{
         .cycles = 0,
         .bios = bios,
         .executing_bios = false,
         .bios_latch = 0,
         .rom = rom,
+        .save_memory = .powerOn(save_memory),
         .cartridge_bus = .powerOn(),
         .bus_latch = 0,
         .on_chip_ram_latch = 0,
@@ -61,13 +64,16 @@ pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access
     return board.readAs(.data, Data, address, access);
 }
 
+// GBATEK, "GBA Unpredictable Things", reading or writing 8-bit save memory with a wider access.
 fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: u32, access: Cpu.Access) Data {
     board.timeAccess(kind, Data, address, access);
+    if (Region.of(address) == .save_memory) return @truncate(onEveryLane(u8, board.completeRead(u8, address)));
     return board.completeRead(Data, alignedFor(Data, address));
 }
 
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
+    if (Region.of(address) == .save_memory) return board.completeWrite(u8, address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
     board.completeWrite(Data, alignedFor(Data, address), value);
 }
 
@@ -218,7 +224,8 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
         .palette_ram => board.ppu.readPalette(Data, aligned),
         .video_ram => board.ppu.readVideoRam(Data, aligned),
         .object_attributes => board.ppu.readObjectAttributes(Data, aligned),
-        .save_memory, .unused => @truncate(board.bus_latch >> laneShift(aligned)),
+        .save_memory => @truncate(onEveryLane(u8, board.save_memory.read(aligned))),
+        .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
 
@@ -250,7 +257,8 @@ fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Da
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
         .object_attributes => board.load(u32, alignedFor(u32, aligned)),
         .bios => board.biosOutput(aligned),
-        .save_memory, .unused => board.bus_latch,
+        .save_memory => onEveryLane(u8, board.save_memory.read(aligned)),
+        .unused => board.bus_latch,
     };
 }
 
@@ -286,7 +294,8 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
         .palette_ram => board.ppu.writePalette(Data, aligned, value),
         .video_ram => board.ppu.writeVideoRam(Data, aligned, value),
         .object_attributes => board.ppu.writeObjectAttributes(Data, aligned, value),
-        .bios, .rom, .save_memory, .unused => {},
+        .save_memory => board.save_memory.write(aligned, @truncate(value)),
+        .bios, .rom, .unused => {},
     }
 }
 
@@ -447,7 +456,7 @@ fn openBus(board: *Board) u32 {
 }
 
 test "power-on leaves both work RAMs zeroed and no cycles counted" {
-    const board: Board = .powerOn(&zeroed_bios, &.{});
+    const board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     try expectEqual(0, board.cycles);
     try std.testing.expect(std.mem.allEqual(u8, &board.on_board_ram, 0));
@@ -455,7 +464,7 @@ test "power-on leaves both work RAMs zeroed and no cycles counted" {
 }
 
 test "an internal cycle takes one cycle" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.internal();
 
@@ -464,7 +473,7 @@ test "an internal cycle takes one cycle" {
 
 // GBATEK, "GBA Memory Map": on-board RAM, palette RAM and video RAM have a 16-bit bus.
 test "each region outside the Game Pak takes its own time to read or write at each width" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     for ([_]struct { address: u32, byte: u64, halfword: u64, word: u64 }{
         .{ .address = 0x0000_0000, .byte = 1, .halfword = 1, .word = 1 },
@@ -493,7 +502,7 @@ test "each region outside the Game Pak takes its own time to read or write at ea
 }
 
 test "work RAM holds data little-endian" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, 0x0200_0010, .nonsequential, 0x4433_2211);
     board.write(u32, 0x0300_0010, .nonsequential, 0x8877_6655);
@@ -505,7 +514,7 @@ test "work RAM holds data little-endian" {
 }
 
 test "a narrow write leaves the neighbouring bytes alone" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u32, 0x0200_0000, .nonsequential, 0xFFFF_FFFF);
     board.write(u32, 0x0300_0000, .nonsequential, 0xFFFF_FFFF);
 
@@ -517,7 +526,7 @@ test "a narrow write leaves the neighbouring bytes alone" {
 }
 
 test "on-board RAM repeats every 256 KB through its whole region" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, 0x0200_0000, .nonsequential, 0x1234_5678);
     board.write(u32, 0x02FF_FFFC, .nonsequential, 0x9ABC_DEF0);
@@ -527,7 +536,7 @@ test "on-board RAM repeats every 256 KB through its whole region" {
 }
 
 test "on-chip RAM repeats every 32 KB through its whole region" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, 0x0300_0000, .nonsequential, 0x1234_5678);
     board.write(u32, 0x03FF_FFFC, .nonsequential, 0x9ABC_DEF0);
@@ -537,7 +546,7 @@ test "on-chip RAM repeats every 32 KB through its whole region" {
 }
 
 test "a 32-bit access ignores the low two address bits" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, 0x0200_0007, .nonsequential, 0x1234_5678);
     board.write(u32, 0x0300_0007, .nonsequential, 0x9ABC_DEF0);
@@ -548,7 +557,7 @@ test "a 32-bit access ignores the low two address bits" {
 }
 
 test "a 16-bit access ignores the low address bit" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u16, 0x0200_0003, .nonsequential, 0x1234);
     board.write(u16, 0x0300_0003, .nonsequential, 0x5678);
@@ -560,7 +569,7 @@ test "a 16-bit access ignores the low address bit" {
 test "the CPU runs a program in on-board RAM that stores to on-chip RAM" {
     const mov_r0_0x03000000: u32 = 0xE3A0_0403;
     const str_r0_at_r0: u32 = 0xE580_0000;
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u32, 0x0200_0000, mov_r0_0x03000000);
     board.store(u32, 0x0200_0004, str_r0_at_r0);
     var cpu: Cpu = .powerOn(&board);
@@ -578,7 +587,7 @@ test "the CPU runs a program in on-board RAM that stores to on-chip RAM" {
 }
 
 test "the ROM image appears in all three of its address ranges" {
-    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 });
+    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 }, .none);
 
     try expectEqual(0x4433_2211, board.read(u32, 0x0800_0000, .nonsequential));
     try expectEqual(0x8877, board.read(u16, 0x0A00_0006, .nonsequential));
@@ -586,7 +595,7 @@ test "the ROM image appears in all three of its address ranges" {
 }
 
 test "ROM beyond the image reads as its halfword address, and the image is not repeated" {
-    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44 });
+    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44 }, .none);
 
     try expectEqual(0x0002, board.read(u16, 0x0800_0004, .nonsequential));
     try expectEqual(0x0003_0002, board.read(u32, 0x0800_0004, .nonsequential));
@@ -599,7 +608,7 @@ test "ROM beyond the image reads as its halfword address, and the image is not r
 }
 
 test "an access that straddles the end of the ROM image takes each byte from its own side" {
-    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 });
+    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 }, .none);
 
     try expectEqual(0x0003_6655, board.read(u32, 0x0800_0004, .nonsequential));
 }
@@ -607,7 +616,7 @@ test "an access that straddles the end of the ROM image takes each byte from its
 // NBA hw-test, bus/128kb-boundary.
 test "a data burst lasts through an access outside the cartridge, of any length" {
     for ([_]u32{ 0x0000_0000, 0x0200_0000, 0x0300_0000, 0x0400_0000, 0x0500_0000, 0x1000_0000 }) |elsewhere| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         _ = board.read(u16, 0x0800_0000, .nonsequential);
         board.write(u32, elsewhere, .nonsequential, 0);
 
@@ -618,7 +627,7 @@ test "a data burst lasts through an access outside the cartridge, of any length"
 // NBA hw-test, dma/burst-into-tears.
 test "a sequential ROM read takes its data and bus value from where the burst has reached" {
     const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
 
     try expectEqual(0x1111, board.read(u16, 0x0800_0000, .nonsequential));
     try expectEqual(0x2222, board.read(u16, 0x0800_0000, .sequential));
@@ -632,7 +641,7 @@ test "the CPU runs a program in ROM, its fetch after an internal cycle timed as 
     const mov_r0_3: u32 = 0xE3A0_0003;
     const mul_r1_r0_r0: u32 = 0xE001_0090;
     const rom = imageHolding(12, &.{ mov_r0_3, mul_r1_r0_r0, mov_r0_3 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
     var cpu: Cpu = .powerOn(&board);
 
     const before_jump = board.cycles;
@@ -652,12 +661,12 @@ test "the CPU runs a program in ROM, its fetch after an internal cycle timed as 
 
 // GBATEK, "GBA Unpredictable Things".
 test "unmapped addresses read the byte lanes of the last value on the bus and drop writes" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     try expectEqual(0, openBus(&board));
 
     for ([_]u32{
         0x0000_4000, 0x00FF_FFFC, 0x0100_0000, 0x0400_0060, 0x0400_020C, 0x0400_0304, 0x0400_03FC, 0x0400_0604,
-        0x0400_0A04, 0x0401_0204, 0x04FF_0204, 0x0E00_0000, 0x0F00_0000, 0x1000_0000, 0xFFFF_FFFC,
+        0x0400_0A04, 0x0401_0204, 0x04FF_0204, 0x1000_0000, 0xFFFF_FFFC,
     }) |address| {
         board.write(u32, address, .nonsequential, 0x1234_5678);
         board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
@@ -670,7 +679,7 @@ test "unmapped addresses read the byte lanes of the last value on the bus and dr
 }
 
 test "a write puts its value on every byte lane of the bus" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u8, 0x0300_0001, .nonsequential, 0x11);
     try expectEqual(0x1111_1111, openBus(&board));
@@ -683,7 +692,7 @@ test "a write puts its value on every byte lane of the bus" {
 }
 
 test "a read on a 16-bit bus leaves the halfwords it moved on the bus, a lone one on both halves" {
-    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44 });
+    var board: Board = .powerOn(&zeroed_bios, &.{ 0x11, 0x22, 0x33, 0x44 }, .none);
     board.store(u32, 0x0200_0000, 0x8877_6655);
     board.store(u32, palette_address, 0x4433_2211);
     board.store(u32, video_ram_address, 0x8877_6655);
@@ -708,7 +717,7 @@ test "a read on a 16-bit bus leaves the halfwords it moved on the bus, a lone on
 
 // alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus.
 test "an on-chip RAM read leaves on-chip RAM's last value on the bus, the lanes it read replaced" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u32, 0x0300_0000, 0x4433_2211);
     board.store(u32, 0x0300_0004, 0x8877_6655);
 
@@ -725,7 +734,7 @@ test "an on-chip RAM read leaves on-chip RAM's last value on the bus, the lanes 
 }
 
 test "a write to on-chip RAM replaces what on-chip RAM last drove on every byte lane" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
 
     board.write(u8, 0x0300_0005, .nonsequential, 0x77);
@@ -736,7 +745,7 @@ test "a write to on-chip RAM replaces what on-chip RAM last drove on every byte 
 }
 
 test "a save memory access takes five cycles, or the time the wait-control register sets" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     _ = board.read(u8, 0x0E00_0000, .nonsequential);
     board.write(u8, 0x0F00_0000, .nonsequential, 0);
@@ -746,11 +755,56 @@ test "a save memory access takes five cycles, or the time the wait-control regis
     try expectEqual(9, cyclesOf(&board, u8, 0x0F00_0000, .nonsequential));
 }
 
+// jsmolka gba-tests, "save/sram".
+test "a wide read of save memory repeats the byte at the address as given" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+    board.write(u8, 0x0E00_0021, .nonsequential, 0x5A);
+
+    try expectEqual(0x5A5A, board.read(u16, 0x0E00_0021, .nonsequential));
+    try expectEqual(0x5A5A_5A5A, board.read(u32, 0x0E00_0021, .nonsequential));
+    try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0020, .nonsequential));
+}
+
+// jsmolka gba-tests, "save/sram".
+test "a wide write to save memory stores one byte, the one its address selects, at the address as given" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+
+    board.write(u16, 0x0E00_0021, .nonsequential, 0xAABB);
+    board.write(u32, 0x0E00_0042, .nonsequential, 0xAABB_CCDD);
+    board.write(u32, 0x0F00_0064, .nonsequential, 0xAABB_CCDD);
+
+    const bytes = &board.save_memory.chip.static_ram;
+    try expectEqual(.{ 0xFF, 0xAA, 0xFF }, .{ bytes[0x20], bytes[0x21], bytes[0x22] });
+    try expectEqual(.{ 0xFF, 0xBB, 0xFF }, .{ bytes[0x41], bytes[0x42], bytes[0x43] });
+    try expectEqual(.{ 0xFF, 0xDD, 0xFF }, .{ bytes[0x63], bytes[0x64], bytes[0x65] });
+}
+
+test "a save memory access leaves its byte on every lane of the bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+
+    board.write(u32, 0x0E00_0001, .nonsequential, 0x4433_2211);
+    try expectEqual(0x2222_2222, openBus(&board));
+
+    board.write(u32, 0x0300_0000, .nonsequential, 0);
+    _ = board.read(u8, 0x0E00_0001, .nonsequential);
+    try expectEqual(0x2222_2222, openBus(&board));
+}
+
+// jsmolka gba-tests, "save/none".
+test "a cartridge with no save chip reads 0xFF at every width" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+
+    board.write(u32, 0x0E00_0000, .nonsequential, 0);
+
+    try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0000, .nonsequential));
+    try expectEqual(0xFF, board.read(u8, 0x0F00_0001, .nonsequential));
+}
+
 test "the CPU loads its own prefetched opcode from an unused address" {
     const mov_r1_0x10000000: u32 = 0xE3A0_1201;
     const ldr_r0_at_r1: u32 = 0xE591_0000;
     const rom = imageHolding(16, &.{ mov_r1_0x10000000, ldr_r0_at_r1, 0x1111_1111, 0x2222_2222 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0800_0000);
 
@@ -762,7 +816,7 @@ test "the CPU loads its own prefetched opcode from an unused address" {
 
 test "an opcode fetch from the BIOS returns the image" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
 
     try expectEqual(0x8877_6655, board.fetch(u32, 0x0000_0004, .nonsequential));
     try expectEqual(0x4433, board.fetch(u16, 0x0000_0002, .nonsequential));
@@ -770,7 +824,7 @@ test "an opcode fetch from the BIOS returns the image" {
 
 test "an opcode fetch ignores the address bits below its width" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
 
     try expectEqual(0x8877_6655, board.fetch(u32, 0x0000_0007, .nonsequential));
     try expectEqual(0x4433, board.fetch(u16, 0x0000_0003, .nonsequential));
@@ -778,7 +832,7 @@ test "an opcode fetch ignores the address bits below its width" {
 
 test "a data read from the BIOS returns the image while the last opcode fetch was from the BIOS" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_3FFC, .nonsequential);
 
     try expectEqual(0x8877_6655, board.read(u32, 0x0000_0004, .nonsequential));
@@ -788,7 +842,7 @@ test "a data read from the BIOS returns the image while the last opcode fetch wa
 
 test "a BIOS data read after a fetch from elsewhere returns the last word the BIOS gave" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     try expectEqual(0, board.read(u32, 0x0000_0000, .nonsequential));
     _ = board.fetch(u32, 0x0000_0004, .nonsequential);
     _ = board.fetch(u32, 0x0200_0000, .nonsequential);
@@ -801,7 +855,7 @@ test "a BIOS data read after a fetch from elsewhere returns the last word the BI
 
 test "an opcode fetch from beyond the BIOS image closes the BIOS to data reads" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_0004, .nonsequential);
     _ = board.fetch(u32, 0x0000_4000, .nonsequential);
     board.write(u32, 0x1000_0000, .nonsequential, 0);
@@ -815,7 +869,7 @@ test "an opcode fetch from beyond the BIOS image closes the BIOS to data reads" 
 
 test "a data read the BIOS allows replaces the last word it gave" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     _ = board.read(u8, 0x0000_0005, .nonsequential);
     _ = board.fetch(u32, 0x0200_0000, .nonsequential);
@@ -825,7 +879,7 @@ test "a data read the BIOS allows replaces the last word it gave" {
 
 test "a read from the BIOS leaves its whole word on the bus, allowed or not" {
     const bios = imageHolding(bios_size, &.{ 0x4433_2211, 0x8877_6655 });
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
 
     _ = board.fetch(u16, 0x0000_0002, .nonsequential);
     try expectEqual(0x4433_2211, openBus(&board));
@@ -836,7 +890,7 @@ test "a read from the BIOS leaves its whole word on the bus, allowed or not" {
 
 test "a write to the BIOS changes nothing" {
     const bios = imageHolding(bios_size, &.{0x4433_2211});
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
 
     board.write(u32, 0x0000_0000, .nonsequential, 0xFFFF_FFFF);
@@ -853,7 +907,7 @@ test "the CPU starts in the BIOS, and a program it hands over to reads back the 
     const ldr_r0_at_r1: u32 = 0xE591_0000;
     const bios = imageHolding(bios_size, &.{ mov_r1_0x08000000, bx_r1, 0x1111_1111, 0x2222_2222 });
     const rom = imageHolding(8, &.{ mov_r1_0, ldr_r0_at_r1 });
-    var board: Board = .powerOn(&bios, &rom);
+    var board: Board = .powerOn(&bios, &rom, .none);
     var cpu: Cpu = .powerOn(&board);
 
     for (0..4) |_| cpu.step(&board);
@@ -862,7 +916,7 @@ test "the CPU starts in the BIOS, and a program it hands over to reads back the 
 }
 
 test "an 8-bit register access reaches only its own byte" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x1234);
 
     board.write(u8, wait_control_address, .nonsequential, 0x56);
@@ -874,7 +928,7 @@ test "an 8-bit register access reaches only its own byte" {
 }
 
 test "a 32-bit register access is two 16-bit register accesses" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, wait_control_address, .nonsequential, 0xFFFF_1234);
     try expectEqual(0x1234, board.read(u16, wait_control_address, .nonsequential));
@@ -883,7 +937,7 @@ test "a 32-bit register access is two 16-bit register accesses" {
 }
 
 test "the unused half beside the wait-control register reads as zero and drops writes" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u16, wait_control_address + 2, .nonsequential, 0xFFFF);
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
@@ -893,7 +947,7 @@ test "the unused half beside the wait-control register reads as zero and drops w
 }
 
 test "a register read replaces only the byte lanes it reads on the bus" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x1234);
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
 
@@ -909,7 +963,7 @@ test "the CPU speeds up its own ROM fetches by writing the wait-control register
     const add_r0_r0_0x204: u32 = 0xE280_0F81;
     const strh_r1_at_r0: u32 = 0xE1C0_10B0;
     const rom = imageHolding(24, &.{ mov_r0_0x04000000, mov_r1_0x18, add_r0_r0_0x204, strh_r1_at_r0, mov_r1_0x18, mov_r1_0x18 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0800_0000);
     for (0..3) |_| cpu.step(&board);
@@ -927,7 +981,7 @@ const timer_0_address = 0x0400_0100;
 const timer_enabled = 0x0080;
 
 test "each timer has a counter register that takes its reload and a control register beside it" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     for ([_]u32{ 0x0400_0100, 0x0400_0104, 0x0400_0108, 0x0400_010C }, [_]u16{ 0x1000, 0x2000, 0x3000, 0x4000 }, 0..) |address, reload, prescaler| {
         const control = timer_enabled | @as(u16, @intCast(prescaler));
@@ -941,7 +995,7 @@ test "each timer has a counter register that takes its reload and a control regi
 }
 
 test "a timer counts every cycle of an access, the waiting ones too" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, timer_0_address + 2, .nonsequential, timer_enabled);
     board.internal();
     try expectEqual(0, board.read(u16, timer_0_address, .nonsequential));
@@ -952,7 +1006,7 @@ test "a timer counts every cycle of an access, the waiting ones too" {
 }
 
 test "a prescaled timer counts on every 64th cycle since power-on" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, timer_0_address + 2, .nonsequential, timer_enabled | 1);
     for (1..63) |_| board.internal();
 
@@ -967,7 +1021,7 @@ const add_r1_r1_0x100: u32 = 0xE281_1C01;
 const ldrh_r0_at_r1: u32 = 0xE1D1_00B0;
 
 fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     for (program, 0..) |opcode, index| board.store(u32, @intCast(0x0300_0000 + 4 * index), opcode);
     var cpu: Cpu = .powerOn(&board);
     cpu.jump(&board, 0x0300_0000);
@@ -976,7 +1030,7 @@ fn cpuAfterRunningInOnChipRam(program: []const u32) Cpu {
 }
 
 test "with prefetch enabled, a fetch after idle cycles is served by the prefetcher in one cycle" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
     _ = board.fetch(u16, 0x0800_0000, .nonsequential);
@@ -989,7 +1043,7 @@ test "with prefetch enabled, a fetch after idle cycles is served by the prefetch
 }
 
 test "a data read at the address the prefetcher holds is not served by it" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
     _ = board.fetch(u16, 0x0800_0000, .nonsequential);
@@ -1000,7 +1054,7 @@ test "a data read at the address the prefetcher holds is not served by it" {
 }
 
 test "a write at the address the prefetcher holds is a data access, and leaves no prefetcher" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
     _ = board.fetch(u16, 0x0800_0000, .nonsequential);
@@ -1015,7 +1069,7 @@ test "a write at the address the prefetcher holds is a data access, and leaves n
 }
 
 test "the prefetcher sees the fetch address as given, so a 32-bit fetch with bit 1 set misses it" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
 
     _ = board.fetch(u32, 0x0800_0002, .nonsequential);
@@ -1046,7 +1100,7 @@ test "the CPU counts 0x4C timer cycles across a detour through Thumb code with p
         nop,                               nop,                           nop,                     ldr_r0_at_r3,
         nop,                               nop,                           timer_enabled_from_zero,
     });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
     board.write(u16, wait_control_address, .nonsequential, 0x4014);
     var cpu: Cpu = .powerOn(&board);
     cpu.registers.write(1, 0x0200_0000);
@@ -1085,7 +1139,7 @@ const timer_0_interrupt = 0x0008;
 const timer_overflowing_every_cycle_with_interrupt = 0x00C0_FFFF;
 
 test "the interrupt enable register reads back its fourteen documented bits" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u16, interrupt_enable_address, .nonsequential, 0xFFFF);
     try expectEqual(0x3FFF, board.read(u16, interrupt_enable_address, .nonsequential));
@@ -1094,7 +1148,7 @@ test "the interrupt enable register reads back its fourteen documented bits" {
 }
 
 test "the master enable keeps bit 0; the unused half beside it reads as zero and drops writes" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, interrupt_master_enable_address, .nonsequential, 0xFFFE_FFFF);
     board.write(u32, 0x1000_0000, .nonsequential, 0xAAAA_AAAA);
@@ -1103,7 +1157,7 @@ test "the master enable keeps bit 0; the unused half beside it reads as zero and
 }
 
 test "every timer's overflow sets its own interrupt flag" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     for (0..4) |number| board.write(u32, @intCast(timer_0_address + 4 * number), .nonsequential, timer_overflowing_every_cycle_with_interrupt);
 
     for (0..3) |_| board.internal();
@@ -1112,7 +1166,7 @@ test "every timer's overflow sets its own interrupt flag" {
 }
 
 test "a flag acknowledged by the write in whose cycle it was raised stays clear" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
     for (0..2) |_| board.internal();
     board.write(u16, timer_0_address + 2, .nonsequential, 0);
@@ -1123,7 +1177,7 @@ test "a flag acknowledged by the write in whose cycle it was raised stays clear"
 }
 
 test "the board requests an interrupt in the third cycle after a timer overflows" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, interrupt_enable_address, .nonsequential, timer_0_interrupt);
     board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
 
@@ -1139,7 +1193,7 @@ test "the board requests an interrupt in the third cycle after a timer overflows
 
 // alyosha-tas, "Interactions/Internal_Cycle_DMA_IRQ_br".
 test "an access of several cycles sees the interrupt request as it stood when the access began" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, interrupt_enable_address, .nonsequential, timer_0_interrupt);
     board.write(u16, interrupt_master_enable_address, .nonsequential, 1);
     board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
@@ -1167,7 +1221,7 @@ test "the CPU takes a timer interrupt before the seventh instruction after start
         strh_r0_at_r2_plus_8, msr_cpsr_c_system_mode, add_r1_r1_0x100, mov_r3_0x00C00000, orr_r3_r3_0xFF00,
         orr_r3_r3_0xFF,       str_r3_at_r1,
     };
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     for (setup, 0..) |opcode, index| board.store(u32, @intCast(0x0300_0000 + 4 * index), opcode);
     for (setup.len..setup.len + 8) |index| board.store(u32, @intCast(0x0300_0000 + 4 * index), nop);
     var cpu: Cpu = .powerOn(&board);
@@ -1189,7 +1243,7 @@ const post_boot_flag_address = 0x0400_0300;
 const halt_address = 0x0400_0301;
 
 fn executingBios() Board {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     return board;
 }
@@ -1324,7 +1378,7 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
 
 test "the Game Pak prefetcher keeps reading while halted, no faster than while running" {
     for ([_]struct { steps: usize, cycles: u64 }{ .{ .steps = 1, .cycles = 5 }, .{ .steps = 20, .cycles = 4 } }) |row| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         board.write(u16, wait_control_address, .nonsequential, 0x4014);
         _ = board.fetch(u16, 0x0800_0000, .nonsequential);
         _ = board.fetch(u32, 0x0000_0000, .nonsequential);
@@ -1361,7 +1415,7 @@ fn startTransfer(board: *Board, channel: usize, source: u32, destination: u32, c
 }
 
 test "each DMA control reads back, its count as zero and its addresses as the last bus value" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     const controls = [_]u16{ 0x0020, 0x0040, 0x0080, 0x0100 };
     for (controls, 0..) |control, channel| {
         const address: u32 = @intCast(dma_0_address + 12 * channel);
@@ -1381,7 +1435,7 @@ test "each DMA control reads back, its count as zero and its addresses as the la
 
 test "each DMA channel moves its count of units from its source to its destination" {
     for (0..4) |channel| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         const words = [_]u32{ 0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444, 0x5555_5555 };
         for (words, 0..) |word, index| board.store(u32, @intCast(0x0201_0040 + 4 * index), word);
 
@@ -1395,12 +1449,27 @@ test "each DMA channel moves its count of units from its source to its destinati
     }
 }
 
+test "a transfer reads save memory as a byte on every lane and writes its low byte there" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+    board.write(u8, 0x0E00_0020, .nonsequential, 0x11);
+    board.write(u8, 0x0E00_0022, .nonsequential, 0x22);
+
+    startTransfer(&board, 3, 0x0E00_0020, 0x0300_0100, 2, 0);
+    for (0..100) |_| board.internal();
+    try expectEqual(0x2222_1111, board.load(u32, 0x0300_0100));
+
+    board.store(u16, 0x0300_0200, 0xAABB);
+    startTransfer(&board, 3, 0x0300_0200, 0x0E00_0040, 1, 0);
+    for (0..100) |_| board.internal();
+    try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.chip.static_ram[0x40], board.save_memory.chip.static_ram[0x41] });
+}
+
 test "each DMA channel takes its addresses, count and control whole when written bytewise" {
     const destination_fixed = 0x0040;
     const registers = [_]u32{ 0x0201_1140, 0x0202_0504, @as(u32, dma_enabled | destination_fixed) << 16 | 0x0201 };
 
     for (0..4) |channel| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         board.store(u16, 0x0201_1140 + 2 * 0x0200, 0x1234);
 
         for (registers, 0..) |register, index| {
@@ -1419,7 +1488,7 @@ test "each DMA channel takes its addresses, count and control whole when written
 
 // NBA hw-test, dma/start-delay.
 test "the CPU's first access past two cycles after an enabling write waits out the transfer" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u32, 0x0200_0000, 0x1111_1111);
     board.store(u32, 0x0200_0004, 0x2222_2222);
 
@@ -1484,7 +1553,7 @@ test "an internal cycle given to a transfer still samples the interrupt request"
 }
 
 test "a CPU access under way when a channel asks for the bus runs to its end first" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u16, 0x0300_0000, 0x1234);
 
     startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, 0);
@@ -1496,7 +1565,7 @@ test "a CPU access under way when a channel asks for the bus runs to its end fir
 }
 
 test "a transfer runs through the CPU's internal cycles, one cycle of it in each" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u16, 0x0200_0000, 0x1234);
     startTransfer(&board, 0, 0x0200_0000, 0x0300_0100, 1, 0);
     board.internal();
@@ -1513,7 +1582,7 @@ test "a transfer runs through the CPU's internal cycles, one cycle of it in each
 
 test "a transfer from ROM opens a burst with its first read and continues it with the rest" {
     const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
 
     startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 3, 0);
     board.internal();
@@ -1525,7 +1594,7 @@ test "a transfer from ROM opens a burst with its first read and continues it wit
 
 test "a transfer of words from ROM continues its burst from one word to the next" {
     const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
 
     startTransfer(&board, 1, 0x0800_0000, 0x0300_0100, 2, dma_words);
     board.internal();
@@ -1537,7 +1606,7 @@ test "a transfer of words from ROM continues its burst from one word to the next
 
 test "a channel that follows another onto ROM opens a burst of its own" {
     const rom = imageHolding(8, &.{ 0x2222_1111, 0x4444_3333 });
-    var board: Board = .powerOn(&zeroed_bios, &rom);
+    var board: Board = .powerOn(&zeroed_bios, &rom, .none);
     const dma_2_address = dma_0_address + 2 * 12;
     board.write(u32, dma_2_address, .nonsequential, 0x0800_0004);
     board.write(u32, dma_2_address + 4, .nonsequential, 0x0300_0104);
@@ -1553,7 +1622,7 @@ test "a channel that follows another onto ROM opens a burst of its own" {
 // alyosha-tas gba-tests, Bus/DMA_Outside_Bios_Bus.
 test "a transfer from the BIOS reads nothing, even while the CPU could" {
     const bios = imageHolding(bios_size, &.{0x4433_2211});
-    var board: Board = .powerOn(&bios, &.{});
+    var board: Board = .powerOn(&bios, &.{}, .none);
     _ = board.fetch(u32, 0x0000_0000, .nonsequential);
     board.write(u32, 0x0300_0100, .nonsequential, 0xFFFF_FFFF);
 
@@ -1566,7 +1635,7 @@ test "a transfer from the BIOS reads nothing, even while the CPU could" {
 
 // alyosha-tas gba-tests, Bus/DMA_CPU_Bus_Interaction.
 test "a transfer's accesses leave their values on the bus as the CPU's do" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u32, 0x0200_0000, 0x4433_2211);
     board.store(u16, 0x0300_0002, 0xBBAA);
 
@@ -1584,7 +1653,7 @@ test "a transfer's accesses leave their values on the bus as the CPU's do" {
 }
 
 test "an access the CPU has locked does not wait for a transfer; the first after the unlock does" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u16, 0x0300_0000, 0x1234);
     startTransfer(&board, 0, 0x0300_0000, 0x0300_0100, 1, 0);
     board.internal();
@@ -1602,7 +1671,7 @@ test "an access the CPU has locked does not wait for a transfer; the first after
 
 test "a transfer with its interrupt bit set raises its flag, seen by the CPU's next read" {
     for (0..4) |channel| {
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
         startTransfer(&board, channel, 0x0300_0000, 0x0300_0100, 2, 0);
         for (0..10) |_| board.internal();
@@ -1654,7 +1723,7 @@ test "the CPU's first access past two cycles after a display signal waits out th
     };
     for (cases) |case| {
         const channel, const start, const signal_cycle = case;
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         board.store(u16, 0x0300_0000, 0x1234);
         startTransfer(&board, channel, 0x0300_0000, 0x0300_0100, 1, start);
 
@@ -1670,7 +1739,7 @@ test "the CPU's first access past two cycles after a display signal waits out th
 
 test "a repeating horizontal-blank channel runs on each of a frame's 160 visible lines" {
     const source_fixed = 0x0100;
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u16, 0x0300_0000, 0x1234);
     startTransfer(&board, 0, 0x0300_0000, 0x0200_0000, 1, dma_at_horizontal_blank | dma_repeating | source_fixed);
 
@@ -1685,7 +1754,7 @@ const video_ram_address = 0x0600_0000;
 const object_attributes_address = 0x0700_0000;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, palette_address, .nonsequential, 0x4433_2211);
     board.write(u32, video_ram_address, .nonsequential, 0x8877_6655);
@@ -1697,7 +1766,7 @@ test "palette, video RAM and object attributes are separate memories, read back 
 }
 
 test "each video memory repeats through its whole region" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     board.write(u32, 0x05FF_FFFC, .nonsequential, 0x4433_2211);
     board.write(u32, 0x06FF_7FFC, .nonsequential, 0x8877_6655);
@@ -1710,7 +1779,7 @@ test "each video memory repeats through its whole region" {
 
 // alyosha-tas gba-tests, Bus/DMA_OAM_Bus.
 test "a read from object attribute memory leaves its whole word on the bus at any width" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.store(u32, object_attributes_address, 0x4433_2211);
     board.store(u32, object_attributes_address + 4, 0x8877_6655);
 
@@ -1724,7 +1793,7 @@ test "a read from object attribute memory leaves its whole word on the bus at an
 
 // GBATEK, "LCD I/O Display Control".
 test "bit 3 of the display control register changes only while the CPU fetches from the BIOS" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
 
     _ = board.fetch(u32, 0x0300_0000, .nonsequential);
     board.write(u16, display_control_address, .nonsequential, 0xFFFF);
@@ -1741,7 +1810,7 @@ const display_status_address = 0x0400_0004;
 const vertical_count_address = 0x0400_0006;
 
 test "the vertical count register reads the display's line, and a write to it changes nothing" {
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     try expectEqual(0, board.read(u16, vertical_count_address, .nonsequential));
     for (0..1232) |_| board.internal();
 
@@ -1759,7 +1828,7 @@ test "each video interrupt sets its own flag, readable two cycles after its stat
     };
     for (cases) |case| {
         const display_status, const status_flag, const interrupt_flag, const cycle_status_flag_rises = case;
-        var board: Board = .powerOn(&zeroed_bios, &.{});
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
         while (board.cycles < cycle_status_flag_rises - 3) board.internal();
         board.write(u16, display_status_address, .nonsequential, display_status);
 
@@ -1772,7 +1841,7 @@ test "each video interrupt sets its own flag, readable two cycles after its stat
 
 test "the key input register reads the keypad, and a write to it changes nothing" {
     const key_input_address = 0x0400_0130;
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.keypad.held = .{ .a = true };
 
     try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
@@ -1782,7 +1851,7 @@ test "the key input register reads the keypad, and a write to it changes nothing
 
 test "a video register that does not read back reads open bus, and so does the space after the video registers" {
     const background_2_pa_address = 0x0400_0020;
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, background_2_pa_address, .nonsequential, 0x0100);
     board.write(u32, 0x1000_0000, .nonsequential, 0x1234_5678);
 
@@ -1795,7 +1864,7 @@ test "writes to the video registers and video RAM draw background 2 into the fra
     const background_2_pa_address = 0x0400_0020;
     const background_2_x_address = 0x0400_0028;
     const background_2_y_address = 0x0400_002C;
-    var board: Board = .powerOn(&zeroed_bios, &.{});
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, display_control_address, .nonsequential, 0x0403);
     for ([_]u16{ 0x0100, 0x0100, 0x0100, 0x0200 }, 0..) |step, index| {
         board.write(u16, background_2_pa_address + 2 * @as(u32, @intCast(index)), .nonsequential, step);

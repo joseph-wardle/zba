@@ -3,6 +3,7 @@ const Cpu = @import("Cpu.zig");
 const Board = @import("Board.zig");
 const Keypad = @import("Keypad.zig");
 const Ppu = @import("Ppu.zig");
+const SaveMemory = @import("SaveMemory.zig");
 const Machine = @This();
 
 cpu: Cpu,
@@ -12,8 +13,8 @@ pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
 
-pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8) Machine {
-    var board: Board = .powerOn(bios, rom);
+pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_memory: SaveMemory.Kind) Machine {
+    var board: Board = .powerOn(bios, rom, save_memory);
     const cpu: Cpu = .powerOn(&board);
     return .{ .cpu = cpu, .board = board };
 }
@@ -73,7 +74,7 @@ fn stepUntilRunning(machine: *Machine) !void {
 
 test "power-on runs the CPU's power-on cycles on the machine's own board" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    const machine: Machine = .powerOn(&bios, &.{});
+    const machine: Machine = .powerOn(&bios, &.{}, .none);
 
     try expectEqual(4, machine.board.cycles);
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
@@ -81,7 +82,7 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
 
 test "the instruction writing the halt register runs last, and each halted step takes one cycle" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    var machine: Machine = .powerOn(&bios, &.{});
+    var machine: Machine = .powerOn(&bios, &.{}, .none);
 
     for (0..steps_to_halt) |_| machine.step();
     try expectEqual(true, machine.board.halted);
@@ -95,7 +96,7 @@ test "the instruction writing the halt register runs last, and each halted step 
 // alyosha-tas, "irq/halt_pc".
 test "a CPU woken by an interrupt runs one instruction, then takes the interrupt" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    var machine: Machine = .powerOn(&bios, &.{});
+    var machine: Machine = .powerOn(&bios, &.{}, .none);
     for (0..steps_to_halt) |_| machine.step();
     try stepUntilRunning(&machine);
 
@@ -110,7 +111,7 @@ test "a CPU woken by an interrupt runs one instruction, then takes the interrupt
 // NanoBoyAdvance hw-test, "haltcnt".
 test "a CPU woken with the master enable clear carries on without an interrupt" {
     const bios = biosHaltingWithTimer0Running(mov_r0_0);
-    var machine: Machine = .powerOn(&bios, &.{});
+    var machine: Machine = .powerOn(&bios, &.{}, .none);
     for (0..steps_to_halt) |_| machine.step();
     try stepUntilRunning(&machine);
 
@@ -132,7 +133,7 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     };
     const mov_r5_1_address = program_address + 4 * (program.len - 1);
     const bios = biosRunning(&program);
-    var machine: Machine = .powerOn(&bios, &.{});
+    var machine: Machine = .powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
     try expectEqual(.{ true, true }, .{ machine.board.halted, machine.board.interruptRequested() });
     try stepUntilRunning(&machine);
@@ -148,7 +149,7 @@ test "a key held between two steps is seen by the next read of the key input reg
     const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
     const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
     const bios = biosRunning(&program);
-    var machine: Machine = .powerOn(&bios, &.{});
+    var machine: Machine = .powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
 
     machine.board.keypad.held = .{ .a = true };

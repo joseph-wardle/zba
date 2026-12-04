@@ -6,7 +6,7 @@ const game_entry = 0x0800_0000;
 const cycle_deadline = 110_000_000;
 
 fn boot(rom: []const u8) !zba.Machine {
-    var machine = zba.Machine.powerOn(emibios, rom);
+    var machine = zba.Machine.powerOn(emibios, rom, .none);
     try runTo(&machine, game_entry, cycle_deadline);
     return machine;
 }
