@@ -496,7 +496,7 @@ fn frameAtVerticalBlank(rom: []const u8, number: usize) ![160][240]zba.Machine.C
     return machine.board.ppu.frame;
 }
 
-// The ROM's expected.png has the line at column 129, not 130; its origin is unknown and a hardware run would settle it.
+// The ROM's expected.png has the line at column 129, not 130; the picture's origin is unknown and a hardware run would settle it.
 test "nba ppu bgx" {
     const green: zba.Machine.Colour = .fromHalfword(0x0668);
     var expected: [160][240]zba.Machine.Colour = @splat(@splat(green));

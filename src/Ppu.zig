@@ -17,13 +17,13 @@ object_attributes: [0x400]u8,
 // GBATEK, "LCD I/O Display Control".
 const DisplayControl = packed struct(u16) {
     mode: u3,
-    unread_bit_3: u1,
+    unbuilt_bit_3: u1,
     bitmap_frame: u1,
-    unread_bits_5_to_6: u2,
+    unbuilt_bits_5_to_6: u2,
     forced_blank: bool,
-    unread_bits_8_to_9: u2,
+    unbuilt_bits_8_to_9: u2,
     background_2_enabled: bool,
-    unread_bits_11_to_15: u5,
+    unbuilt_bits_11_to_15: u5,
 };
 
 // GBATEK, "LCD I/O Interrupts and Status".
@@ -668,7 +668,7 @@ const background_2_enable = 0x0400;
 const forced_blank = 0x0080;
 const second_bitmap_frame = 0x0010;
 
-fn showingBackground2(control: u16) Ppu {
+fn showingBackground2Unscaled(control: u16) Ppu {
     var ppu: Ppu = .powerOn();
     ppu.writeRegister(.display_control, background_2_enable | control, 0xFFFF);
     ppu.writeRegister(.background_2_pa, 0x100, 0xFFFF);
@@ -677,7 +677,7 @@ fn showingBackground2(control: u16) Ppu {
 }
 
 fn showingNumberedRows() Ppu {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     for (0..height) |row| ppu.writeVideoRam(u16, @intCast(2 * width * row), @intCast(row + 1));
     return ppu;
 }
@@ -730,7 +730,7 @@ test "a colour is the low 15 bits of its halfword, red lowest" {
 
 // GBATEK, "LCD VRAM Bitmap BG Modes".
 test "mode 3 draws background 2's bitmap of colours over the whole frame and never uses the palette" {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     ppu.writePalette(u16, 0, 0x7FFF);
     var expected: [height][width]Colour = @splat(@splat(.black));
     for ([_]struct { usize, usize, u16 }{ .{ 0, 0, 0x0001 }, .{ 0, 239, 0x0002 }, .{ 77, 123, 0x0003 }, .{ 159, 0, 0x0004 }, .{ 159, 239, 0x0005 } }) |pixel| {
@@ -747,7 +747,7 @@ test "mode 3 draws background 2's bitmap of colours over the whole frame and nev
 
 // GBATEK, "LCD VRAM Bitmap BG Modes".
 test "mode 4 draws the palette entry of each index in the frame selected, and entry 0 for index 0" {
-    var ppu = showingBackground2(4 | second_bitmap_frame);
+    var ppu = showingBackground2Unscaled(4 | second_bitmap_frame);
     ppu.writePalette(u16, 0, 0x001F);
     ppu.writePalette(u16, 2 * 7, 0x03E0);
     ppu.writePalette(u16, 2 * 255, 0x7C00);
@@ -766,7 +766,7 @@ test "mode 4 draws the palette entry of each index in the frame selected, and en
 
 // GBATEK, "LCD VRAM Bitmap BG Modes".
 test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with palette entry 0 around it" {
-    var ppu = showingBackground2(5 | second_bitmap_frame);
+    var ppu = showingBackground2Unscaled(5 | second_bitmap_frame);
     ppu.writePalette(u16, 0, 0x001F);
     ppu.writeVideoRam(u16, 0, 0x7FFF);
     var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
@@ -797,7 +797,7 @@ test "with background 2 off, or in a mode with no bitmap, the frame is palette e
 }
 
 test "forced blank draws white and uses neither memory" {
-    var ppu = showingBackground2(4 | forced_blank);
+    var ppu = showingBackground2Unscaled(4 | forced_blank);
     ppu.writePalette(u16, 0, 0x001F);
 
     const used = usedWhileTicking(&ppu, 228 * 1232);
@@ -807,7 +807,7 @@ test "forced blank draws white and uses neither memory" {
 }
 
 test "forced blank ending within a line leaves the rest of the line's pixels in their columns" {
-    var ppu = showingBackground2(3 | forced_blank);
+    var ppu = showingBackground2Unscaled(3 | forced_blank);
     ppu.writeVideoRam(u16, 2 * 200, 0x1234);
 
     tickUntil(&ppu, 0, 500);
@@ -819,7 +819,7 @@ test "forced blank ending within a line leaves the rest of the line's pixels in 
 
 // NanoBoyAdvance hw-docs, "ppu/background".
 test "background 2 uses video RAM in cycles 34, 38 and so on to 1002 of each drawn line" {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     tickTimes(&ppu, 5 * 1232);
 
     for (0..1232) |cycle| {
@@ -835,7 +835,7 @@ test "background 2 uses video RAM in cycles 34, 38 and so on to 1002 of each dra
 
 // NanoBoyAdvance hw-docs, "ppu/background".
 test "background 2 reads pixel x of a line as cycle 34 + 4x ends" {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     const pixel = 2 * (240 * 5 + 10);
 
     tickUntil(&ppu, 5, 34 + 4 * 10);
@@ -848,7 +848,7 @@ test "background 2 reads pixel x of a line as cycle 34 + 4x ends" {
 }
 
 test "the background's video RAM is the part below the object tiles, through its repeat" {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     tickTimes(&ppu, 35);
 
     try expectEqual(.{ true, true, false, false }, .{ ppu.usedVideoRam(0x0000), ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_7FFE) });
@@ -857,7 +857,7 @@ test "the background's video RAM is the part below the object tiles, through its
 
 // NanoBoyAdvance hw-docs, "ppu/composite".
 test "pixel x of a line is drawn as cycle 46 + 4x ends, using the palette then unless it is a colour" {
-    var ppu = showingBackground2(4);
+    var ppu = showingBackground2Unscaled(4);
     ppu.writeVideoRam(u16, 240 * 5 + 10, 0x0101);
     ppu.writePalette(u16, 2, 0x1111);
     tickTimes(&ppu, 5 * 1232);
@@ -878,7 +878,7 @@ test "pixel x of a line is drawn as cycle 46 + 4x ends, using the palette then u
 }
 
 test "a pixel not fetched on its line is transparent, whatever the line before held" {
-    var ppu = showingBackground2(3);
+    var ppu = showingBackground2Unscaled(3);
     ppu.video_ram = @splat(0x11);
     ppu.writePalette(u16, 0, 0x001F);
 
@@ -889,6 +889,18 @@ test "a pixel not fetched on its line is transparent, whatever the line before h
     tickUntil(&ppu, 2, 0);
 
     try expectEqual(.{ Colour.fromHalfword(0x001F), Colour.fromHalfword(0x001F), Colour.fromHalfword(0x1111) }, .{ ppu.frame[1][97], ppu.frame[1][99], ppu.frame[1][100] });
+}
+
+test "background 2 turned off within a line shows palette entry 0 from the next pixel drawn" {
+    var ppu = showingBackground2Unscaled(3);
+    ppu.video_ram = @splat(0x11);
+    ppu.writePalette(u16, 0, 0x001F);
+
+    tickUntil(&ppu, 1, 46 + 4 * 100);
+    ppu.writeRegister(.display_control, 0, background_2_enable);
+    tickUntil(&ppu, 2, 0);
+
+    try expectEqual(.{ Colour.fromHalfword(0x1111), Colour.fromHalfword(0x001F) }, .{ ppu.frame[1][99], ppu.frame[1][100] });
 }
 
 test "each line shows the row one step per line after the last, from the reference point on line 0" {

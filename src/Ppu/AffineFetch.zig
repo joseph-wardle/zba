@@ -63,7 +63,7 @@ pub const Bitmap = enum {
     colours_160_by_128,
 };
 
-const second_frame = 0xA000;
+const second_bitmap_frame_start = 0xA000;
 
 pub fn powerOn() AffineFetch {
     return .{ .x = .power_on, .y = .power_on };
@@ -79,25 +79,25 @@ pub fn lineEnds(fetch: *AffineFetch) void {
     fetch.y.line_start +%= fetch.y.step_per_line;
 }
 
-pub fn fetchBitmap(fetch: *AffineFetch, bitmap: Bitmap, frame: u1, video_ram: *const [0x1_8000]u8) Ppu.BackgroundPixel {
+pub fn fetchBitmap(fetch: *AffineFetch, bitmap: Bitmap, bitmap_frame: u1, video_ram: *const [0x1_8000]u8) Ppu.BackgroundPixel {
     const x = fetch.x.position >> 8;
     const y = fetch.y.position >> 8;
     fetch.x.position +%= fetch.x.step_per_pixel;
     fetch.y.position +%= fetch.y.step_per_pixel;
 
-    const width: usize, const height: usize = switch (bitmap) {
+    const bitmap_width: usize, const bitmap_height: usize = switch (bitmap) {
         .colours_240_by_160, .palette_indices_240_by_160 => .{ 240, 160 },
         .colours_160_by_128 => .{ 160, 128 },
     };
-    if (x < 0 or x >= width or y < 0 or y >= height) return .transparent;
-    const pixel = @as(usize, @intCast(y)) * width + @as(usize, @intCast(x));
-    const frame_start = @as(usize, frame) * second_frame;
+    if (x < 0 or x >= bitmap_width or y < 0 or y >= bitmap_height) return .transparent;
+    const pixel = @as(usize, @intCast(y)) * bitmap_width + @as(usize, @intCast(x));
+    const bitmap_start = @as(usize, bitmap_frame) * second_bitmap_frame_start;
 
     switch (bitmap) {
         .colours_240_by_160 => return .{ .colour = .fromHalfword(std.mem.readInt(u16, video_ram[2 * pixel ..][0..2], .little)) },
-        .colours_160_by_128 => return .{ .colour = .fromHalfword(std.mem.readInt(u16, video_ram[frame_start + 2 * pixel ..][0..2], .little)) },
+        .colours_160_by_128 => return .{ .colour = .fromHalfword(std.mem.readInt(u16, video_ram[bitmap_start + 2 * pixel ..][0..2], .little)) },
         .palette_indices_240_by_160 => {
-            const index = video_ram[frame_start + pixel];
+            const index = video_ram[bitmap_start + pixel];
             return if (index == 0) .transparent else .{ .palette_index = index };
         },
     }
@@ -316,7 +316,7 @@ test "a reference coordinate is 28 bits in two halves, signed, changing only the
     try expectEqual(0, fetch.y.reference);
 }
 
-test "a step reads as signed and changes only the lanes in the mask" {
+test "a step is taken as signed and changes only the lanes in the mask" {
     var fetch: AffineFetch = .powerOn();
 
     fetch.x.writeStepPerPixel(0x1234, 0xFFFF);

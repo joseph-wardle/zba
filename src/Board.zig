@@ -1793,17 +1793,21 @@ test "a video register that does not read back reads open bus, and so does the s
 
 test "writes to the video registers and video RAM draw background 2 into the frame" {
     const background_2_pa_address = 0x0400_0020;
-    const background_2_pd_address = 0x0400_0026;
     const background_2_x_address = 0x0400_0028;
+    const background_2_y_address = 0x0400_002C;
     var board: Board = .powerOn(&zeroed_bios, &.{});
     board.write(u16, display_control_address, .nonsequential, 0x0403);
-    board.write(u16, background_2_pa_address, .nonsequential, 0x0100);
-    board.write(u16, background_2_pd_address, .nonsequential, 0x0100);
+    for ([_]u16{ 0x0100, 0x0100, 0x0100, 0x0200 }, 0..) |step, index| {
+        board.write(u16, background_2_pa_address + 2 * @as(u32, @intCast(index)), .nonsequential, step);
+    }
     board.write(u32, background_2_x_address, .nonsequential, 0x0FFF_FF00);
     board.write(u8, background_2_x_address + 1, .nonsequential, 0xFE);
-    board.write(u16, video_ram_address + 2 * (240 * 3 + 7), .nonsequential, 0x7FFF);
+    board.write(u32, background_2_y_address, .nonsequential, 0x0FFF_FF00);
+    board.write(u16, video_ram_address + 2 * (240 * 13 + 8), .nonsequential, 0x7FFF);
 
     for (0..2 * 228 * 1232) |_| board.internal();
 
-    try expectEqual(.{ Ppu.Colour.black, Ppu.Colour.white, Ppu.Colour.black }, .{ board.ppu.frame[3][8], board.ppu.frame[3][9], board.ppu.frame[3][10] });
+    var expected: [160][240]Ppu.Colour = @splat(@splat(.black));
+    expected[4][6] = .white;
+    try expectEqual(expected, board.ppu.frame);
 }
