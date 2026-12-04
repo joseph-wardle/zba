@@ -1,10 +1,15 @@
 const std = @import("std");
+const AffineFetch = @import("Ppu/AffineFetch.zig");
 const Ppu = @This();
 
 display_control: DisplayControl,
 display_status: DisplayStatus,
 line: u8,
 cycle: u11,
+background_2_affine: AffineFetch,
+background_2_line: [width]BackgroundPixel,
+used: Used,
+frame: [height][width]Colour,
 palette: [0x400]u8,
 video_ram: [0x1_8000]u8,
 object_attributes: [0x400]u8,
@@ -12,7 +17,13 @@ object_attributes: [0x400]u8,
 // GBATEK, "LCD I/O Display Control".
 const DisplayControl = packed struct(u16) {
     mode: u3,
-    rest: u13,
+    unread_bit_3: u1,
+    bitmap_frame: u1,
+    unread_bits_5_to_6: u2,
+    forced_blank: bool,
+    unread_bits_8_to_9: u2,
+    background_2_enabled: bool,
+    unread_bits_11_to_15: u5,
 };
 
 // GBATEK, "LCD I/O Interrupts and Status".
@@ -25,6 +36,47 @@ const DisplayStatus = packed struct(u16) {
     vertical_count_match_interrupt: bool,
     unused: u2,
     compare: u8,
+};
+
+// GBATEK, "GBA I/O Map".
+pub const Register = enum(u10) {
+    display_control = 0x00,
+    display_status = 0x04,
+    vertical_count = 0x06,
+    background_2_pa = 0x20,
+    background_2_pb = 0x22,
+    background_2_pc = 0x24,
+    background_2_pd = 0x26,
+    background_2_x_low = 0x28,
+    background_2_x_high = 0x2A,
+    background_2_y_low = 0x2C,
+    background_2_y_high = 0x2E,
+    _,
+};
+
+// GBATEK, "LCD Color Palettes".
+pub const Colour = packed struct(u15) {
+    red: u5,
+    green: u5,
+    blue: u5,
+
+    pub const black: Colour = .{ .red = 0, .green = 0, .blue = 0 };
+    pub const white: Colour = .{ .red = 31, .green = 31, .blue = 31 };
+
+    pub fn fromHalfword(halfword: u16) Colour {
+        return @fromBackingInt(@as(u15, @truncate(halfword)));
+    }
+};
+
+pub const BackgroundPixel = union(enum) {
+    transparent,
+    palette_index: u8,
+    colour: Colour,
+};
+
+const Used = struct {
+    palette: bool = false,
+    background_video_ram: bool = false,
 };
 
 pub const Interrupts = struct {
@@ -41,6 +93,8 @@ pub const Events = struct {
 };
 
 // GBATEK, "LCD Dimensions and Timings".
+pub const width = 240;
+pub const height = 160;
 const cycles_per_line = 1232;
 const lines_per_frame = 228;
 
@@ -50,20 +104,36 @@ pub fn powerOn() Ppu {
         .display_status = @fromBackingInt(0),
         .line = 0,
         .cycle = 0,
+        .background_2_affine = .powerOn(),
+        .background_2_line = @splat(.transparent),
+        .used = .{},
+        .frame = @splat(@splat(.black)),
         .palette = @splat(0),
         .video_ram = @splat(0),
         .object_attributes = @splat(0),
     };
 }
 
-// NanoBoyAdvance hw-test, "ppu/status-irq-dma".
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels.
 pub fn tick(ppu: *Ppu) Events {
+    const ending_cycle = ppu.cycle;
+    ppu.used = .{};
+    if (ppu.line < height) {
+        if (slotStartingAt(34, ending_cycle)) |slot| ppu.fetchBackground2(slot);
+        if (slotStartingAt(46, ending_cycle)) |x| ppu.frame[ppu.line][x] = ppu.composite(x);
+    }
+
     const status = &ppu.display_status;
     var events: Events = .{};
     ppu.cycle = if (ppu.cycle == cycles_per_line - 1) 0 else ppu.cycle + 1;
     switch (ppu.cycle) {
         0 => {
+            if (ppu.line < height and ppu.background2IsAffine()) ppu.background_2_affine.lineEnds();
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
+            if (ppu.line < height) {
+                ppu.background_2_affine.lineBegins(ppu.line == 0);
+                ppu.background_2_line = @splat(.transparent);
+            }
             status.horizontal_blank = false;
             status.vertical_blank = ppu.line >= 160 and ppu.line < 227;
             events.dma_signal = switch (ppu.line) {
@@ -90,25 +160,84 @@ pub fn tick(ppu: *Ppu) Events {
     return events;
 }
 
-pub fn displayStatus(ppu: *const Ppu) u16 {
-    return @backingInt(ppu.display_status);
+fn slotStartingAt(first: u11, cycle: u11) ?usize {
+    if (cycle < first or cycle >= 1006 or (cycle - first) % 4 != 0) return null;
+    return (cycle - first) / 4;
 }
 
-pub fn writeDisplayStatus(ppu: *Ppu, value: u16, mask: u16) void {
-    const writable = mask & 0xFF38;
-    ppu.display_status = @fromBackingInt((@backingInt(ppu.display_status) & ~writable) | (value & writable));
+fn fetchBackground2(ppu: *Ppu, slot: usize) void {
+    const control = ppu.display_control;
+    if (!control.background_2_enabled) return;
+    const bitmap: AffineFetch.Bitmap = switch (control.mode) {
+        3 => .colours_240_by_160,
+        4 => .palette_indices_240_by_160,
+        5 => .colours_160_by_128,
+        else => return,
+    };
+    const pixel = ppu.background_2_affine.fetchBitmap(bitmap, control.bitmap_frame, &ppu.video_ram);
+    if (control.forced_blank) return;
+    ppu.used.background_video_ram = true;
+    if (slot < width) ppu.background_2_line[slot] = pixel;
 }
 
-pub fn verticalCount(ppu: *const Ppu) u16 {
-    return ppu.line;
+fn background2IsAffine(ppu: *const Ppu) bool {
+    const control = ppu.display_control;
+    return control.background_2_enabled and control.mode >= 1 and control.mode <= 5;
 }
 
-pub fn displayControl(ppu: *const Ppu) u16 {
-    return @backingInt(ppu.display_control);
+fn composite(ppu: *Ppu, x: usize) Colour {
+    const control = ppu.display_control;
+    if (control.forced_blank) return .white;
+    const pixel: BackgroundPixel = if (control.background_2_enabled) ppu.background_2_line[x] else .transparent;
+    return switch (pixel) {
+        .colour => |colour| colour,
+        .palette_index => |index| ppu.paletteEntry(index),
+        .transparent => ppu.paletteEntry(0),
+    };
 }
 
-pub fn writeDisplayControl(ppu: *Ppu, value: u16, mask: u16) void {
-    ppu.display_control = @fromBackingInt((@backingInt(ppu.display_control) & ~mask) | (value & mask));
+fn paletteEntry(ppu: *Ppu, index: u8) Colour {
+    ppu.used.palette = true;
+    return .fromHalfword(ppu.readPalette(u16, 2 * @as(u32, index)));
+}
+
+pub fn usedPalette(ppu: *const Ppu) bool {
+    return ppu.used.palette;
+}
+
+pub fn usedVideoRam(ppu: *const Ppu, aligned: u32) bool {
+    const index = ppu.videoRamIndex(aligned) orelse return false;
+    return ppu.used.background_video_ram and index < ppu.objectTilesStart();
+}
+
+pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
+    return switch (register) {
+        .display_control => @backingInt(ppu.display_control),
+        .display_status => @backingInt(ppu.display_status),
+        .vertical_count => ppu.line,
+        else => null,
+    };
+}
+
+pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void {
+    const background_2 = &ppu.background_2_affine;
+    switch (register) {
+        .display_control => ppu.display_control = @fromBackingInt(merged(@backingInt(ppu.display_control), value, mask)),
+        .display_status => ppu.display_status = @fromBackingInt(merged(@backingInt(ppu.display_status), value, mask & 0xFF38)),
+        .background_2_pa => background_2.x.writeStepPerPixel(value, mask),
+        .background_2_pb => background_2.x.writeStepPerLine(value, mask),
+        .background_2_pc => background_2.y.writeStepPerPixel(value, mask),
+        .background_2_pd => background_2.y.writeStepPerLine(value, mask),
+        .background_2_x_low => background_2.x.writeReference(.low, value, mask),
+        .background_2_x_high => background_2.x.writeReference(.high, value, mask),
+        .background_2_y_low => background_2.y.writeReference(.low, value, mask),
+        .background_2_y_high => background_2.y.writeReference(.high, value, mask),
+        else => {},
+    }
+}
+
+fn merged(old: u16, value: u16, mask: u16) u16 {
+    return (old & ~mask) | (value & mask);
 }
 
 pub fn readPalette(ppu: *const Ppu, comptime Data: type, aligned: u32) Data {
@@ -166,7 +295,7 @@ const bitmap_modes = [_]u16{ 3, 4, 5, 6, 7 };
 
 fn inMode(mode: u16) Ppu {
     var ppu: Ppu = .powerOn();
-    ppu.writeDisplayControl(mode, 0xFFFF);
+    ppu.writeRegister(.display_control, mode, 0xFFFF);
     return ppu;
 }
 
@@ -201,27 +330,27 @@ fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
 test "power-on leaves the display at the start of line 0 with its status zero" {
     var ppu: Ppu = .powerOn();
 
-    try expectEqual(0, ppu.verticalCount());
-    try expectEqual(0, ppu.displayStatus());
+    try expectEqual(0, ppu.readRegister(.vertical_count).?);
+    try expectEqual(0, ppu.readRegister(.display_status).?);
     tickTimes(&ppu, 1231);
-    try expectEqual(0, ppu.verticalCount());
+    try expectEqual(0, ppu.readRegister(.vertical_count).?);
     tickTimes(&ppu, 1);
-    try expectEqual(1, ppu.verticalCount());
+    try expectEqual(1, ppu.readRegister(.vertical_count).?);
 }
 
 test "the vertical count steps every 1232 cycles and returns to 0 after line 227" {
     var ppu = atStartOfLine(1);
 
     tickTimes(&ppu, 1231);
-    try expectEqual(1, ppu.verticalCount());
+    try expectEqual(1, ppu.readRegister(.vertical_count).?);
     tickTimes(&ppu, 1);
-    try expectEqual(2, ppu.verticalCount());
+    try expectEqual(2, ppu.readRegister(.vertical_count).?);
     tickTimes(&ppu, 225 * 1232);
-    try expectEqual(227, ppu.verticalCount());
+    try expectEqual(227, ppu.readRegister(.vertical_count).?);
     tickTimes(&ppu, 1231);
-    try expectEqual(227, ppu.verticalCount());
+    try expectEqual(227, ppu.readRegister(.vertical_count).?);
     tickTimes(&ppu, 1);
-    try expectEqual(0, ppu.verticalCount());
+    try expectEqual(0, ppu.readRegister(.vertical_count).?);
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
@@ -230,13 +359,13 @@ test "the horizontal blank flag rises 1007 cycles into every line and falls when
         var ppu = atStartOfLine(line);
 
         tickTimes(&ppu, 1006);
-        try expectEqual(0, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(0, ppu.readRegister(.display_status).? & horizontal_blank_flag);
         tickTimes(&ppu, 1);
-        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(horizontal_blank_flag, ppu.readRegister(.display_status).? & horizontal_blank_flag);
         tickTimes(&ppu, 224);
-        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(horizontal_blank_flag, ppu.readRegister(.display_status).? & horizontal_blank_flag);
         tickTimes(&ppu, 1);
-        try expectEqual(0, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(0, ppu.readRegister(.display_status).? & horizontal_blank_flag);
     }
 }
 
@@ -245,38 +374,38 @@ test "the vertical blank flag is set from the start of line 160 and clear from l
     var ppu = atStartOfLine(159);
 
     tickTimes(&ppu, 1231);
-    try expectEqual(0, ppu.displayStatus() & vertical_blank_flag);
+    try expectEqual(0, ppu.readRegister(.display_status).? & vertical_blank_flag);
     tickTimes(&ppu, 1);
-    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    try expectEqual(vertical_blank_flag, ppu.readRegister(.display_status).? & vertical_blank_flag);
     tickTimes(&ppu, 67 * 1232 - 1);
-    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    try expectEqual(vertical_blank_flag, ppu.readRegister(.display_status).? & vertical_blank_flag);
     tickTimes(&ppu, 1);
-    try expectEqual(.{ 227, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_blank_flag });
+    try expectEqual(.{ 227, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_blank_flag });
     tickTimes(&ppu, 1232);
-    try expectEqual(.{ 0, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_blank_flag });
+    try expectEqual(.{ 0, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_blank_flag });
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
 test "the vertical count match flag changes one cycle after the vertical count" {
     var ppu: Ppu = .powerOn();
-    ppu.writeDisplayStatus(0x0300, 0xFF00);
+    ppu.writeRegister(.display_status, 0x0300, 0xFF00);
 
     tickTimes(&ppu, 3 * 1232);
-    try expectEqual(.{ 3, 0 }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_count_match_flag });
+    try expectEqual(.{ 3, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_count_match_flag });
     tickTimes(&ppu, 1);
-    try expectEqual(vertical_count_match_flag, ppu.displayStatus() & vertical_count_match_flag);
+    try expectEqual(vertical_count_match_flag, ppu.readRegister(.display_status).? & vertical_count_match_flag);
     tickTimes(&ppu, 1231);
-    try expectEqual(.{ 4, vertical_count_match_flag }, .{ ppu.verticalCount(), ppu.displayStatus() & vertical_count_match_flag });
+    try expectEqual(.{ 4, vertical_count_match_flag }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_count_match_flag });
     tickTimes(&ppu, 1);
-    try expectEqual(0, ppu.displayStatus() & vertical_count_match_flag);
+    try expectEqual(0, ppu.readRegister(.display_status).? & vertical_count_match_flag);
 }
 
 test "the vertical blank interrupt is raised once a frame, one cycle after its flag rises" {
     var ppu: Ppu = .powerOn();
-    ppu.writeDisplayStatus(0xFF00 | vertical_blank_interrupt_enable, 0xFFFF);
+    ppu.writeRegister(.display_status, 0xFF00 | vertical_blank_interrupt_enable, 0xFFFF);
 
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 160 * 1232));
-    try expectEqual(vertical_blank_flag, ppu.displayStatus() & vertical_blank_flag);
+    try expectEqual(vertical_blank_flag, ppu.readRegister(.display_status).? & vertical_blank_flag);
     try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick().interrupts);
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
     try expectEqual(Interrupts{ .vertical_blank = true }, ppu.tick().interrupts);
@@ -284,11 +413,11 @@ test "the vertical blank interrupt is raised once a frame, one cycle after its f
 
 test "the horizontal blank interrupt is raised on every line, one cycle after its flag rises" {
     var ppu: Ppu = .powerOn();
-    ppu.writeDisplayStatus(0xFF00 | horizontal_blank_interrupt_enable, 0xFFFF);
+    ppu.writeRegister(.display_status, 0xFF00 | horizontal_blank_interrupt_enable, 0xFFFF);
 
     for (0..228) |_| {
         try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 1007));
-        try expectEqual(horizontal_blank_flag, ppu.displayStatus() & horizontal_blank_flag);
+        try expectEqual(horizontal_blank_flag, ppu.readRegister(.display_status).? & horizontal_blank_flag);
         try expectEqual(Interrupts{ .horizontal_blank = true }, ppu.tick().interrupts);
         try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 224));
     }
@@ -296,10 +425,10 @@ test "the horizontal blank interrupt is raised on every line, one cycle after it
 
 test "the vertical count match interrupt is raised once a frame, one cycle after its flag rises" {
     var ppu: Ppu = .powerOn();
-    ppu.writeDisplayStatus(0x0300 | vertical_count_match_interrupt_enable, 0xFFFF);
+    ppu.writeRegister(.display_status, 0x0300 | vertical_count_match_interrupt_enable, 0xFFFF);
 
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 3 * 1232 + 1));
-    try expectEqual(vertical_count_match_flag, ppu.displayStatus() & vertical_count_match_flag);
+    try expectEqual(vertical_count_match_flag, ppu.readRegister(.display_status).? & vertical_count_match_flag);
     try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
     try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
@@ -342,31 +471,31 @@ test "a line signals DMA at its cycles 0, 3 and 1007, by where it is in the fram
 test "the display status reads back its enables and compare value, writing only the masked lanes" {
     var ppu: Ppu = .powerOn();
 
-    ppu.writeDisplayStatus(0xFFFF, 0xFFFF);
-    try expectEqual(0xFF38, ppu.displayStatus());
-    ppu.writeDisplayStatus(0x1200, 0xFF00);
-    try expectEqual(0x1238, ppu.displayStatus());
-    ppu.writeDisplayStatus(0x0000, 0x00FF);
-    try expectEqual(0x1200, ppu.displayStatus());
+    ppu.writeRegister(.display_status, 0xFFFF, 0xFFFF);
+    try expectEqual(0xFF38, ppu.readRegister(.display_status).?);
+    ppu.writeRegister(.display_status, 0x1200, 0xFF00);
+    try expectEqual(0x1238, ppu.readRegister(.display_status).?);
+    ppu.writeRegister(.display_status, 0x0000, 0x00FF);
+    try expectEqual(0x1200, ppu.readRegister(.display_status).?);
 }
 
 test "a write changes none of the three status flags" {
     var ppu: Ppu = .powerOn();
 
-    ppu.writeDisplayStatus(0xFF07, 0xFFFF);
-    try expectEqual(0xFF00, ppu.displayStatus());
+    ppu.writeRegister(.display_status, 0xFF07, 0xFFFF);
+    try expectEqual(0xFF00, ppu.readRegister(.display_status).?);
 
-    ppu.writeDisplayStatus(0xA000, 0xFFFF);
+    ppu.writeRegister(.display_status, 0xA000, 0xFFFF);
     tickTimes(&ppu, 160 * 1232 + 1007);
-    try expectEqual(0xA007, ppu.displayStatus());
-    ppu.writeDisplayStatus(0x0000, 0x00FF);
-    try expectEqual(0xA007, ppu.displayStatus());
+    try expectEqual(0xA007, ppu.readRegister(.display_status).?);
+    ppu.writeRegister(.display_status, 0x0000, 0x00FF);
+    try expectEqual(0xA007, ppu.readRegister(.display_status).?);
 }
 
 test "power-on leaves the display control and all three memories zero" {
     const ppu: Ppu = .powerOn();
 
-    try expectEqual(0, ppu.displayControl());
+    try expectEqual(0, ppu.readRegister(.display_control).?);
     try expectEqual(@as([0x400]u8, @splat(0)), ppu.palette);
     try expectEqual(@as([0x1_8000]u8, @splat(0)), ppu.video_ram);
     try expectEqual(@as([0x400]u8, @splat(0)), ppu.object_attributes);
@@ -375,12 +504,12 @@ test "power-on leaves the display control and all three memories zero" {
 test "the display control reads back every bit written, changing only the lanes in the mask" {
     var ppu: Ppu = .powerOn();
 
-    ppu.writeDisplayControl(0xFFFF, 0xFFFF);
-    try expectEqual(0xFFFF, ppu.displayControl());
-    ppu.writeDisplayControl(0x1234, 0xFF00);
-    try expectEqual(0x12FF, ppu.displayControl());
-    ppu.writeDisplayControl(0xFF00, 0x00FF);
-    try expectEqual(0x1200, ppu.displayControl());
+    ppu.writeRegister(.display_control, 0xFFFF, 0xFFFF);
+    try expectEqual(0xFFFF, ppu.readRegister(.display_control).?);
+    ppu.writeRegister(.display_control, 0x1234, 0xFF00);
+    try expectEqual(0x12FF, ppu.readRegister(.display_control).?);
+    ppu.writeRegister(.display_control, 0xFF00, 0x00FF);
+    try expectEqual(0x1200, ppu.readRegister(.display_control).?);
 }
 
 test "the palette reads back at every width, low byte first" {
@@ -528,4 +657,272 @@ test "a byte written to the object attributes is dropped" {
     ppu.writeObjectAttributes(u8, 0x21, 0xCD);
 
     try expectEqual(0x1234, ppu.readObjectAttributes(u16, 0x20));
+}
+
+const background_2_enable = 0x0400;
+const forced_blank = 0x0080;
+const second_bitmap_frame = 0x0010;
+
+fn showingBackground2(control: u16) Ppu {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_control, background_2_enable | control, 0xFFFF);
+    ppu.writeRegister(.background_2_pa, 0x100, 0xFFFF);
+    ppu.writeRegister(.background_2_pd, 0x100, 0xFFFF);
+    return ppu;
+}
+
+fn showingNumberedRows() Ppu {
+    var ppu = showingBackground2(3);
+    for (0..height) |row| ppu.writeVideoRam(u16, @intCast(2 * width * row), @intCast(row + 1));
+    return ppu;
+}
+
+fn expectRowOnLine(ppu: *const Ppu, row: u16, line: usize) !void {
+    try expectEqual(Colour.fromHalfword(row + 1), ppu.frame[line][0]);
+}
+
+fn tickUntil(ppu: *Ppu, line: u8, cycle: u11) void {
+    while (ppu.line != line or ppu.cycle != cycle) _ = ppu.tick();
+}
+
+const MemoriesUsed = struct { palette: usize = 0, video_ram: usize = 0 };
+
+fn usedWhileTicking(ppu: *Ppu, count: usize) MemoriesUsed {
+    var used: MemoriesUsed = .{};
+    for (0..count) |_| {
+        _ = ppu.tick();
+        used.palette += @intFromBool(ppu.usedPalette());
+        used.video_ram += @intFromBool(ppu.usedVideoRam(0));
+    }
+    return used;
+}
+
+test "power-on leaves the frame black and neither memory used" {
+    const ppu: Ppu = .powerOn();
+
+    try expectEqual(@as([height][width]Colour, @splat(@splat(.black))), ppu.frame);
+    try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
+}
+
+test "only the display control, the display status and the vertical count read back" {
+    var ppu: Ppu = .powerOn();
+
+    for (0..0x400) |offset| {
+        const register: Register = @fromBackingInt(@as(u10, @intCast(offset)));
+        ppu.writeRegister(register, 0xFFFF, 0xFFFF);
+        const reads_back = register == .display_control or register == .display_status or register == .vertical_count;
+        try expectEqual(reads_back, ppu.readRegister(register) != null);
+    }
+    try expectEqual(0, ppu.readRegister(.vertical_count).?);
+}
+
+test "a colour is the low 15 bits of its halfword, red lowest" {
+    try expectEqual(Colour{ .red = 0x1F, .green = 0, .blue = 0 }, Colour.fromHalfword(0x801F));
+    try expectEqual(Colour{ .red = 0, .green = 0x1F, .blue = 0 }, Colour.fromHalfword(0x03E0));
+    try expectEqual(Colour{ .red = 0, .green = 0, .blue = 0x1F }, Colour.fromHalfword(0x7C00));
+    try expectEqual(.{ Colour.black, Colour.white }, .{ Colour.fromHalfword(0x8000), Colour.fromHalfword(0xFFFF) });
+}
+
+// GBATEK, "LCD VRAM Bitmap BG Modes".
+test "mode 3 draws background 2's bitmap of colours over the whole frame and never uses the palette" {
+    var ppu = showingBackground2(3);
+    ppu.writePalette(u16, 0, 0x7FFF);
+    var expected: [height][width]Colour = @splat(@splat(.black));
+    for ([_]struct { usize, usize, u16 }{ .{ 0, 0, 0x0001 }, .{ 0, 239, 0x0002 }, .{ 77, 123, 0x0003 }, .{ 159, 0, 0x0004 }, .{ 159, 239, 0x0005 } }) |pixel| {
+        const line, const x, const halfword = pixel;
+        ppu.writeVideoRam(u16, @intCast(2 * (width * line + x)), halfword);
+        expected[line][x] = .fromHalfword(halfword);
+    }
+
+    const used = usedWhileTicking(&ppu, 228 * 1232);
+
+    try expectEqual(expected, ppu.frame);
+    try expectEqual(0, used.palette);
+}
+
+// GBATEK, "LCD VRAM Bitmap BG Modes".
+test "mode 4 draws the palette entry of each index in the frame selected, and entry 0 for index 0" {
+    var ppu = showingBackground2(4 | second_bitmap_frame);
+    ppu.writePalette(u16, 0, 0x001F);
+    ppu.writePalette(u16, 2 * 7, 0x03E0);
+    ppu.writePalette(u16, 2 * 255, 0x7C00);
+    ppu.writeVideoRam(u8, 240 * 77 + 123, 0xFF);
+    var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+    for ([_]struct { usize, usize, u8, u16 }{ .{ 0, 0, 7, 0x03E0 }, .{ 77, 122, 255, 0x7C00 }, .{ 159, 238, 7, 0x03E0 } }) |pixel| {
+        const line, const x, const index, const halfword = pixel;
+        ppu.writeVideoRam(u16, @intCast(0xA000 + width * line + x), index);
+        expected[line][x] = .fromHalfword(halfword);
+    }
+
+    tickTimes(&ppu, 228 * 1232);
+
+    try expectEqual(expected, ppu.frame);
+}
+
+// GBATEK, "LCD VRAM Bitmap BG Modes".
+test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with palette entry 0 around it" {
+    var ppu = showingBackground2(5 | second_bitmap_frame);
+    ppu.writePalette(u16, 0, 0x001F);
+    ppu.writeVideoRam(u16, 0, 0x7FFF);
+    var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+    for (0..128) |line| expected[line][0..160].* = @splat(.black);
+    for ([_]struct { usize, usize, u16 }{ .{ 0, 0, 0x0001 }, .{ 0, 159, 0x0002 }, .{ 127, 0, 0x0003 }, .{ 127, 159, 0x0004 } }) |pixel| {
+        const line, const x, const halfword = pixel;
+        ppu.writeVideoRam(u16, @intCast(0xA000 + 2 * (160 * line + x)), halfword);
+        expected[line][x] = .fromHalfword(halfword);
+    }
+
+    tickTimes(&ppu, 228 * 1232);
+
+    try expectEqual(expected, ppu.frame);
+}
+
+test "with background 2 off, or in a mode with no bitmap, the frame is palette entry 0 and video RAM is not used" {
+    for ([_]u16{ 3, background_2_enable | 0, background_2_enable | 1, background_2_enable | 2, background_2_enable | 6, background_2_enable | 7 }) |control| {
+        var ppu: Ppu = .powerOn();
+        ppu.writeRegister(.display_control, control, 0xFFFF);
+        ppu.writePalette(u16, 0, 0x001F);
+        ppu.video_ram = @splat(0x22);
+
+        const used = usedWhileTicking(&ppu, 228 * 1232);
+
+        try expectEqual(@as([height][width]Colour, @splat(@splat(.fromHalfword(0x001F)))), ppu.frame);
+        try expectEqual(MemoriesUsed{ .palette = 160 * 240, .video_ram = 0 }, used);
+    }
+}
+
+test "forced blank draws white and uses neither memory" {
+    var ppu = showingBackground2(4 | forced_blank);
+    ppu.writePalette(u16, 0, 0x001F);
+
+    const used = usedWhileTicking(&ppu, 228 * 1232);
+
+    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+    try expectEqual(MemoriesUsed{}, used);
+}
+
+test "forced blank ending within a line leaves the rest of the line's pixels in their columns" {
+    var ppu = showingBackground2(3 | forced_blank);
+    ppu.writeVideoRam(u16, 2 * 200, 0x1234);
+
+    tickUntil(&ppu, 0, 500);
+    ppu.writeRegister(.display_control, 0, forced_blank);
+    tickUntil(&ppu, 1, 0);
+
+    try expectEqual(.{ Colour.white, Colour.black, Colour.fromHalfword(0x1234), Colour.black }, .{ ppu.frame[0][0], ppu.frame[0][199], ppu.frame[0][200], ppu.frame[0][201] });
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "background 2 uses video RAM in cycles 34, 38 and so on to 1002 of each drawn line" {
+    var ppu = showingBackground2(3);
+    tickTimes(&ppu, 5 * 1232);
+
+    for (0..1232) |cycle| {
+        _ = ppu.tick();
+        const fetches = cycle >= 34 and cycle <= 1002 and (cycle - 34) % 4 == 0;
+        try expectEqual(fetches, ppu.usedVideoRam(0));
+    }
+
+    tickUntil(&ppu, 160, 0);
+    try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 68 * 1232));
+    try expectEqual(MemoriesUsed{ .video_ram = 243 }, usedWhileTicking(&ppu, 1232));
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "background 2 reads pixel x of a line as cycle 34 + 4x ends" {
+    var ppu = showingBackground2(3);
+    const pixel = 2 * (240 * 5 + 10);
+
+    tickUntil(&ppu, 5, 34 + 4 * 10);
+    ppu.writeVideoRam(u16, pixel, 0x1111);
+    tickTimes(&ppu, 1);
+    ppu.writeVideoRam(u16, pixel, 0x2222);
+    tickUntil(&ppu, 6, 0);
+
+    try expectEqual(Colour.fromHalfword(0x1111), ppu.frame[5][10]);
+}
+
+test "the background's video RAM is the part below the object tiles, through its repeat" {
+    var ppu = showingBackground2(3);
+    tickTimes(&ppu, 35);
+
+    try expectEqual(.{ true, true, false, false }, .{ ppu.usedVideoRam(0x0000), ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_7FFE) });
+    try expectEqual(.{ false, false, true }, .{ ppu.usedVideoRam(0x1_8000), ppu.usedVideoRam(0x1_C000), ppu.usedVideoRam(0x0602_0000) });
+}
+
+// NanoBoyAdvance hw-docs, "ppu/composite".
+test "pixel x of a line is drawn as cycle 46 + 4x ends, using the palette then unless it is a colour" {
+    var ppu = showingBackground2(4);
+    ppu.writeVideoRam(u16, 240 * 5 + 10, 0x0101);
+    ppu.writePalette(u16, 2, 0x1111);
+    tickTimes(&ppu, 5 * 1232);
+
+    for (0..1232) |cycle| {
+        if (cycle == 46 + 4 * 10) try expectEqual(Colour.black, ppu.frame[5][10]);
+        _ = ppu.tick();
+        if (cycle == 46 + 4 * 10) try expectEqual(Colour.fromHalfword(0x1111), ppu.frame[5][10]);
+        if (cycle == 46 + 4 * 10) ppu.writePalette(u16, 2, 0x2222);
+        const draws = cycle >= 46 and cycle <= 1002 and (cycle - 46) % 4 == 0;
+        try expectEqual(draws, ppu.usedPalette());
+    }
+
+    try expectEqual(.{ Colour.fromHalfword(0x1111), Colour.fromHalfword(0x2222) }, .{ ppu.frame[5][10], ppu.frame[5][11] });
+    tickUntil(&ppu, 160, 0);
+    try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 68 * 1232));
+    try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 243 }, usedWhileTicking(&ppu, 1232));
+}
+
+test "a pixel not fetched on its line is transparent, whatever the line before held" {
+    var ppu = showingBackground2(3);
+    ppu.video_ram = @splat(0x11);
+    ppu.writePalette(u16, 0, 0x001F);
+
+    tickUntil(&ppu, 1, 0);
+    ppu.writeRegister(.display_control, 0, background_2_enable);
+    tickUntil(&ppu, 1, 34 + 4 * 100);
+    ppu.writeRegister(.display_control, background_2_enable, background_2_enable);
+    tickUntil(&ppu, 2, 0);
+
+    try expectEqual(.{ Colour.fromHalfword(0x001F), Colour.fromHalfword(0x001F), Colour.fromHalfword(0x1111) }, .{ ppu.frame[1][97], ppu.frame[1][99], ppu.frame[1][100] });
+}
+
+test "each line shows the row one step per line after the last, from the reference point on line 0" {
+    var ppu = showingNumberedRows();
+    ppu.writeRegister(.background_2_pd, 0x200, 0xFFFF);
+    ppu.writeRegister(.background_2_y_low, 0x0A00, 0xFFFF);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    for ([_]u16{ 0, 1, 50, 74 }) |line| try expectRowOnLine(&ppu, 10 + 2 * line, line);
+}
+
+// NanoBoyAdvance hw-test, "ppu/bgx".
+test "a reference point written during a frame moves the lines after the one it is written on" {
+    var ppu = showingNumberedRows();
+
+    tickUntil(&ppu, 10, 500);
+    ppu.writeRegister(.background_2_y_low, 0x3200, 0xFFFF);
+    tickUntil(&ppu, 11, 1231);
+    ppu.writeRegister(.background_2_y_high, 0x0000, 0xFFFF);
+    tickUntil(&ppu, 160, 0);
+
+    for ([_]struct { u16, usize }{ .{ 9, 9 }, .{ 10, 10 }, .{ 50, 11 }, .{ 50, 12 }, .{ 51, 13 }, .{ 100, 62 } }) |case| {
+        const row, const line = case;
+        try expectRowOnLine(&ppu, row, line);
+    }
+}
+
+test "the line start does not step on a line that ends with background 2 off or in mode 0, 6 or 7" {
+    for ([_]struct { u16, u16 }{ .{ 3, 5 }, .{ background_2_enable | 0, 5 }, .{ background_2_enable | 6, 5 }, .{ background_2_enable | 7, 5 }, .{ background_2_enable | 1, 10 }, .{ background_2_enable | 2, 10 }, .{ background_2_enable | 4, 10 }, .{ background_2_enable | 5, 10 } }) |case| {
+        const control_for_five_lines, const row_on_line_10 = case;
+        var ppu = showingNumberedRows();
+
+        tickUntil(&ppu, 5, 0);
+        ppu.writeRegister(.display_control, control_for_five_lines, 0xFFFF);
+        tickUntil(&ppu, 10, 0);
+        ppu.writeRegister(.display_control, background_2_enable | 3, 0xFFFF);
+        tickUntil(&ppu, 11, 0);
+
+        try expectRowOnLine(&ppu, row_on_line_10, 10);
+    }
 }

@@ -345,9 +345,9 @@ const Register = enum(u10) {
 
 fn readRegister(board: *const Board, aligned: u32) u16 {
     return switch (Register.at(aligned)) {
-        .display_control => board.ppu.displayControl(),
-        .display_status => board.ppu.displayStatus(),
-        .vertical_count => board.ppu.verticalCount(),
+        .display_control => board.ppu.readRegister(.display_control).?,
+        .display_status => board.ppu.readRegister(.display_status).?,
+        .vertical_count => board.ppu.readRegister(.vertical_count).?,
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -375,7 +375,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     switch (Register.at(aligned)) {
         .display_control => board.writeDisplayControl(value, mask),
-        .display_status => board.ppu.writeDisplayStatus(value, mask),
+        .display_status => board.ppu.writeRegister(.display_status, value, mask),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -420,7 +420,7 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
 // GBATEK, "LCD I/O Display Control": bit 3 "can be set only by BIOS opcodes"; clearing it is taken the same way.
 fn writeDisplayControl(board: *Board, value: u16, mask: u16) void {
     const bios_only: u16 = 0x0008;
-    board.ppu.writeDisplayControl(value, if (board.executing_bios) mask else mask & ~bios_only);
+    board.ppu.writeRegister(.display_control, value, if (board.executing_bios) mask else mask & ~bios_only);
 }
 
 // GBATEK, "GBA System Control"; NanoBoyAdvance hw-test, "haltcnt", for the BIOS-only writes. Stop (bit 15) is not built.
