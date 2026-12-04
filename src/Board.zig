@@ -1963,12 +1963,14 @@ test "either cycle of a 32-bit access to video memory repeats, the second as wel
 test "an access waits only for the memory it addresses, and never for the object attributes" {
     var palette_in_use = displayingAtCycle(mode_0, palette_read_cycle);
     var video_ram_in_use = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
-    var attributes = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+    var attributes_at_fetch = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+    var attributes_at_palette_read = displayingAtCycle(mode_0, palette_read_cycle);
 
-    try expectEqual(.{ 1, 1, 1 }, .{
+    try expectEqual(.{ 1, 1, 1, 1 }, .{
         cyclesOf(&palette_in_use, u16, video_ram_address, .nonsequential),
         cyclesOf(&video_ram_in_use, u16, palette_address, .nonsequential),
-        cyclesOf(&attributes, u16, object_attributes_address, .nonsequential),
+        cyclesOf(&attributes_at_fetch, u16, object_attributes_address, .nonsequential),
+        cyclesOf(&attributes_at_palette_read, u16, object_attributes_address, .nonsequential),
     });
 }
 
@@ -2006,6 +2008,22 @@ test "a transfer's write to video RAM repeats a cycle in which the display fetch
     try expectEqual(1 + (1 + 2) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
     try expectEqual(0x1234, board.load(u16, video_ram_address));
     try expectEqual(1 + (1 + 1) + 1 + 1, cyclesWaitingOutOneUnit(bitmap_fetch_cycle - transfer_write_after_start + 1, 0x0300_0000, video_ram_address, 0));
+}
+
+test "a transfer's write to the palette repeats a cycle in which the display reads the palette" {
+    var waiting = displayingAtCycle(mode_0, palette_read_cycle - transfer_write_after_start);
+    var late = displayingAtCycle(mode_0, palette_read_cycle - transfer_write_after_start + 1);
+
+    for ([_]*Board{ &waiting, &late }) |board| {
+        startTransfer(board, 0, 0x0300_0000, palette_address, 1, 0);
+        board.internal();
+        board.internal();
+    }
+
+    try expectEqual(.{ 1 + (1 + 2) + 1 + 1, 1 + (1 + 1) + 1 + 1 }, .{
+        cyclesOf(&waiting, u8, 0x0300_0000, .nonsequential),
+        cyclesOf(&late, u8, 0x0300_0000, .nonsequential),
+    });
 }
 
 test "a transfer's read from video RAM repeats a cycle in which the display fetches a bitmap pixel" {
