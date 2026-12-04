@@ -1897,6 +1897,21 @@ test "a video register that does not read back reads open bus, and so does the s
     try expectEqual(0x5678, board.read(u16, 0x0400_0058, .nonsequential));
 }
 
+test "each background's control is at 0x08 + 2b of the video registers and its two scrolls are at 0x10 + 4b" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    for ([_]u32{ 0, 1, 2, 3 }) |background| {
+        board.write(u16, 0x0400_0008 + 2 * background, .nonsequential, @intCast(0x0100 + background));
+        board.write(u16, 0x0400_0010 + 4 * background, .nonsequential, @intCast(0x0010 + background));
+        board.write(u16, 0x0400_0012 + 4 * background, .nonsequential, @intCast(0x0020 + background));
+    }
+
+    for ([_]u32{ 0, 1, 2, 3 }) |background| {
+        const written = board.ppu.backgrounds[background];
+        try expectEqual(.{ 0x0100 + background, 0x0010 + background, 0x0020 + background }, .{ @backingInt(written.control), written.scroll_x, written.scroll_y });
+        try expectEqual(0x0100 + background, board.read(u16, 0x0400_0008 + 2 * background, .nonsequential));
+    }
+}
+
 test "writes to the video registers and video RAM draw background 2 into the frame" {
     const background_2_pa_address = 0x0400_0020;
     const background_2_x_address = 0x0400_0028;

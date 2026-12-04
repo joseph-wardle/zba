@@ -7,8 +7,10 @@ display_control: DisplayControl,
 display_status: DisplayStatus,
 line: u8,
 cycle: u11,
+backgrounds: [4]Background,
+text_fetches: [4]TextFetch,
 background_2_affine: AffineFetch,
-background_2_line: [width]BackgroundPixel,
+background_lines: [4][width]BackgroundPixel,
 used: Used,
 frame: [height][width]Colour,
 palette: [0x400]u8,
@@ -22,9 +24,8 @@ const DisplayControl = packed struct(u16) {
     bitmap_frame: u1,
     unbuilt_bits_5_to_6: u2,
     forced_blank: bool,
-    unbuilt_bits_8_to_9: u2,
-    background_2_enabled: bool,
-    unbuilt_bits_11_to_15: u5,
+    backgrounds_enabled: u4,
+    unbuilt_bits_12_to_15: u4,
 };
 
 // GBATEK, "LCD I/O Interrupts and Status".
@@ -44,6 +45,18 @@ pub const Register = enum(u10) {
     display_control = 0x00,
     display_status = 0x04,
     vertical_count = 0x06,
+    background_0_control = 0x08,
+    background_1_control = 0x0A,
+    background_2_control = 0x0C,
+    background_3_control = 0x0E,
+    background_0_scroll_x = 0x10,
+    background_0_scroll_y = 0x12,
+    background_1_scroll_x = 0x14,
+    background_1_scroll_y = 0x16,
+    background_2_scroll_x = 0x18,
+    background_2_scroll_y = 0x1A,
+    background_3_scroll_x = 0x1C,
+    background_3_scroll_y = 0x1E,
     background_2_pa = 0x20,
     background_2_pb = 0x22,
     background_2_pc = 0x24,
@@ -78,6 +91,8 @@ pub const Background = struct {
     control: BackgroundControl,
     scroll_x: u9,
     scroll_y: u9,
+
+    const power_on: Background = .{ .control = @fromBackingInt(0), .scroll_x = 0, .scroll_y = 0 };
 };
 
 // GBATEK, "LCD I/O BG Control".
@@ -130,8 +145,10 @@ pub fn powerOn() Ppu {
         .display_status = @fromBackingInt(0),
         .line = 0,
         .cycle = 0,
+        .backgrounds = @splat(.power_on),
+        .text_fetches = @splat(.powerOn()),
         .background_2_affine = .powerOn(),
-        .background_2_line = @splat(.transparent),
+        .background_lines = @splat(@splat(.transparent)),
         .used = .{},
         .frame = @splat(@splat(.black)),
         .palette = @splat(0),
@@ -145,6 +162,7 @@ pub fn tick(ppu: *Ppu) Events {
     const ending_cycle = ppu.cycle;
     ppu.used = .{};
     if (ppu.line < height) {
+        ppu.fetchText(ending_cycle);
         if (slotStartingAt(34, ending_cycle)) |slot| ppu.fetchBackground2(slot);
         if (slotStartingAt(46, ending_cycle)) |x| ppu.frame[ppu.line][x] = ppu.composite(x);
     }
@@ -158,7 +176,8 @@ pub fn tick(ppu: *Ppu) Events {
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             if (ppu.line < height) {
                 ppu.background_2_affine.lineBegins(ppu.line == 0);
-                ppu.background_2_line = @splat(.transparent);
+                for (&ppu.text_fetches) |*fetch| fetch.lineBegins();
+                ppu.background_lines = @splat(@splat(.transparent));
             }
             status.horizontal_blank = false;
             status.vertical_blank = ppu.line >= 160 and ppu.line < 227;
@@ -191,9 +210,30 @@ fn slotStartingAt(first: u11, cycle: u11) ?usize {
     return (cycle - first) / 4;
 }
 
+// NanoBoyAdvance hw-docs, "ppu/background"; NanoBoyAdvance, "src/nba/src/hw/ppu/background.inl", for the last map entries of a line.
+fn fetchText(ppu: *Ppu, cycle: u11) void {
+    if (cycle < 3) return;
+    const background = (cycle - 3) % 4;
+    const slot = (cycle - 3) / 4;
+    const control = ppu.display_control;
+    const is_text = control.mode == 0 or (control.mode == 1 and background < 2);
+    if (!is_text or !ppu.backgroundEnabled(background) or control.forced_blank) return;
+
+    const map_fetch: TextFetch.MapFetch = if (cycle < 1003) .kept else if (cycle < 1006) .dropped else .none;
+    const fetched = ppu.text_fetches[background].fetchSlot(@intCast(slot), map_fetch, ppu.backgrounds[background], ppu.line, &ppu.video_ram);
+    if (fetched.read_video_ram) ppu.used.background_video_ram = true;
+    if (slot < TextFetch.first_displayed_slot) return;
+    const x = slot - TextFetch.first_displayed_slot;
+    if (x < width) ppu.background_lines[background][x] = fetched.pixel;
+}
+
+fn backgroundEnabled(ppu: *const Ppu, background: usize) bool {
+    return ppu.display_control.backgrounds_enabled >> @intCast(background) & 1 != 0;
+}
+
 fn fetchBackground2(ppu: *Ppu, slot: usize) void {
     const control = ppu.display_control;
-    if (!control.background_2_enabled) return;
+    if (!ppu.backgroundEnabled(2)) return;
     const bitmap: AffineFetch.Bitmap = switch (control.mode) {
         3 => .colours_240_by_160,
         4 => .palette_indices_240_by_160,
@@ -203,23 +243,33 @@ fn fetchBackground2(ppu: *Ppu, slot: usize) void {
     const pixel = ppu.background_2_affine.fetchBitmap(bitmap, control.bitmap_frame, &ppu.video_ram);
     if (control.forced_blank) return;
     ppu.used.background_video_ram = true;
-    if (slot < width) ppu.background_2_line[slot] = pixel;
+    if (slot < width) ppu.background_lines[2][slot] = pixel;
 }
 
 fn background2IsAffine(ppu: *const Ppu) bool {
     const control = ppu.display_control;
-    return control.background_2_enabled and control.mode >= 1 and control.mode <= 5;
+    return ppu.backgroundEnabled(2) and control.mode >= 1 and control.mode <= 5;
 }
 
 fn composite(ppu: *Ppu, x: usize) Colour {
-    const control = ppu.display_control;
-    if (control.forced_blank) return .white;
-    const pixel: BackgroundPixel = if (control.background_2_enabled) ppu.background_2_line[x] else .transparent;
-    return switch (pixel) {
+    if (ppu.display_control.forced_blank) return .white;
+    return switch (ppu.frontPixel(x)) {
         .colour => |colour| colour,
         .palette_index => |index| ppu.paletteEntry(index),
         .transparent => ppu.paletteEntry(0),
     };
+}
+
+// GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front".
+fn frontPixel(ppu: *const Ppu, x: usize) BackgroundPixel {
+    for (0..4) |priority| {
+        for (0..4) |background| {
+            if (!ppu.backgroundEnabled(background) or ppu.backgrounds[background].control.priority != priority) continue;
+            const pixel = ppu.background_lines[background][x];
+            if (pixel != .transparent) return pixel;
+        }
+    }
+    return .transparent;
 }
 
 fn paletteEntry(ppu: *Ppu, index: u8) Colour {
@@ -241,6 +291,10 @@ pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
         .display_control => @backingInt(ppu.display_control),
         .display_status => @backingInt(ppu.display_status),
         .vertical_count => ppu.line,
+        .background_0_control => @backingInt(ppu.backgrounds[0].control),
+        .background_1_control => @backingInt(ppu.backgrounds[1].control),
+        .background_2_control => @backingInt(ppu.backgrounds[2].control),
+        .background_3_control => @backingInt(ppu.backgrounds[3].control),
         else => null,
     };
 }
@@ -250,6 +304,18 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
     switch (register) {
         .display_control => ppu.display_control = @fromBackingInt(merged(@backingInt(ppu.display_control), value, mask)),
         .display_status => ppu.display_status = @fromBackingInt(merged(@backingInt(ppu.display_status), value, mask & 0xFF38)),
+        .background_0_control => ppu.writeBackgroundControl(0, value, mask),
+        .background_1_control => ppu.writeBackgroundControl(1, value, mask),
+        .background_2_control => ppu.writeBackgroundControl(2, value, mask),
+        .background_3_control => ppu.writeBackgroundControl(3, value, mask),
+        .background_0_scroll_x => writeScroll(&ppu.backgrounds[0].scroll_x, value, mask),
+        .background_0_scroll_y => writeScroll(&ppu.backgrounds[0].scroll_y, value, mask),
+        .background_1_scroll_x => writeScroll(&ppu.backgrounds[1].scroll_x, value, mask),
+        .background_1_scroll_y => writeScroll(&ppu.backgrounds[1].scroll_y, value, mask),
+        .background_2_scroll_x => writeScroll(&ppu.backgrounds[2].scroll_x, value, mask),
+        .background_2_scroll_y => writeScroll(&ppu.backgrounds[2].scroll_y, value, mask),
+        .background_3_scroll_x => writeScroll(&ppu.backgrounds[3].scroll_x, value, mask),
+        .background_3_scroll_y => writeScroll(&ppu.backgrounds[3].scroll_y, value, mask),
         .background_2_pa => background_2.x.writeStepPerPixel(value, mask),
         .background_2_pb => background_2.x.writeStepPerLine(value, mask),
         .background_2_pc => background_2.y.writeStepPerPixel(value, mask),
@@ -260,6 +326,17 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
         .background_2_y_high => background_2.y.writeReference(.high, value, mask),
         else => {},
     }
+}
+
+// GBATEK, "LCD I/O BG Control": bit 13 is "not used" on backgrounds 0 and 1.
+fn writeBackgroundControl(ppu: *Ppu, background: usize, value: u16, mask: u16) void {
+    const writable: u16 = if (background < 2) 0xDFFF else 0xFFFF;
+    const control = &ppu.backgrounds[background].control;
+    control.* = @fromBackingInt(merged(@backingInt(control.*), value, mask & writable));
+}
+
+fn writeScroll(scroll: *u9, value: u16, mask: u16) void {
+    scroll.* = @truncate(merged(scroll.*, value, mask));
 }
 
 fn merged(old: u16, value: u16, mask: u16) u16 {
@@ -351,10 +428,6 @@ fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
         raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
     }
     return raised;
-}
-
-test {
-    _ = TextFetch;
 }
 
 test "power-on leaves the display at the start of line 0 with its status zero" {
@@ -689,7 +762,10 @@ test "a byte written to the object attributes is dropped" {
     try expectEqual(0x1234, ppu.readObjectAttributes(u16, 0x20));
 }
 
+const background_enables = [4]u16{ 0x0100, 0x0200, 0x0400, 0x0800 };
 const background_2_enable = 0x0400;
+const background_3_enable = 0x0800;
+const all_backgrounds = 0x0F00;
 const forced_blank = 0x0080;
 const second_bitmap_frame = 0x0010;
 
@@ -734,13 +810,17 @@ test "power-on leaves the frame black and neither memory used" {
     try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
 }
 
-test "only the display control, the display status and the vertical count read back" {
+test "only the display control, the display status, the vertical count and the four background controls read back" {
     var ppu: Ppu = .powerOn();
 
     for (0..0x400) |offset| {
         const register: Register = @fromBackingInt(@as(u10, @intCast(offset)));
         ppu.writeRegister(register, 0xFFFF, 0xFFFF);
-        const reads_back = register == .display_control or register == .display_status or register == .vertical_count;
+        const reads_back = switch (register) {
+            .display_control, .display_status, .vertical_count => true,
+            .background_0_control, .background_1_control, .background_2_control, .background_3_control => true,
+            else => false,
+        };
         try expectEqual(reads_back, ppu.readRegister(register) != null);
     }
     try expectEqual(0, ppu.readRegister(.vertical_count).?);
@@ -807,8 +887,8 @@ test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with pa
     try expectEqual(expected, ppu.frame);
 }
 
-test "with background 2 off, or in a mode with no bitmap, the frame is palette entry 0 and video RAM is not used" {
-    for ([_]u16{ 3, background_2_enable | 0, background_2_enable | 1, background_2_enable | 2, background_2_enable | 6, background_2_enable | 7 }) |control| {
+test "with every background off, or on in a mode that does not draw it, the frame is palette entry 0 and video RAM is not used" {
+    for ([_]u16{ 0, 3, background_2_enable | background_3_enable | 1, all_backgrounds | 2, all_backgrounds & ~@as(u16, background_2_enable) | 3, all_backgrounds | 6, all_backgrounds | 7 }) |control| {
         var ppu: Ppu = .powerOn();
         ppu.writeRegister(.display_control, control, 0xFFFF);
         ppu.writePalette(u16, 0, 0x001F);
@@ -822,13 +902,16 @@ test "with background 2 off, or in a mode with no bitmap, the frame is palette e
 }
 
 test "forced blank draws white and uses neither memory" {
-    var ppu = showingBackground2Unscaled(4 | forced_blank);
-    ppu.writePalette(u16, 0, 0x001F);
+    for ([_]u16{ background_2_enable | 4, all_backgrounds | 0 }) |control| {
+        var ppu: Ppu = .powerOn();
+        ppu.writeRegister(.display_control, control | forced_blank, 0xFFFF);
+        ppu.writePalette(u16, 0, 0x001F);
 
-    const used = usedWhileTicking(&ppu, 228 * 1232);
+        const used = usedWhileTicking(&ppu, 228 * 1232);
 
-    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
-    try expectEqual(MemoriesUsed{}, used);
+        try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+        try expectEqual(MemoriesUsed{}, used);
+    }
 }
 
 test "forced blank ending within a line leaves the rest of the line's pixels in their columns" {
@@ -967,4 +1050,236 @@ test "the line start does not step on a line that ends with background 2 off or 
 
         try expectRowOnLine(&ppu, row_on_line_10, 10);
     }
+}
+
+const control_registers = [4]Register{ .background_0_control, .background_1_control, .background_2_control, .background_3_control };
+const scroll_x_registers = [4]Register{ .background_0_scroll_x, .background_1_scroll_x, .background_2_scroll_x, .background_3_scroll_x };
+const scroll_y_registers = [4]Register{ .background_0_scroll_y, .background_1_scroll_y, .background_2_scroll_y, .background_3_scroll_y };
+
+const map_block_1 = 0x0100;
+const map_block_1_start = 0x800;
+const tile_size = 0x20;
+
+fn showingText(background: usize) Ppu {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_control, background_enables[background], 0xFFFF);
+    ppu.writeRegister(control_registers[background], map_block_1, 0xFFFF);
+    return ppu;
+}
+
+fn showingFourPlainBackgrounds() Ppu {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_control, all_backgrounds, 0xFFFF);
+    ppu.writePalette(u16, 0, 0x7FFF);
+    for (0..4) |background| {
+        const number: u16 = @intCast(background + 1);
+        ppu.writeRegister(control_registers[background], number << 8, 0xFFFF);
+        ppu.writePalette(u16, 2 * number, number);
+        for (0..8) |row| ppu.writeVideoRam(u32, @intCast(tile_size * number + 4 * row), 0x1111_1111 * @as(u32, number));
+        for (0..0x400) |entry| ppu.writeVideoRam(u16, @intCast(0x800 * number + 2 * entry), number);
+    }
+    return ppu;
+}
+
+fn colourOfPlainBackground(background: u16) Colour {
+    return .fromHalfword(background + 1);
+}
+
+test "power-on leaves every background's control and scroll zero" {
+    const ppu: Ppu = .powerOn();
+
+    for (ppu.backgrounds) |background| {
+        try expectEqual(.{ 0, 0, 0 }, .{ @backingInt(background.control), background.scroll_x, background.scroll_y });
+    }
+}
+
+// GBATEK, "LCD I/O BG Control".
+test "a background control reads back what is written, less bit 13 on backgrounds 0 and 1, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+
+    for (control_registers, [_]u16{ 0xDFFF, 0xDFFF, 0xFFFF, 0xFFFF }) |register, every_bit| {
+        ppu.writeRegister(register, 0xFFFF, 0xFFFF);
+        try expectEqual(every_bit, ppu.readRegister(register).?);
+        ppu.writeRegister(register, 0x1234, 0xFF00);
+        try expectEqual(0x12FF, ppu.readRegister(register).?);
+        ppu.writeRegister(register, 0x0000, 0x00FF);
+        try expectEqual(0x1200, ppu.readRegister(register).?);
+    }
+}
+
+// GBATEK, "LCD I/O BG Scrolling".
+test "each background has a horizontal and a vertical scroll of 9 bits, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+    for (0..4) |background| {
+        ppu.writeRegister(scroll_x_registers[background], @intCast(0xFE10 + background), 0xFFFF);
+        ppu.writeRegister(scroll_y_registers[background], @intCast(0xFF20 + background), 0xFFFF);
+    }
+
+    for (ppu.backgrounds, 0..) |background, number| {
+        try expectEqual(.{ 0x010 + number, 0x120 + number }, .{ background.scroll_x, background.scroll_y });
+    }
+
+    ppu.writeRegister(.background_0_scroll_x, 0xFFFF, 0xFF00);
+    ppu.writeRegister(.background_0_scroll_y, 0x0000, 0xFF00);
+    try expectEqual(.{ 0x110, 0x020 }, .{ ppu.backgrounds[0].scroll_x, ppu.backgrounds[0].scroll_y });
+}
+
+// GBATEK, "LCD I/O Display Control", "LCD VRAM BG Screen Data Format (BG Map)".
+test "modes 0 and 1 draw a text background's tiles where its map and its scroll put them" {
+    for ([_]struct { u16, usize }{ .{ 0, 0 }, .{ 0, 1 }, .{ 0, 2 }, .{ 0, 3 }, .{ 1, 0 }, .{ 1, 1 } }) |case| {
+        const mode, const background = case;
+        var ppu = showingText(background);
+        ppu.writeRegister(.display_control, mode, 0x00FF);
+        ppu.writePalette(u16, 0, 0x001F);
+        ppu.writePalette(u16, 2 * 1, 0x7FFF);
+        ppu.writeVideoRam(u16, map_block_1_start + 2 * (32 * 3 + 5), 1);
+        ppu.writeVideoRam(u16, tile_size + 4 * 2 + 2, 0x0100);
+        var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+        expected[3 * 8 + 2][5 * 8 + 6] = .white;
+
+        tickTimes(&ppu, 228 * 1232);
+        try expectEqual(expected, ppu.frame);
+
+        ppu.writeRegister(scroll_x_registers[background], 3, 0xFFFF);
+        ppu.writeRegister(scroll_y_registers[background], 5, 0xFFFF);
+        expected[3 * 8 + 2][5 * 8 + 6] = .fromHalfword(0x001F);
+        expected[3 * 8 + 2 - 5][5 * 8 + 6 - 3] = .white;
+
+        tickTimes(&ppu, 228 * 1232);
+        try expectEqual(expected, ppu.frame);
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "text background b reads its first map entry in cycle 31 + b of a drawn line and that tile's halfwords in cycles 35 + b and 51 + b" {
+    for (0..4) |background| {
+        var ppu = showingText(background);
+        tickTimes(&ppu, 5 * 1232);
+
+        for (0..63) |cycle| {
+            _ = ppu.tick();
+            const fetches = cycle == 31 + background or cycle == 35 + background or cycle == 51 + background;
+            try expectEqual(fetches, ppu.usedVideoRam(0));
+        }
+
+        tickUntil(&ppu, 160, 0);
+        try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 68 * 1232));
+        try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 31 + 2 * 31 }, usedWhileTicking(&ppu, 1232));
+    }
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/background.inl".
+test "a map entry is kept until cycle 1002, read and dropped until 1005 and not read after, and a kept entry's tile is read into horizontal blank" {
+    for ([_]struct { usize, u16, []const usize }{
+        .{ 0, 0, &.{ 995, 1011 } },
+        .{ 0, 6, &.{ 999, 1003, 1019 } },
+        .{ 3, 6, &.{ 1002, 1006, 1022 } },
+        .{ 0, 5, &.{1003} },
+        .{ 2, 5, &.{ 993, 1005 } },
+        .{ 3, 5, &.{994} },
+    }) |case| {
+        const background, const scroll_x, const reads = case;
+        var ppu = showingText(background);
+        ppu.writeRegister(scroll_x_registers[background], scroll_x, 0xFFFF);
+        tickTimes(&ppu, 992);
+
+        for (992..1232) |cycle| {
+            _ = ppu.tick();
+            var reads_now = false;
+            for (reads) |read| reads_now = reads_now or read == cycle;
+            try expectEqual(reads_now, ppu.usedVideoRam(0));
+        }
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "text background b reads the halfword that begins at pixel x as cycle 35 + b + 4x ends" {
+    var ppu = showingText(1);
+    ppu.writePalette(u16, 2 * 1, 0x1111);
+    ppu.writePalette(u16, 2 * 2, 0x2222);
+    const row_5_of_tile_0 = 4 * 5;
+
+    tickUntil(&ppu, 5, 35 + 1 + 4 * 8);
+    ppu.writeVideoRam(u16, row_5_of_tile_0, 0x0001);
+    tickTimes(&ppu, 1);
+    ppu.writeVideoRam(u16, row_5_of_tile_0, 0x0002);
+    tickUntil(&ppu, 6, 0);
+
+    try expectEqual(.{ Colour.fromHalfword(0x1111), Colour.fromHalfword(0x2222) }, .{ ppu.frame[5][8], ppu.frame[5][16] });
+}
+
+test "a text background turned off for a slot leaves that pixel transparent and goes on with the tile it had" {
+    var ppu = showingText(0);
+    ppu.writePalette(u16, 0, 0x7FFF);
+    for (1..9) |index| ppu.writePalette(u16, @intCast(2 * index), @intCast(index));
+    ppu.writeVideoRam(u32, 0, 0x8765_4321);
+
+    tickUntil(&ppu, 0, 35 + 4 * 1);
+    ppu.writeRegister(.display_control, 0, all_backgrounds);
+    tickTimes(&ppu, 1);
+    ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+    tickUntil(&ppu, 1, 0);
+
+    const drawn = ppu.frame[0];
+    try expectEqual(.{ Colour.fromHalfword(1), Colour.white, Colour.fromHalfword(2), Colour.fromHalfword(3), Colour.fromHalfword(5) }, .{ drawn[0], drawn[1], drawn[2], drawn[3], drawn[4] });
+}
+
+test "a text background turned on as a line begins has no tile from the line before" {
+    var ppu = showingText(0);
+
+    tickUntil(&ppu, 0, 500);
+    ppu.writeRegister(.display_control, 0, all_backgrounds);
+    tickUntil(&ppu, 1, 0);
+    ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+
+    try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 31));
+    try expectEqual(MemoriesUsed{ .video_ram = 1 }, usedWhileTicking(&ppu, 1));
+}
+
+// GBATEK, "LCD I/O BG Control".
+test "the background in front has the lowest priority value, then the lowest number, of those that are on" {
+    for ([_]struct { [4]u16, u16, ?u16 }{
+        .{ .{ 0, 0, 0, 0 }, all_backgrounds, 0 },
+        .{ .{ 3, 2, 1, 0 }, all_backgrounds, 3 },
+        .{ .{ 1, 0, 0, 1 }, all_backgrounds, 1 },
+        .{ .{ 2, 3, 1, 1 }, all_backgrounds, 2 },
+        .{ .{ 0, 1, 2, 3 }, all_backgrounds & ~background_enables[0], 1 },
+        .{ .{ 3, 3, 3, 0 }, all_backgrounds & ~background_enables[3], 0 },
+        .{ .{ 0, 0, 0, 0 }, 0, null },
+    }) |case| {
+        const priorities, const enables, const in_front = case;
+        var ppu = showingFourPlainBackgrounds();
+        ppu.writeRegister(.display_control, enables, all_backgrounds);
+        for (control_registers, priorities) |register, priority| ppu.writeRegister(register, priority, 0x0003);
+
+        tickTimes(&ppu, 228 * 1232);
+
+        const colour: Colour = if (in_front) |background| colourOfPlainBackground(background) else .white;
+        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+    }
+}
+
+test "a transparent pixel shows the background behind it, and palette entry 0 behind them all" {
+    const empty_map_block = 0x0500;
+    var ppu = showingFourPlainBackgrounds();
+
+    ppu.writeRegister(.background_0_control, empty_map_block, 0xFFFF);
+    ppu.writeRegister(.background_1_control, empty_map_block, 0xFFFF);
+    tickTimes(&ppu, 228 * 1232);
+    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(2)))), ppu.frame);
+
+    ppu.writeRegister(.background_2_control, empty_map_block, 0xFFFF);
+    ppu.writeRegister(.background_3_control, empty_map_block, 0xFFFF);
+    tickTimes(&ppu, 228 * 1232);
+    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+}
+
+test "a priority written within a line orders the backgrounds from the next pixel drawn" {
+    var ppu = showingFourPlainBackgrounds();
+
+    tickUntil(&ppu, 1, 46 + 4 * 100);
+    ppu.writeRegister(.background_0_control, 1, 0x0003);
+    tickUntil(&ppu, 2, 0);
+
+    try expectEqual(.{ colourOfPlainBackground(0), colourOfPlainBackground(1) }, .{ ppu.frame[1][99], ppu.frame[1][100] });
 }
