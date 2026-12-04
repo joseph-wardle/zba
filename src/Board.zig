@@ -120,6 +120,7 @@ fn transferCycle(board: *Board) void {
         });
     }
     board.tick();
+    if (board.transferWaits()) return;
     switch (board.dma.endCycle()) {
         .nothing => {},
         .load => |unit| board.dma.keep(switch (unit.width) {
@@ -136,7 +137,7 @@ fn transferCycle(board: *Board) void {
 fn tick(board: *Board) void {
     const timer_interrupts = board.timers.tick(board.cycles);
     const video = board.ppu.tick();
-    const dma_interrupts = board.dma.tick(video.dma_signal);
+    const dma_interrupts = board.dma.tick(video.dma_signal, board.transferWaits());
     board.interrupts.tick(.{
         .vertical_blank = video.interrupts.vertical_blank,
         .horizontal_blank = video.interrupts.horizontal_blank,
@@ -197,6 +198,11 @@ fn displayUsedMemoryAt(board: *const Board, address: u32) bool {
         .video_ram => board.ppu.usedVideoRam(address),
         else => false,
     };
+}
+
+fn transferWaits(board: *const Board) bool {
+    const address = board.dma.addressInFlight() orelse return false;
+    return board.displayUsedMemoryAt(address);
 }
 
 // GBATEK, "GBA Memory Map".
@@ -1975,5 +1981,66 @@ test "no access waits under forced blank, in horizontal blank or in vertical bla
         cyclesOf(&blanked, u16, palette_address, .nonsequential),
         cyclesOf(&horizontal_blank, u16, palette_address, .nonsequential),
         cyclesOf(&vertical_blank, u16, palette_address, .nonsequential),
+    });
+}
+
+const transfer_read_after_start = 3 + 2 + 1;
+const transfer_write_after_start = transfer_read_after_start + 1;
+
+fn cyclesWaitingOutOneUnit(start: u64, source: u32, destination: u32, control: u16) u64 {
+    var board = displayingAtCycle(mode_3_with_background_2, start);
+    startTransfer(&board, 0, source, destination, 1, control);
+    board.internal();
+    board.internal();
+    return cyclesOf(&board, u8, 0x0300_0000, .nonsequential);
+}
+
+test "a transfer's write to video RAM repeats a cycle in which the display fetches a bitmap pixel, then stores its unit" {
+    var board = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle - transfer_write_after_start);
+    board.store(u16, 0x0300_0000, 0x1234);
+
+    startTransfer(&board, 0, 0x0300_0000, video_ram_address, 1, 0);
+    board.internal();
+    board.internal();
+
+    try expectEqual(1 + (1 + 2) + 1 + 1, cyclesOf(&board, u8, 0x0300_0000, .nonsequential));
+    try expectEqual(0x1234, board.load(u16, video_ram_address));
+    try expectEqual(1 + (1 + 1) + 1 + 1, cyclesWaitingOutOneUnit(bitmap_fetch_cycle - transfer_write_after_start + 1, 0x0300_0000, video_ram_address, 0));
+}
+
+test "a transfer's read from video RAM repeats a cycle in which the display fetches a bitmap pixel" {
+    const reading_at_fetch = bitmap_fetch_cycle - transfer_read_after_start;
+
+    try expectEqual(.{ 1 + (2 + 1) + 1 + 1, 1 + (1 + 1) + 1 + 1 }, .{
+        cyclesWaitingOutOneUnit(reading_at_fetch, video_ram_address, 0x0300_0100, 0),
+        cyclesWaitingOutOneUnit(reading_at_fetch + 1, video_ram_address, 0x0300_0100, 0),
+    });
+}
+
+test "either cycle of a transfer's 32-bit write to video RAM repeats, the second as well as the first" {
+    const first_at_fetch = bitmap_fetch_cycle - transfer_write_after_start;
+
+    try expectEqual(.{ 1 + (1 + 3) + 1 + 1, 1 + (1 + 3) + 1 + 1, 1 + (1 + 2) + 1 + 1 }, .{
+        cyclesWaitingOutOneUnit(first_at_fetch, 0x0300_0000, video_ram_address, dma_words),
+        cyclesWaitingOutOneUnit(first_at_fetch - 1, 0x0300_0000, video_ram_address, dma_words),
+        cyclesWaitingOutOneUnit(first_at_fetch + 1, 0x0300_0000, video_ram_address, dma_words),
+    });
+}
+
+fn stepsUntilATransferToVideoRamWakes(start: u64) !usize {
+    var board = displayingAtCycle(mode_3_with_background_2, start);
+    _ = board.fetch(u32, 0x0000_0000, .nonsequential);
+    board.write(u16, interrupt_enable_address, .nonsequential, dma_0_interrupt);
+    startTransfer(&board, 0, 0x0300_0000, video_ram_address, 1, dma_interrupt);
+    board.write(u8, halt_address, .nonsequential, 0x00);
+    return stepsUntilResumed(&board);
+}
+
+test "a transfer whose last write waits raises its interrupt a cycle later" {
+    const halted_write_at_fetch = bitmap_fetch_cycle - transfer_write_after_start - 2;
+
+    try expectEqual(.{ 7, 6 }, .{
+        try stepsUntilATransferToVideoRamWakes(halted_write_at_fetch),
+        try stepsUntilATransferToVideoRamWakes(halted_write_at_fetch + 1),
     });
 }
