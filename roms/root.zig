@@ -450,26 +450,30 @@ test "nba ppu vram-mirror" {
 const status_irq_dma = @embedFile("nba/status-irq-dma.gba");
 const status_irq_dma_counters_address = 0x0300_33C4;
 const status_irq_dma_key_poll_address = 0x0800_1602;
-const status_irq_dma_cycle_deadline = 1_200_000_000;
+const menu_cycle_deadline = 1_200_000_000;
 
 // NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
-fn press(machine: *zba.Machine, keys: zba.Machine.Keys) !void {
+fn press(machine: *zba.Machine, keys: zba.Machine.Keys, key_poll_address: u32) !void {
     machine.board.keypad.held = keys;
-    try runPast(machine, status_irq_dma_key_poll_address);
+    try runPast(machine, key_poll_address);
     machine.board.keypad.held = .{};
-    try runPast(machine, status_irq_dma_key_poll_address);
+    try runPast(machine, key_poll_address);
 }
 
 fn runPast(machine: *zba.Machine, address: u32) !void {
-    try runTo(machine, address, status_irq_dma_cycle_deadline);
+    try runTo(machine, address, menu_cycle_deadline);
     machine.step();
+}
+
+fn chooseMenuEntry(machine: *zba.Machine, entry: usize, key_poll_address: u32) !void {
+    for (0..entry) |_| try press(machine, .{ .down = true }, key_poll_address);
+    try press(machine, .{ .a = true }, key_poll_address);
 }
 
 fn menuEntryCounters(entry: usize, finish_address: u32) ![2]u32 {
     var machine = try boot(status_irq_dma, .none);
-    for (0..entry) |_| try press(&machine, .{ .down = true });
-    try press(&machine, .{ .a = true });
-    try runTo(&machine, finish_address, status_irq_dma_cycle_deadline);
+    try chooseMenuEntry(&machine, entry, status_irq_dma_key_poll_address);
+    try runTo(&machine, finish_address, menu_cycle_deadline);
     return counters(&machine, status_irq_dma_counters_address);
 }
 
@@ -487,6 +491,40 @@ test "nba ppu status-irq-dma, IRQ (IF)" {
 
 test "nba ppu status-irq-dma, DMA" {
     try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(3, 0x0800_08D4));
+}
+
+const ram_access_timing = @embedFile("nba/ram-access-timing.gba");
+const ram_access_timing_key_poll_address = 0x0800_1876;
+const ram_access_timing_cycles = 1231;
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM saves one byte for each cycle of a line, 1 where its access waited.
+fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
+    var machine = try boot(ram_access_timing, .static_ram);
+    for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
+    try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
+    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+}
+
+fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles]u8 {
+    var waits: [ram_access_timing_cycles]u8 = @splat(0);
+    for (0..count) |index| waits[first + 4 * index] = 1;
+    return waits;
+}
+
+test "nba ppu ram-access-timing, Mode 3" {
+    try std.testing.expectEqual(waitingEveryFourthCycle(173, 243), try accessWaits(&.{2}));
+}
+
+test "nba ppu ram-access-timing, Mode 5" {
+    try std.testing.expectEqual(waitingEveryFourthCycle(173, 243), try accessWaits(&.{4}));
+}
+
+test "nba ppu ram-access-timing, PRAM (OFF)" {
+    try std.testing.expectEqual(waitingEveryFourthCycle(185, 240), try accessWaits(&.{ 5, 0 }));
+}
+
+test "nba ppu ram-access-timing, PRAM Mode 3" {
+    try std.testing.expectEqual(waitingEveryFourthCycle(0, 0), try accessWaits(&.{ 5, 9 }));
 }
 
 fn runToLine(machine: *zba.Machine, line: u8) !void {

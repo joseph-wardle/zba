@@ -135,6 +135,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("nba/vram-mirror.gba", .{ .root_source_file = nba.path(b, "ppu/vram-mirror/vram-mirror.gba") });
     roms.addAnonymousImport("nba/status-irq-dma.gba", .{ .root_source_file = nba.path(b, "ppu/status-irq-dma/status-irq-dma.gba") });
     roms.addAnonymousImport("nba/bgx.gba", .{ .root_source_file = nba.path(b, "ppu/bgx/bgx.gba") });
+    roms.addAnonymousImport("nba/ram-access-timing.gba", .{ .root_source_file = nba.path(b, "ppu/ram-access-timing/ram-access-timing.gba") });
     roms.addAnonymousImport("emibios.bin", .{ .root_source_file = download(b, "https://github.com/coolbho3k/emibios/releases/download/0.2.1/gba_bios.bin") });
     b.step("roms", "Run test ROMs on the machine; the first run downloads them").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = roms })).step);
 }
