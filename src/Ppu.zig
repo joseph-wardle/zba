@@ -1,5 +1,6 @@
 const std = @import("std");
 const AffineFetch = @import("Ppu/AffineFetch.zig");
+const TextFetch = @import("Ppu/TextFetch.zig");
 const Ppu = @This();
 
 display_control: DisplayControl,
@@ -71,6 +72,26 @@ pub const Colour = packed struct(u15) {
     pub fn fromHalfword(halfword: u16) Colour {
         return @fromBackingInt(@as(u15, @truncate(halfword)));
     }
+};
+
+pub const Background = struct {
+    control: BackgroundControl,
+    scroll_x: u9,
+    scroll_y: u9,
+};
+
+// GBATEK, "LCD I/O BG Control".
+pub const BackgroundControl = packed struct(u16) {
+    priority: u2,
+    tile_block: u2,
+    unused: u2,
+    mosaic: bool,
+    colours: Colours,
+    map_block: u5,
+    unbuilt_bit_13: u1,
+    size: packed struct(u2) { wide: bool, tall: bool },
+
+    pub const Colours = enum(u1) { sixteen_palettes_of_16, one_palette_of_256 };
 };
 
 pub const BackgroundPixel = union(enum) {
@@ -330,6 +351,10 @@ fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
         raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
     }
     return raised;
+}
+
+test {
+    _ = TextFetch;
 }
 
 test "power-on leaves the display at the start of line 0 with its status zero" {
