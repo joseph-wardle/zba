@@ -292,9 +292,6 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
-    display_control = 0x00,
-    display_status = 0x04,
-    vertical_count = 0x06,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -344,10 +341,9 @@ const Register = enum(u10) {
 };
 
 fn readRegister(board: *const Board, aligned: u32) u16 {
+    const open_bus: u16 = @truncate(board.bus_latch >> laneShift(aligned));
+    if (Ppu.Register.at(aligned)) |register| return board.ppu.readRegister(register) orelse open_bus;
     return switch (Register.at(aligned)) {
-        .display_control => board.ppu.readRegister(.display_control).?,
-        .display_status => board.ppu.readRegister(.display_status).?,
-        .vertical_count => board.ppu.readRegister(.vertical_count).?,
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -368,14 +364,13 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .post_boot_flag_and_halt => @intFromBool(board.post_boot_flag),
         .beside_wait_control, .beside_interrupt_master_enable, .beside_post_boot_flag_and_halt => 0,
         .dma_0_count, .dma_1_count, .dma_2_count, .dma_3_count => 0,
-        else => @truncate(board.bus_latch >> laneShift(aligned)),
+        else => open_bus,
     };
 }
 
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
+    if (Ppu.Register.at(aligned)) |register| return board.writeVideoRegister(register, value, mask);
     switch (Register.at(aligned)) {
-        .display_control => board.writeDisplayControl(value, mask),
-        .display_status => board.ppu.writeRegister(.display_status, value, mask),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -418,9 +413,9 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
 }
 
 // GBATEK, "LCD I/O Display Control": bit 3 "can be set only by BIOS opcodes"; clearing it is taken the same way.
-fn writeDisplayControl(board: *Board, value: u16, mask: u16) void {
-    const bios_only: u16 = 0x0008;
-    board.ppu.writeRegister(.display_control, value, if (board.executing_bios) mask else mask & ~bios_only);
+fn writeVideoRegister(board: *Board, register: Ppu.Register, value: u16, mask: u16) void {
+    const bios_only: u16 = if (register == .display_control and !board.executing_bios) 0x0008 else 0;
+    board.ppu.writeRegister(register, value, mask & ~bios_only);
 }
 
 // GBATEK, "GBA System Control"; NanoBoyAdvance hw-test, "haltcnt", for the BIOS-only writes. Stop (bit 15) is not built.
@@ -1783,4 +1778,32 @@ test "the key input register reads the keypad, and a write to it changes nothing
     try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
     board.write(u16, key_input_address, .nonsequential, 0x0000);
     try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
+}
+
+test "a video register that does not read back reads open bus, and so does the space after the video registers" {
+    const background_2_pa_address = 0x0400_0020;
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, background_2_pa_address, .nonsequential, 0x0100);
+    board.write(u32, 0x1000_0000, .nonsequential, 0x1234_5678);
+
+    try expectEqual(0x5678, board.read(u16, background_2_pa_address, .nonsequential));
+    try expectEqual(0x1234, board.read(u16, 0x0400_0056, .nonsequential));
+    try expectEqual(0x5678, board.read(u16, 0x0400_0058, .nonsequential));
+}
+
+test "writes to the video registers and video RAM draw background 2 into the frame" {
+    const background_2_pa_address = 0x0400_0020;
+    const background_2_pd_address = 0x0400_0026;
+    const background_2_x_address = 0x0400_0028;
+    var board: Board = .powerOn(&zeroed_bios, &.{});
+    board.write(u16, display_control_address, .nonsequential, 0x0403);
+    board.write(u16, background_2_pa_address, .nonsequential, 0x0100);
+    board.write(u16, background_2_pd_address, .nonsequential, 0x0100);
+    board.write(u32, background_2_x_address, .nonsequential, 0x0FFF_FF00);
+    board.write(u8, background_2_x_address + 1, .nonsequential, 0xFE);
+    board.write(u16, video_ram_address + 2 * (240 * 3 + 7), .nonsequential, 0x7FFF);
+
+    for (0..2 * 228 * 1232) |_| board.internal();
+
+    try expectEqual(.{ Ppu.Colour.black, Ppu.Colour.white, Ppu.Colour.black }, .{ board.ppu.frame[3][8], board.ppu.frame[3][9], board.ppu.frame[3][10] });
 }

@@ -52,6 +52,11 @@ pub const Register = enum(u10) {
     background_2_y_low = 0x2C,
     background_2_y_high = 0x2E,
     _,
+
+    pub fn at(aligned: u32) ?Register {
+        const offset: u10 = @truncate(aligned);
+        return if (offset < 0x58) @fromBackingInt(offset) else null;
+    }
 };
 
 // GBATEK, "LCD Color Palettes".
