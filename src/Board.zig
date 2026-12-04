@@ -184,7 +184,19 @@ fn timeAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, addre
     board.interrupts.cpuCycleBegins();
     while (board.dma.holdsBus() and !board.locked) board.freeCycle();
     const cycles = board.beginAccess(kind, Data, address, access);
-    for (0..cycles) |_| board.tick();
+    for (0..cycles) |_| {
+        board.tick();
+        while (board.displayUsedMemoryAt(address)) board.tick();
+    }
+}
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing".
+fn displayUsedMemoryAt(board: *const Board, address: u32) bool {
+    return switch (Region.of(address)) {
+        .palette_ram => board.ppu.usedPalette(),
+        .video_ram => board.ppu.usedVideoRam(address),
+        else => false,
+    };
 }
 
 // GBATEK, "GBA Memory Map".
@@ -479,6 +491,7 @@ test "an internal cycle takes one cycle" {
 // GBATEK, "GBA Memory Map": on-board RAM, palette RAM and video RAM have a 16-bit bus.
 test "each region outside the Game Pak takes its own time to read or write at each width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u16, display_control_address, .nonsequential, forced_blank);
 
     for ([_]struct { address: u32, byte: u64, halfword: u64, word: u64 }{
         .{ .address = 0x0000_0000, .byte = 1, .halfword = 1, .word = 1 },
@@ -1758,6 +1771,12 @@ const display_control_address = 0x0400_0000;
 const palette_address = 0x0500_0000;
 const video_ram_address = 0x0600_0000;
 const object_attributes_address = 0x0700_0000;
+const object_tiles_address = 0x0601_4000;
+const forced_blank = 0x0080;
+const mode_0 = 0x0000;
+const mode_3_with_background_2 = 0x0403;
+const palette_read_cycle = 46;
+const bitmap_fetch_cycle = 34;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
@@ -1885,4 +1904,76 @@ test "writes to the video registers and video RAM draw background 2 into the fra
     var expected: [160][240]Ppu.Colour = @splat(@splat(.black));
     expected[4][6] = .white;
     try expectEqual(expected, board.ppu.frame);
+}
+
+fn displayingAtCycle(display_control: u16, cycle: u64) Board {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u16, display_control_address, .nonsequential, display_control);
+    while (board.cycles < cycle) board.internal();
+    return board;
+}
+
+test "a palette read, write or opcode fetch repeats a cycle in which the display reads the palette" {
+    var early = displayingAtCycle(mode_0, palette_read_cycle - 1);
+    var reading = displayingAtCycle(mode_0, palette_read_cycle);
+    var writing = displayingAtCycle(mode_0, palette_read_cycle);
+    var fetching = displayingAtCycle(mode_0, palette_read_cycle);
+    var late = displayingAtCycle(mode_0, palette_read_cycle + 1);
+
+    try expectEqual(.{ 1, 2, 1 }, .{
+        cyclesOf(&early, u16, palette_address, .nonsequential),
+        cyclesOf(&reading, u16, palette_address, .nonsequential),
+        cyclesOf(&late, u16, palette_address, .nonsequential),
+    });
+    writing.write(u8, palette_address, .nonsequential, 0);
+    _ = fetching.fetch(u16, palette_address, .nonsequential);
+    try expectEqual(.{ palette_read_cycle + 2, palette_read_cycle + 2 }, .{ writing.cycles, fetching.cycles });
+}
+
+test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, unless it is to the object tiles" {
+    var background = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+    var objects = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+    var late = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle + 1);
+
+    try expectEqual(.{ 2, 1, 1 }, .{
+        cyclesOf(&background, u16, video_ram_address, .nonsequential),
+        cyclesOf(&objects, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&late, u16, video_ram_address, .nonsequential),
+    });
+}
+
+test "either cycle of a 32-bit access to video memory repeats, the second as well as the first" {
+    var first = displayingAtCycle(mode_0, palette_read_cycle);
+    var second = displayingAtCycle(mode_0, palette_read_cycle - 1);
+    var neither = displayingAtCycle(mode_0, palette_read_cycle + 1);
+
+    try expectEqual(.{ 3, 3, 2 }, .{
+        cyclesOf(&first, u32, palette_address, .nonsequential),
+        cyclesOf(&second, u32, palette_address, .nonsequential),
+        cyclesOf(&neither, u32, palette_address, .nonsequential),
+    });
+}
+
+test "an access waits only for the memory it addresses, and never for the object attributes" {
+    var palette_in_use = displayingAtCycle(mode_0, palette_read_cycle);
+    var video_ram_in_use = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+    var attributes = displayingAtCycle(mode_3_with_background_2, bitmap_fetch_cycle);
+
+    try expectEqual(.{ 1, 1, 1 }, .{
+        cyclesOf(&palette_in_use, u16, video_ram_address, .nonsequential),
+        cyclesOf(&video_ram_in_use, u16, palette_address, .nonsequential),
+        cyclesOf(&attributes, u16, object_attributes_address, .nonsequential),
+    });
+}
+
+test "no access waits under forced blank, in horizontal blank or in vertical blank" {
+    var blanked = displayingAtCycle(forced_blank, palette_read_cycle);
+    var horizontal_blank = displayingAtCycle(mode_0, palette_read_cycle + 4 * 240);
+    var vertical_blank = displayingAtCycle(mode_0, 160 * 1232 + palette_read_cycle);
+
+    try expectEqual(.{ 1, 1, 1 }, .{
+        cyclesOf(&blanked, u16, palette_address, .nonsequential),
+        cyclesOf(&horizontal_blank, u16, palette_address, .nonsequential),
+        cyclesOf(&vertical_blank, u16, palette_address, .nonsequential),
+    });
 }
