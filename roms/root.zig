@@ -700,24 +700,29 @@ test "jsmolka ppu shades" {
     try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }
 
-// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of; the lines from 32 need windows and objects.
+// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of; the first 8 columns and the lines from 32 are left out, as they show objects and windows.
 test "nba ppu dispcnt-latch" {
     const Colour = zba.Machine.Colour;
+    const Content = enum { backdrop, white, text };
     const backdrop: Colour = .fromHalfword(0x51A7);
     const frame = try frameAtVerticalBlank(@embedFile("nba/dispcnt-latch.gba"), 10);
 
-    for (frame[0..32], 0..) |drawn, line| {
-        const expected: enum { backdrop, white, text } = switch (line) {
+    var expected: [32]Content = undefined;
+    var drawn: [32]Content = undefined;
+    for (&expected, &drawn, frame[0..32], 0..) |*expected_content, *drawn_content, *line, number| {
+        expected_content.* = switch (number) {
             0...9, 15, 31 => .backdrop,
             16...25 => .white,
             else => .text,
         };
-        const made_of: @TypeOf(expected) = if (std.mem.allEqual(Colour, &drawn, backdrop))
+        const checked = line[8..];
+        drawn_content.* = if (std.mem.allEqual(Colour, checked, backdrop))
             .backdrop
-        else if (std.mem.allEqual(Colour, &drawn, .white))
+        else if (std.mem.allEqual(Colour, checked, .white))
             .white
         else
             .text;
-        try std.testing.expectEqual(expected, made_of);
     }
+
+    try std.testing.expectEqual(expected, drawn);
 }
