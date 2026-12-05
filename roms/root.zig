@@ -645,6 +645,10 @@ test "nba ppu ram-access-timing, Mode 0, background 3 at 4 bits, scroll 5" {
     try expectTextFetchWaits(3, .four_bits, 5);
 }
 
+test "nba ppu ram-access-timing, Mode 0, background 3 at 4 bits, scroll 6" {
+    try expectTextFetchWaits(3, .four_bits, 6);
+}
+
 test "nba ppu ram-access-timing, Mode 0, background 0 at 8 bits, scroll 5" {
     try expectTextFetchWaits(0, .eight_bits, 5);
 }
