@@ -1628,7 +1628,7 @@ test "a transparent pixel of an object shows the background behind it" {
     try expectEqual(.{ colourOfPlainBackground(0), object_colour }, .{ ppu.frame[0][3], ppu.frame[0][4] });
 }
 
-fn withObjectsDownColumn0Off() Ppu {
+fn withObjectsDownTheLeftOff() Ppu {
     var ppu: Ppu = .powerOn();
     giveOneColourToEveryObjectTile(&ppu);
     for (0..3) |entry| placeObject(&ppu, @intCast(entry), .{ .attribute_0 = @intCast(64 * entry), .attribute_1 = object_64_by_64 });
@@ -1639,21 +1639,21 @@ fn withObjectsDownColumn0Off() Ppu {
 test "objects turned on before cycle 40 of a line are shown from the line two after, and turned on later, from the line three after" {
     for (delayed_writes) |write| {
         const line, const cycle, const first_line_shown = write;
-        var ppu = withObjectsDownColumn0Off();
+        var ppu = withObjectsDownTheLeftOff();
 
         tickUntil(&ppu, line, cycle);
         ppu.writeRegister(.display_control, objects_enable, objects_enable);
         tickUntil(&ppu, 160, 0);
 
         for (0..height) |shown_line| {
-            try expectEqual(if (shown_line >= first_line_shown) object_colour else Colour.black, ppu.frame[shown_line][0]);
+            try expectEqual(if (shown_line >= first_line_shown) object_colour else Colour.black, ppu.frame[shown_line][63]);
         }
     }
 }
 
 // NanoBoyAdvance hw-test, "ppu/dispcnt-latch".
 test "objects turned off within a line are gone from the next pixel drawn" {
-    var ppu = withObjectsDownColumn0Off();
+    var ppu = withObjectsDownTheLeftOff();
     ppu.writeRegister(.display_control, objects_enable, objects_enable);
     ppu.earlier_display_controls = @splat(ppu.display_control);
 
@@ -1678,4 +1678,28 @@ test "while objects are off nothing of them is read, and turned on again they go
         if (cycle >= 100 and cycle < 300) try expectEqual(false, ppu.used.object_attributes);
     }
     try expectEqual(128, attribute_reads);
+}
+
+test "objects off as cycle 40 of a line begins and on again within it are read afresh for the next line" {
+    var ppu = showingObjects(0);
+    placeObject(&ppu, 0, .{ .attribute_1 = object_64_by_64 });
+
+    tickUntil(&ppu, 5, 0);
+    placeObject(&ppu, 0, .{ .attribute_1 = object_64_by_64 | 100 });
+    tickUntil(&ppu, 5, 40);
+    ppu.writeRegister(.display_control, 0, objects_enable);
+    _ = ppu.tick();
+    ppu.writeRegister(.display_control, objects_enable, objects_enable);
+    tickUntil(&ppu, 7, 0);
+
+    try expectEqual(.{ Colour.black, object_colour }, .{ ppu.frame[6][0], ppu.frame[6][100] });
+}
+
+test "forced blank draws white over objects" {
+    var ppu = showingObjects(forced_blank);
+    placeObject(&ppu, 0, .{});
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
 }
