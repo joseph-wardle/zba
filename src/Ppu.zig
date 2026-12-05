@@ -13,6 +13,7 @@ backgrounds: [4]Background,
 text_fetches: [4]TextFetch,
 background_2_affine: AffineFetch,
 background_lines: [4][width]BackgroundPixel,
+objects: Objects,
 used: Used,
 frame: [height][width]Colour,
 palette: [0x400]u8,
@@ -24,10 +25,12 @@ const DisplayControl = packed struct(u16) {
     mode: u3,
     unbuilt_bit_3: u1,
     bitmap_frame: u1,
-    unbuilt_bits_5_to_6: u2,
+    objects_free_in_horizontal_blank: bool,
+    object_mapping: Objects.Mapping,
     forced_blank: bool,
     backgrounds_enabled: u4,
-    unbuilt_bits_12_to_15: u4,
+    objects_enabled: bool,
+    unbuilt_bits_13_to_15: u3,
 };
 
 // GBATEK, "LCD I/O Interrupts and Status".
@@ -120,6 +123,8 @@ pub const BackgroundPixel = union(enum) {
 const Used = struct {
     palette: bool = false,
     background_video_ram: bool = false,
+    object_video_ram: bool = false,
+    object_attributes: bool = false,
 };
 
 pub const Interrupts = struct {
@@ -140,6 +145,7 @@ pub const width = 240;
 pub const height = 160;
 const cycles_per_line = 1232;
 const lines_per_frame = 228;
+const object_palette_start = 0x100;
 
 pub fn powerOn() Ppu {
     return .{
@@ -152,6 +158,7 @@ pub fn powerOn() Ppu {
         .text_fetches = @splat(.powerOn()),
         .background_2_affine = .powerOn(),
         .background_lines = @splat(@splat(.transparent)),
+        .objects = .powerOn(),
         .used = .{},
         .frame = @splat(@splat(.black)),
         .palette = @splat(0),
@@ -164,6 +171,7 @@ pub fn powerOn() Ppu {
 pub fn tick(ppu: *Ppu) Events {
     const ending_cycle = ppu.cycle;
     ppu.used = .{};
+    ppu.fetchObjects(ending_cycle);
     if (ppu.line < height) {
         ppu.fetchText(ending_cycle);
         if (slotStartingAt(34, ending_cycle)) |slot| ppu.fetchBackground2(slot);
@@ -209,6 +217,20 @@ pub fn tick(ppu: *Ppu) Events {
         else => {},
     }
     return events;
+}
+
+fn fetchObjects(ppu: *Ppu, cycle: u11) void {
+    const following_line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
+    const line = if (cycle >= 40) following_line else ppu.line;
+    if (line >= height) return;
+    if (cycle == 40) ppu.objects.lineBegins(line);
+
+    const control = ppu.display_control;
+    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= 40 and cycle < 1004);
+    if (!control.objects_enabled or cycle % 2 != 0 or !in_budget) return;
+    const fetched = ppu.objects.fetchSlot(line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
+    ppu.used.object_attributes = fetched.read_object_attributes;
+    ppu.used.object_video_ram = fetched.read_video_ram;
 }
 
 fn slotStartingAt(first: u11, cycle: u11) ?usize {
@@ -264,27 +286,33 @@ fn background2IsAffine(ppu: *const Ppu) bool {
 }
 
 fn composite(ppu: *Ppu, x: usize) Colour {
-    if (ppu.isBlanked()) return .white;
-    return switch (ppu.frontPixel(x)) {
-        .colour => |colour| colour,
-        .palette_index => |index| ppu.paletteEntry(index),
-        .transparent => ppu.paletteEntry(0),
-    };
+    return if (ppu.isBlanked()) .white else ppu.frontColour(x);
 }
 
-// GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front".
-fn frontPixel(ppu: *const Ppu, x: usize) BackgroundPixel {
+// GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
+fn frontColour(ppu: *Ppu, x: usize) Colour {
+    const object = ppu.objects.displayed(ppu.line, x);
     for (0..4) |priority| {
+        if (ppu.objectsEnabled() and object.priority == priority) {
+            if (object.palette_index) |index| return ppu.paletteEntry(object_palette_start + @as(u9, index));
+        }
         for (0..4) |background| {
             if (!ppu.backgroundEnabled(background) or ppu.backgrounds[background].control.priority != priority) continue;
-            const pixel = ppu.background_lines[background][x];
-            if (pixel != .transparent) return pixel;
+            switch (ppu.background_lines[background][x]) {
+                .transparent => {},
+                .palette_index => |index| return ppu.paletteEntry(index),
+                .colour => |colour| return colour,
+            }
         }
     }
-    return .transparent;
+    return ppu.paletteEntry(0);
 }
 
-fn paletteEntry(ppu: *Ppu, index: u8) Colour {
+fn objectsEnabled(ppu: *const Ppu) bool {
+    return ppu.display_control.objects_enabled and ppu.earlier_display_controls[0].objects_enabled;
+}
+
+fn paletteEntry(ppu: *Ppu, index: u9) Colour {
     ppu.used.palette = true;
     return .fromHalfword(ppu.readPalette(u16, 2 * @as(u32, index)));
 }
@@ -440,10 +468,6 @@ fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
         raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
     }
     return raised;
-}
-
-test {
-    _ = Objects;
 }
 
 test "power-on leaves the display at the start of line 0 with its status zero" {
@@ -1439,4 +1463,219 @@ test "forced blank that has ended uses neither memory until the line it stops bl
         try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 2 * 1232));
         try expectEqual(used_once_drawn, usedWhileTicking(&ppu, 1232));
     }
+}
+
+const objects_enable = 0x1000;
+const objects_free_in_horizontal_blank = 0x0020;
+const one_dimensional_objects = 0x0040;
+const object_tiles = 0x1_0000;
+const object_colour: Colour = .fromHalfword(0x001F);
+
+const ObjectAttributes = struct { attribute_0: u16 = 0, attribute_1: u16 = 0, attribute_2: u16 = 0 };
+const disabled_object: ObjectAttributes = .{ .attribute_0 = 0x0200 };
+const object_64_by_64 = 0xC000;
+const object_16_by_16 = 0x4000;
+
+fn placeObject(ppu: *Ppu, entry: u32, attributes: ObjectAttributes) void {
+    ppu.writeObjectAttributes(u16, 8 * entry, attributes.attribute_0);
+    ppu.writeObjectAttributes(u16, 8 * entry + 2, attributes.attribute_1);
+    ppu.writeObjectAttributes(u16, 8 * entry + 4, attributes.attribute_2);
+}
+
+fn giveOneColourToEveryObjectTile(ppu: *Ppu) void {
+    for (0..128) |entry| placeObject(ppu, @intCast(entry), disabled_object);
+    @memset(ppu.video_ram[object_tiles..], 0x11);
+    ppu.writePalette(u16, 2 * (object_palette_start + 1), @as(u15, @backingInt(object_colour)));
+}
+
+fn showingObjects(control: u16) Ppu {
+    var ppu = settledOn(objects_enable | control);
+    giveOneColourToEveryObjectTile(&ppu);
+    return ppu;
+}
+
+fn objectAt(x: u16, y: u16) ObjectAttributes {
+    return .{ .attribute_0 = y, .attribute_1 = x };
+}
+
+fn cyclesObjectMemoryIsUsedOnLine(ppu: *Ppu, line: u8) usize {
+    tickUntil(ppu, line, 0);
+    var cycles: usize = 0;
+    for (0..cycles_per_line) |_| {
+        _ = ppu.tick();
+        cycles += @intFromBool(ppu.used.object_attributes or ppu.used.object_video_ram);
+    }
+    return cycles;
+}
+
+test "an object is shown on the lines and columns its attributes give, in a colour of the palette's second half" {
+    var ppu = showingObjects(0);
+    ppu.writePalette(u16, 2 * 1, 0x03E0);
+    placeObject(&ppu, 0, objectAt(10, 0));
+    placeObject(&ppu, 1, objectAt(232, 152));
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    var expected: [height][width]Colour = @splat(@splat(.black));
+    for (expected[0..8]) |*line| line[10..18].* = @splat(object_colour);
+    for (expected[152..160]) |*line| line[232..240].* = @splat(object_colour);
+    try expectEqual(expected, ppu.frame);
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "the objects of a line are read from cycle 40 of the line before, the first attribute read then and one every two cycles" {
+    var ppu = showingObjects(0);
+
+    tickUntil(&ppu, 4, 0);
+    for (0..cycles_per_line) |cycle| {
+        _ = ppu.tick();
+        try expectEqual(.{ cycle >= 40 and cycle < 40 + 2 * 128 and cycle % 2 == 0, false }, .{ ppu.used.object_attributes, ppu.used.object_video_ram });
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite"; NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc", for cycle 1002.
+test "a line's objects are read until cycle 38 of that line, or 1002 of the line before with bit 5 set, for lines 0 to 159 only and under forced blank too" {
+    for ([_]struct { u16, [4]usize }{
+        .{ 0, .{ 616, 20, 0, 596 } },
+        .{ objects_free_in_horizontal_blank, .{ 482, 0, 0, 482 } },
+        .{ forced_blank, .{ 616, 20, 0, 596 } },
+    }) |case| {
+        const control, const cycles = case;
+        var ppu = showingObjects(control);
+        for (0..128) |entry| placeObject(&ppu, @intCast(entry), .{ .attribute_0 = @intCast(64 * (entry % 3)), .attribute_1 = object_64_by_64 });
+
+        for ([_]u8{ 100, 159, 200, 227 }, cycles) |line, used| try expectEqual(used, cyclesObjectMemoryIsUsedOnLine(&ppu, line));
+    }
+}
+
+test "object attributes written before cycle 40 of a line place the object on the next line, and written later, on the line after it" {
+    for ([_]struct { u11, usize }{ .{ 39, 6 }, .{ 1007, 7 } }) |case| {
+        const cycle, const first_line_moved = case;
+        var ppu = showingObjects(0);
+        placeObject(&ppu, 0, .{ .attribute_1 = object_64_by_64 });
+
+        tickUntil(&ppu, 5, cycle);
+        placeObject(&ppu, 0, .{ .attribute_1 = object_64_by_64 | 100 });
+        tickUntil(&ppu, 9, 0);
+
+        for (5..9) |line| {
+            const moved = line >= first_line_moved;
+            try expectEqual(.{ !moved, moved }, .{ ppu.frame[line][0] == object_colour, ppu.frame[line][100] == object_colour });
+        }
+    }
+}
+
+test "the objects' tile numbering is the display control's bit 6, one-dimensional when set" {
+    for ([_]struct { u16, Colour }{ .{ 0, object_colour }, .{ one_dimensional_objects, .black } }) |case| {
+        const control, const colour = case;
+        var ppu = showingObjects(control);
+        placeObject(&ppu, 0, .{ .attribute_1 = object_16_by_16 });
+        ppu.video_ram[object_tiles + 2 * tile_size ..][0..tile_size].* = @splat(0);
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        try expectEqual(.{ object_colour, colour }, .{ ppu.frame[7][0], ppu.frame[8][0] });
+    }
+}
+
+test "in a bitmap mode an object's tile below number 512 is transparent" {
+    for ([_]struct { u16, u16, Colour }{ .{ 0, 511, object_colour }, .{ 3, 511, .black }, .{ 3, 512, object_colour } }) |case| {
+        const mode, const tile, const colour = case;
+        var ppu = showingObjects(mode);
+        placeObject(&ppu, 0, .{ .attribute_2 = tile });
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        try expectEqual(colour, ppu.frame[0][0]);
+    }
+}
+
+// GBATEK, "LCD OBJ - OAM Attributes".
+test "an object is in front of the backgrounds of its priority value and higher, and behind those of a lower one" {
+    for ([_]struct { u16, u16, bool }{
+        .{ 0, 0, true },
+        .{ 0, 3, true },
+        .{ 1, 0, false },
+        .{ 1, 1, true },
+        .{ 2, 1, false },
+        .{ 3, 3, true },
+    }) |case| {
+        const object_priority, const background_priority, const object_in_front = case;
+        var ppu = showingFourPlainBackgrounds();
+        giveOneColourToEveryObjectTile(&ppu);
+        ppu.writeRegister(.display_control, background_enables[0] | objects_enable, 0xFFFF);
+        ppu.earlier_display_controls = @splat(ppu.display_control);
+        ppu.writeRegister(.background_0_control, background_priority, 0x0003);
+        placeObject(&ppu, 0, .{ .attribute_2 = object_priority << 10 });
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        const in_front = if (object_in_front) object_colour else colourOfPlainBackground(0);
+        try expectEqual(.{ in_front, colourOfPlainBackground(0) }, .{ ppu.frame[0][7], ppu.frame[0][8] });
+    }
+}
+
+test "a transparent pixel of an object shows the background behind it" {
+    var ppu = showingFourPlainBackgrounds();
+    giveOneColourToEveryObjectTile(&ppu);
+    ppu.writeRegister(.display_control, background_enables[0] | objects_enable, 0xFFFF);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+    placeObject(&ppu, 0, .{});
+    ppu.video_ram[object_tiles..][0..2].* = @splat(0);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    try expectEqual(.{ colourOfPlainBackground(0), object_colour }, .{ ppu.frame[0][3], ppu.frame[0][4] });
+}
+
+fn withObjectsDownColumn0Off() Ppu {
+    var ppu: Ppu = .powerOn();
+    giveOneColourToEveryObjectTile(&ppu);
+    for (0..3) |entry| placeObject(&ppu, @intCast(entry), .{ .attribute_0 = @intCast(64 * entry), .attribute_1 = object_64_by_64 });
+    return ppu;
+}
+
+// NanoBoyAdvance hw-test, "ppu/dispcnt-latch".
+test "objects turned on before cycle 40 of a line are shown from the line two after, and turned on later, from the line three after" {
+    for (delayed_writes) |write| {
+        const line, const cycle, const first_line_shown = write;
+        var ppu = withObjectsDownColumn0Off();
+
+        tickUntil(&ppu, line, cycle);
+        ppu.writeRegister(.display_control, objects_enable, objects_enable);
+        tickUntil(&ppu, 160, 0);
+
+        for (0..height) |shown_line| {
+            try expectEqual(if (shown_line >= first_line_shown) object_colour else Colour.black, ppu.frame[shown_line][0]);
+        }
+    }
+}
+
+// NanoBoyAdvance hw-test, "ppu/dispcnt-latch".
+test "objects turned off within a line are gone from the next pixel drawn" {
+    var ppu = withObjectsDownColumn0Off();
+    ppu.writeRegister(.display_control, objects_enable, objects_enable);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+
+    tickUntil(&ppu, 1, 46 + 4 * 30);
+    ppu.writeRegister(.display_control, 0, objects_enable);
+    tickUntil(&ppu, 2, 0);
+
+    try expectEqual(.{ object_colour, Colour.black }, .{ ppu.frame[1][29], ppu.frame[1][30] });
+}
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing", in the comments of its Sprite entries.
+test "while objects are off nothing of them is read, and turned on again they go on from the object they had reached" {
+    var ppu = showingObjects(0);
+
+    tickUntil(&ppu, 5, 0);
+    var attribute_reads: usize = 0;
+    for (0..cycles_per_line) |cycle| {
+        if (cycle == 100) ppu.writeRegister(.display_control, 0, objects_enable);
+        if (cycle == 300) ppu.writeRegister(.display_control, objects_enable, objects_enable);
+        _ = ppu.tick();
+        attribute_reads += @intFromBool(ppu.used.object_attributes);
+        if (cycle >= 100 and cycle < 300) try expectEqual(false, ppu.used.object_attributes);
+    }
+    try expectEqual(128, attribute_reads);
 }
