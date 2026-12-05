@@ -700,7 +700,7 @@ test "jsmolka ppu shades" {
     try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }
 
-// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of; the first 8 columns and the lines from 32 are left out, as they show objects and windows.
+// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of, past the 8 columns that show objects and above the lines that show windows; the objects are checked pixel by pixel in the first 16 columns.
 test "nba ppu dispcnt-latch" {
     const Colour = zba.Machine.Colour;
     const Content = enum { backdrop, white, text };
@@ -725,4 +725,21 @@ test "nba ppu dispcnt-latch" {
     }
 
     try std.testing.expectEqual(expected, drawn);
+
+    const green: Colour = .fromHalfword(0x03E0);
+    const red: Colour = .fromHalfword(0x001F);
+    for (frame[0..80], 0..) |*line, number| {
+        const object_columns: usize = switch (number) {
+            0...7 => 8,
+            74...79 => 16,
+            else => 0,
+        };
+        for (line[0..16], 0..) |colour, x| {
+            if (x < object_columns) {
+                try std.testing.expectEqual(if ((x + number) % 2 == 0) green else red, colour);
+            } else {
+                try std.testing.expect(colour != green and colour != red);
+            }
+        }
+    }
 }
