@@ -699,3 +699,25 @@ test "jsmolka ppu shades" {
 
     try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }
+
+// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of; the lines from 32 need windows and objects.
+test "nba ppu dispcnt-latch" {
+    const Colour = zba.Machine.Colour;
+    const backdrop: Colour = .fromHalfword(0x51A7);
+    const frame = try frameAtVerticalBlank(@embedFile("nba/dispcnt-latch.gba"), 10);
+
+    for (frame[0..32], 0..) |drawn, line| {
+        const expected: enum { backdrop, white, text } = switch (line) {
+            0...9, 15, 31 => .backdrop,
+            16...25 => .white,
+            else => .text,
+        };
+        const made_of: @TypeOf(expected) = if (std.mem.allEqual(Colour, &drawn, backdrop))
+            .backdrop
+        else if (std.mem.allEqual(Colour, &drawn, .white))
+            .white
+        else
+            .text;
+        try std.testing.expectEqual(expected, made_of);
+    }
+}
