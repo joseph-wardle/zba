@@ -1548,6 +1548,31 @@ test "a line's objects are read until cycle 38 of that line, or 1002 of the line
     }
 }
 
+test "bit 5 set while a line's objects are still being read in that line ends the reading at once" {
+    var ppu = showingObjects(0);
+    for (0..128) |entry| placeObject(&ppu, @intCast(entry), .{ .attribute_0 = 100, .attribute_1 = object_64_by_64 });
+
+    tickUntil(&ppu, 100, 0);
+    ppu.writeRegister(.display_control, objects_free_in_horizontal_blank, objects_free_in_horizontal_blank);
+    for (0..40) |_| {
+        _ = ppu.tick();
+        try expectEqual(.{ false, false }, .{ ppu.used.object_attributes, ppu.used.object_video_ram });
+    }
+}
+
+test "an object's pixel uses the palette in the cycle it is drawn" {
+    var ppu = showingBackground2Unscaled(3 | objects_enable);
+    giveOneColourToEveryObjectTile(&ppu);
+    placeObject(&ppu, 0, .{ .attribute_1 = 10, .attribute_2 = 512 });
+
+    tickUntil(&ppu, 1, 0);
+    for (0..1232) |cycle| {
+        _ = ppu.tick();
+        const draws_the_object = cycle >= 46 + 4 * 10 and cycle < 46 + 4 * 18 and (cycle - 46) % 4 == 0;
+        try expectEqual(draws_the_object, ppu.usedPalette());
+    }
+}
+
 test "object attributes written before cycle 40 of a line place the object on the next line, and written later, on the line after it" {
     for ([_]struct { u11, usize }{ .{ 39, 6 }, .{ 1007, 7 } }) |case| {
         const cycle, const first_line_moved = case;

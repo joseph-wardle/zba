@@ -728,7 +728,7 @@ test "nba ppu dispcnt-latch" {
 
     const green: Colour = .fromHalfword(0x03E0);
     const red: Colour = .fromHalfword(0x001F);
-    for (frame[0..80], 0..) |*line, number| {
+    for (&frame, 0..) |*line, number| {
         const object_columns: usize = switch (number) {
             0...7 => 8,
             74...79 => 16,

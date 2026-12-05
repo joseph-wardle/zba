@@ -447,6 +447,16 @@ test "an object of several tiles is flipped whole" {
     try expectEqual(pixel(7, 0), evaluate(0, &object_attributes, &video_ram).shown(0, 0));
 }
 
+test "an object that is not square is flipped within its own width and its own height" {
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0) + 2, 0x6000 }, .{ tileAddress(0) + 4 * 7, 0x0005 } });
+
+    const wide = objectAttributesWith(&.{.{ .shape = 1, .flipped_vertically = true }});
+    try expectEqual(pixel(5, 0), evaluate(0, &wide, &video_ram).shown(0, 0));
+
+    const tall = objectAttributesWith(&.{.{ .shape = 2, .flipped_horizontally = true }});
+    try expectEqual(pixel(6, 0), evaluate(0, &tall, &video_ram).shown(0, 0));
+}
+
 // GBATEK, "LCD OBJ - VRAM Character (Tile) Mapping".
 test "one-dimensional mapping numbers an object's tiles in a run, two-dimensional in rows of 32 it does not leave, and an 8-bit tile takes two numbers" {
     for ([_]struct { Mapping, Attributes0And1.Colours, u10, [4]usize }{
@@ -471,6 +481,13 @@ test "one-dimensional mapping numbers an object's tiles in a run, two-dimensiona
         const bottom = evaluateWith(8, mapping, tile_numbering_start, &object_attributes, &video_ram);
         try expectEqual(.{ pixel(1, 0), pixel(2, 0), pixel(3, 0), pixel(4, 0) }, .{ top.shown(0, 0), top.shown(0, 8), bottom.shown(8, 0), bottom.shown(8, 8) });
     }
+}
+
+test "one-dimensional mapping numbers the rows of an object that is not square by its width in tiles" {
+    const object_attributes = objectAttributesWith(&.{.{ .shape = 2, .tile = 4 }});
+    const video_ram = videoRamWith(&.{.{ tileAddress(5), 0x0001 }});
+
+    try expectEqual(pixel(1, 0), evaluate(8, &object_attributes, &video_ram).shown(8, 0));
 }
 
 test "the mapping is the one given with each tile read" {
