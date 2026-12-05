@@ -496,6 +496,7 @@ test "nba ppu status-irq-dma, DMA" {
 const ram_access_timing = @embedFile("nba/ram-access-timing.gba");
 const ram_access_timing_key_poll_address = 0x0800_1876;
 const ram_access_timing_cycles = 1231;
+const ram_access_timing_byte_of_cycle_0 = 139;
 
 // NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM delays its access by each of 1 to 1,231 cycles and saves a byte for each, 1 where it waited.
 fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
@@ -511,8 +512,8 @@ fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles
     return waits;
 }
 
-const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(173, 243);
-const waiting_at_each_palette_read = waitingEveryFourthCycle(185, 240);
+const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 34, 243);
+const waiting_at_each_palette_read = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 46, 240);
 const never_waiting: [ram_access_timing_cycles]u8 = @splat(0);
 
 test "nba ppu ram-access-timing, Mode 3" {
@@ -548,9 +549,8 @@ fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_acc
     return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
 }
 
-// NanoBoyAdvance hw-docs, "ppu/background": a map entry every 32 cycles, then its tile's halfwords; NanoBoyAdvance's source for the entries from cycle 1003, which no hardware run has confirmed.
+// NanoBoyAdvance hw-docs, "ppu/background": a map entry every 32 cycles, then its tile's halfwords. NanoBoyAdvance's source, unconfirmed on hardware: an entry read in cycles 1003 to 1005 is dropped, and none is read later.
 fn waitingAtEachTextFetch(background: usize, depth: TileDepth, scroll: usize) [ram_access_timing_cycles]u8 {
-    const byte_of_cycle_0 = 139;
     const halfword_cycles_after_map: []const usize = switch (depth) {
         .four_bits => &.{ 4, 20 },
         .eight_bits => &.{ 4, 12, 20, 28 },
@@ -558,9 +558,11 @@ fn waitingAtEachTextFetch(background: usize, depth: TileDepth, scroll: usize) [r
     var waits: [ram_access_timing_cycles]u8 = @splat(0);
     var map_cycle = 31 + background - 4 * (scroll % 8);
     while (map_cycle < 1006) : (map_cycle += 32) {
-        waits[byte_of_cycle_0 + map_cycle] = 1;
-        if (map_cycle >= 1003) continue;
-        for (halfword_cycles_after_map) |after| waits[byte_of_cycle_0 + map_cycle + after] = 1;
+        waits[ram_access_timing_byte_of_cycle_0 + map_cycle] = 1;
+        const entry_is_kept = map_cycle < 1003;
+        if (entry_is_kept) {
+            for (halfword_cycles_after_map) |after| waits[ram_access_timing_byte_of_cycle_0 + map_cycle + after] = 1;
+        }
     }
     return waits;
 }
@@ -686,14 +688,14 @@ test "jsmolka ppu stripes" {
         for (row, 0..) |*colour, x| colour.* = .fromHalfword(if (x / 8 % 2 == 0) 0x560B else 0x6290);
     }
 
-    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/stripes.gba"), 3));
+    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/stripes.gba"), 1));
 }
 
 test "jsmolka ppu shades" {
     var expected: [160][240]zba.Machine.Colour = undefined;
     for (&expected) |*row| {
-        for (row, 0..) |*colour, x| colour.* = .fromHalfword(@intCast(x / 16 << 11));
+        for (row, 0..) |*colour, x| colour.* = .fromHalfword(@intCast((x / 16) << 11));
     }
 
-    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 3));
+    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }

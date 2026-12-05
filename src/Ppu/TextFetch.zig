@@ -23,6 +23,8 @@ pub const Fetched = struct {
 pub const first_displayed_slot = 8;
 
 const background_video_ram_size = 0x1_0000;
+const tile_block_size = 0x4000;
+const map_block_size = 0x800;
 
 pub fn powerOn() TextFetch {
     return .{ .entry = null, .data = 0 };
@@ -46,11 +48,11 @@ pub fn fetchSlot(fetch: *TextFetch, slot: u9, map_fetch: MapFetch, background: P
         };
         const pixels_per_halfword = 8 / halfwords_per_row;
         if (x % pixels_per_halfword == 0) {
-            const halfword = x % 8 / pixels_per_halfword;
-            const row: usize = if (entry.flipped_vertically) 7 - y % 8 else y % 8;
-            const column = if (entry.flipped_horizontally) halfwords_per_row - 1 - halfword else halfword;
+            const drawn_halfword = x % 8 / pixels_per_halfword;
+            const tile_row: usize = if (entry.flipped_vertically) 7 - y % 8 else y % 8;
+            const tile_halfword = if (entry.flipped_horizontally) halfwords_per_row - 1 - drawn_halfword else drawn_halfword;
             const tile_size = 16 * halfwords_per_row;
-            const address = @as(usize, control.tile_block) * 0x4000 + entry.tile * tile_size + 2 * (row * halfwords_per_row + column);
+            const address = @as(usize, control.tile_block) * tile_block_size + entry.tile * tile_size + 2 * (tile_row * halfwords_per_row + tile_halfword);
             const read = readBackground(video_ram, address);
             fetched.read_video_ram = read != null;
             fetch.data = if (entry.flipped_horizontally) mirrored(read orelse 0, control.colours) else read orelse 0;
@@ -61,12 +63,12 @@ pub fn fetchSlot(fetch: *TextFetch, slot: u9, map_fetch: MapFetch, background: P
     if (x % 8 == 7) {
         fetch.entry = null;
         if (map_fetch != .none) {
-            const column: usize = (x +% 1) / 8;
-            const row: usize = y / 8;
+            const map_column: usize = (x +% 1) / 8;
+            const map_row: usize = y / 8;
             var block: usize = control.map_block;
-            if (control.size.wide) block += column / 32;
-            if (control.size.tall) block += if (control.size.wide) 2 * (row / 32) else row / 32;
-            const read = readBackground(video_ram, block * 0x800 + 2 * (32 * (row % 32) + column % 32));
+            if (control.size.wide) block += map_column / 32;
+            if (control.size.tall) block += if (control.size.wide) 2 * (map_row / 32) else map_row / 32;
+            const read = readBackground(video_ram, block * map_block_size + 2 * (32 * (map_row % 32) + map_column % 32));
             fetched.read_video_ram = read != null;
             if (map_fetch == .kept) fetch.entry = @fromBackingInt(read orelse 0);
         }
@@ -123,7 +125,7 @@ const eight_bit: BackgroundControl = blk: {
     break :blk control;
 };
 
-const map_start = 0x800;
+const map_start = map_block_size;
 const four_bit_tile_size = 0x20;
 const eight_bit_tile_size = 0x40;
 
@@ -211,6 +213,21 @@ test "a 4-bit pixel joins the entry's palette, an 8-bit pixel is the index, and 
     try expectEqual(.{ paletteIndex(0x03), .transparent, paletteIndex(0xFF), .transparent }, .{ pixels[0], pixels[1], pixels[2], pixels[3] });
 }
 
+// GBATEK, "LCD VRAM BG Screen Data Format (BG Map)".
+test "a map entry holds the tile in bits 0 to 9, the horizontal flip in bit 10, the vertical flip in bit 11 and the palette in bits 12 to 15" {
+    const video_ram = videoRamWith(&.{ .{ map_start, 0x5401 }, .{ map_start + 2, 0x0801 }, .{ four_bit_tile_size, 0x0003 } });
+
+    const first_line = displayed(unscrolled(four_bit), 0, &video_ram);
+    try expectEqual(.{ .transparent, paletteIndex(0x53), .transparent }, .{ first_line[0], first_line[7], first_line[8] });
+    try expectEqual(paletteIndex(3), displayed(unscrolled(four_bit), 7, &video_ram)[8]);
+}
+
+test "a tile number above 511 names a tile past the first 512" {
+    const video_ram = videoRamWith(&.{ .{ map_start, tile(513) }, .{ 513 * four_bit_tile_size, 0x0007 } });
+
+    try expectEqual(paletteIndex(7), displayed(unscrolled(four_bit), 0, &video_ram)[0]);
+}
+
 test "the horizontal scroll moves the picture left and every fetch earlier" {
     const video_ram = videoRamWith(&.{ .{ map_start, tile(1) }, .{ four_bit_tile_size, 0x4321 }, .{ four_bit_tile_size + 2, 0x8765 } });
     var fetch: TextFetch = .powerOn();
@@ -223,6 +240,19 @@ test "the horizontal scroll moves the picture left and every fetch earlier" {
 
     const pixels = displayed(scrolled(four_bit, 3, 0), 0, &video_ram);
     try expectEqual(.{ paletteIndex(4), paletteIndex(8), .transparent }, .{ pixels[0], pixels[4], pixels[5] });
+}
+
+test "an 8-bit row scrolled by an odd count is still fetched as each halfword's first pixel is shifted out" {
+    const video_ram = videoRamWith(&.{
+        .{ map_start, tile(1) },
+        .{ eight_bit_tile_size, 0x0201 },
+        .{ eight_bit_tile_size + 2, 0x0403 },
+        .{ eight_bit_tile_size + 4, 0x0605 },
+        .{ eight_bit_tile_size + 6, 0x0807 },
+    });
+
+    const pixels = displayed(scrolled(eight_bit, 1, 0), 0, &video_ram);
+    for (0..7) |x| try expectEqual(paletteIndex(x + 2), pixels[x]);
 }
 
 test "the line and the vertical scroll choose the map row and the row of the tile" {
@@ -238,7 +268,7 @@ test "the control register names the block of the map and the block of the tiles
     var control = four_bit;
     control.map_block = 5;
     control.tile_block = 2;
-    const video_ram = videoRamWith(&.{ .{ 5 * 0x800, tile(1) }, .{ 2 * 0x4000 + four_bit_tile_size, 0x0007 } });
+    const video_ram = videoRamWith(&.{ .{ 5 * map_block_size, tile(1) }, .{ 2 * tile_block_size + four_bit_tile_size, 0x0007 } });
 
     try expectEqual(paletteIndex(7), displayed(unscrolled(control), 0, &video_ram)[0]);
 }
@@ -246,10 +276,10 @@ test "the control register names the block of the map and the block of the tiles
 // GBATEK, "LCD I/O BG Control".
 test "a wide map continues in the next block, a tall one in the block after the row of blocks" {
     const video_ram = videoRamWith(&.{
-        .{ 1 * 0x800, tile(1) },
-        .{ 2 * 0x800, tile(2) },
-        .{ 3 * 0x800, tile(3) },
-        .{ 4 * 0x800, tile(4) },
+        .{ 1 * map_block_size, tile(1) },
+        .{ 2 * map_block_size, tile(2) },
+        .{ 3 * map_block_size, tile(3) },
+        .{ 4 * map_block_size, tile(4) },
         .{ 1 * four_bit_tile_size, 0x0001 },
         .{ 2 * four_bit_tile_size, 0x0002 },
         .{ 3 * four_bit_tile_size, 0x0003 },
@@ -312,6 +342,17 @@ test "a tile flipped vertically is drawn from its last row, at either depth" {
     video_ram = videoRamWith(&.{ .{ map_start, flipped }, .{ eight_bit_tile_size + 8 * 7, 0x0007 } });
     try expectEqual(paletteIndex(7), displayed(unscrolled(eight_bit), 0, &video_ram)[0]);
     try expectEqual(BackgroundPixel.transparent, displayed(unscrolled(eight_bit), 7, &video_ram)[0]);
+}
+
+test "a flipped tile is flipped within itself, wherever the scroll puts it" {
+    const flipped_horizontally: u16 = @backingInt(MapEntry{ .tile = 1, .flipped_horizontally = true, .flipped_vertically = false, .palette = 0 });
+    var video_ram = videoRamWith(&.{ .{ map_start, flipped_horizontally }, .{ four_bit_tile_size, 0x4321 }, .{ four_bit_tile_size + 2, 0x8765 } });
+    const pixels = displayed(scrolled(four_bit, 3, 0), 0, &video_ram);
+    for (0..5) |x| try expectEqual(paletteIndex(5 - x), pixels[x]);
+
+    const flipped_vertically: u16 = @backingInt(MapEntry{ .tile = 1, .flipped_horizontally = false, .flipped_vertically = true, .palette = 0 });
+    video_ram = videoRamWith(&.{ .{ map_start, flipped_vertically }, .{ four_bit_tile_size + 4 * 5, 0x0007 } });
+    try expectEqual(paletteIndex(7), displayed(scrolled(four_bit, 0, 2), 0, &video_ram)[0]);
 }
 
 test "until a map entry is kept, every pixel is transparent and nothing is read" {
@@ -400,7 +441,7 @@ test "each halfword of a tile is fetched with the vertical scroll and the contro
         .{ map_start, tile(1) },
         .{ four_bit_tile_size, 0x0001 },
         .{ four_bit_tile_size + 4 * 1 + 2, 0x0002 },
-        .{ 0x4000 + four_bit_tile_size + 2, 0x0003 },
+        .{ tile_block_size + four_bit_tile_size + 2, 0x0003 },
     });
 
     var fetch: TextFetch = .powerOn();

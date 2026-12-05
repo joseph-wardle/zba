@@ -1107,6 +1107,23 @@ test "a background control reads back what is written, less bit 13 on background
     }
 }
 
+// GBATEK, "LCD I/O BG Control".
+test "a background control holds the tile block in bits 2 and 3, mosaic in bit 6, the colours in bit 7 and the map's size in bits 14 and 15" {
+    var ppu: Ppu = .powerOn();
+    const control = &ppu.backgrounds[0].control;
+
+    ppu.writeRegister(.background_0_control, 0x0008, 0xFFFF);
+    try expectEqual(2, control.tile_block);
+    ppu.writeRegister(.background_0_control, 0x0040, 0xFFFF);
+    try expectEqual(.{ true, .sixteen_palettes_of_16 }, .{ control.mosaic, control.colours });
+    ppu.writeRegister(.background_0_control, 0x0080, 0xFFFF);
+    try expectEqual(.{ false, .one_palette_of_256 }, .{ control.mosaic, control.colours });
+    ppu.writeRegister(.background_0_control, 0x4000, 0xFFFF);
+    try expectEqual(.{ true, false }, .{ control.size.wide, control.size.tall });
+    ppu.writeRegister(.background_0_control, 0x8000, 0xFFFF);
+    try expectEqual(.{ false, true }, .{ control.size.wide, control.size.tall });
+}
+
 // GBATEK, "LCD I/O BG Scrolling".
 test "each background has a horizontal and a vertical scroll of 9 bits, changing only the lanes in the mask" {
     var ppu: Ppu = .powerOn();
@@ -1166,6 +1183,16 @@ test "text background b reads its first map entry in cycle 31 + b of a drawn lin
         try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 68 * 1232));
         try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 31 + 2 * 31 }, usedWhileTicking(&ppu, 1232));
     }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "text background 0 scrolled by 7 reads its first map entry in cycle 3 of a line" {
+    var ppu = showingText(0);
+    ppu.writeRegister(.background_0_scroll_x, 7, 0xFFFF);
+    tickTimes(&ppu, 5 * 1232);
+
+    try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 3));
+    try expectEqual(MemoriesUsed{ .video_ram = 1 }, usedWhileTicking(&ppu, 1));
 }
 
 // NanoBoyAdvance, "src/nba/src/hw/ppu/background.inl".
