@@ -1342,7 +1342,7 @@ test "a priority written within a line orders the backgrounds from the next pixe
 }
 
 const WriteAndFirstLine = struct { u8, u11, usize };
-const delayed_writes = [_]WriteAndFirstLine{ .{ 5, 0, 7 }, .{ 5, 39, 7 }, .{ 5, 40, 8 }, .{ 5, 1231, 8 }, .{ 227, 40, 2 } };
+const delayed_writes = [_]WriteAndFirstLine{ .{ 5, 0, 7 }, .{ 5, 39, 7 }, .{ 5, 40, 8 }, .{ 5, 1231, 8 }, .{ 200, 0, 0 }, .{ 227, 40, 2 } };
 
 fn expectFrameChangesAtLine(ppu: *const Ppu, first_line: usize, before: Colour, from: Colour) !void {
     var expected: [height][width]Colour = @splat(@splat(before));
@@ -1373,13 +1373,18 @@ test "a background turned on before cycle 40 of a line is shown whole from the l
 }
 
 test "a background turned on reads no video RAM until the line it is shown on" {
-    var ppu = withOneWhiteTextBackgroundOff();
+    for ([_]struct { Ppu, u16, MemoriesUsed }{
+        .{ withOneWhiteTextBackgroundOff(), background_enables[0], .{ .palette = 240, .video_ram = 31 + 2 * 31 } },
+        .{ inMode(3), background_2_enable, .{ .video_ram = 243 } },
+    }) |case| {
+        var ppu, const enable, const used_once_shown = case;
 
-    tickUntil(&ppu, 5, 0);
-    ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+        tickUntil(&ppu, 5, 0);
+        ppu.writeRegister(.display_control, enable, all_backgrounds);
 
-    try expectEqual(MemoriesUsed{ .palette = 2 * 240, .video_ram = 0 }, usedWhileTicking(&ppu, 2 * 1232));
-    try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 31 + 2 * 31 }, usedWhileTicking(&ppu, 1232));
+        try expectEqual(MemoriesUsed{ .palette = 2 * 240, .video_ram = 0 }, usedWhileTicking(&ppu, 2 * 1232));
+        try expectEqual(used_once_shown, usedWhileTicking(&ppu, 1232));
+    }
 }
 
 // mGBA suite, "Layer toggle 2".
@@ -1416,11 +1421,17 @@ test "forced blank ended before cycle 40 of a line blanks until the line two aft
 }
 
 test "forced blank that has ended uses neither memory until the line it stops blanking" {
-    var ppu = settledOn(forced_blank | all_backgrounds);
+    for ([_]struct { u16, MemoriesUsed }{
+        .{ all_backgrounds | 0, .{ .palette = 240, .video_ram = 4 * (31 + 2 * 31) } },
+        .{ background_2_enable | 3, .{ .video_ram = 243 } },
+    }) |case| {
+        const control, const used_once_drawn = case;
+        var ppu = settledOn(forced_blank | control);
 
-    tickUntil(&ppu, 5, 0);
-    ppu.writeRegister(.display_control, 0, forced_blank);
+        tickUntil(&ppu, 5, 0);
+        ppu.writeRegister(.display_control, 0, forced_blank);
 
-    try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 2 * 1232));
-    try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 4 * (31 + 2 * 31) }, usedWhileTicking(&ppu, 1232));
+        try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 2 * 1232));
+        try expectEqual(used_once_drawn, usedWhileTicking(&ppu, 1232));
+    }
 }
