@@ -1,5 +1,6 @@
 const std = @import("std");
 const AffineFetch = @import("Ppu/AffineFetch.zig");
+const Objects = @import("Ppu/Objects.zig");
 const TextFetch = @import("Ppu/TextFetch.zig");
 const Ppu = @This();
 
@@ -439,6 +440,10 @@ fn raisedWhileTicking(ppu: *Ppu, count: usize) Interrupts {
         raised.vertical_count_match = raised.vertical_count_match or interrupts.vertical_count_match;
     }
     return raised;
+}
+
+test {
+    _ = Objects;
 }
 
 test "power-on leaves the display at the start of line 0 with its status zero" {
