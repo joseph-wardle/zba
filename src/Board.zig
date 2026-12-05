@@ -1788,7 +1788,8 @@ const forced_blank = 0x0080;
 const mode_0 = 0x0000;
 const mode_3_with_background_2 = 0x0403;
 const first_palette_read_cycle = 46;
-const first_bitmap_fetch_cycle = 34;
+const lines_until_a_background_written_on_shows = 2;
+const first_bitmap_fetch_cycle = lines_until_a_background_written_on_shows * 1232 + 34;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
