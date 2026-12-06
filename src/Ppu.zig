@@ -220,15 +220,17 @@ pub fn tick(ppu: *Ppu) Events {
 }
 
 fn fetchObjects(ppu: *Ppu, cycle: u11) void {
+    const first_cycle = 40;
+    const end_when_horizontal_blank_is_free = 1004;
     const following_line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
-    const line = if (cycle >= 40) following_line else ppu.line;
-    if (line >= height) return;
-    if (cycle == 40) ppu.objects.lineBegins(line);
+    const evaluated_line = if (cycle >= first_cycle) following_line else ppu.line;
+    if (evaluated_line >= height) return;
+    if (cycle == first_cycle) ppu.objects.lineBegins(evaluated_line);
 
     const control = ppu.display_control;
-    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= 40 and cycle < 1004);
+    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle < end_when_horizontal_blank_is_free);
     if (!control.objects_enabled or cycle % 2 != 0 or !in_budget) return;
-    const fetched = ppu.objects.fetchSlot(line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
+    const fetched = ppu.objects.fetchSlot(evaluated_line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
     ppu.used.object_attributes = fetched.read_object_attributes;
     ppu.used.object_video_ram = fetched.read_video_ram;
 }

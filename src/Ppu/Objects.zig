@@ -145,6 +145,7 @@ fn drawPair(objects: *Objects, drawing: Drawing, line: u8, mapping: Mapping, obj
         const x = attributes.x +% column;
         if (x >= Ppu.width or attributes.mode == .window) continue;
         const shown = &objects.lines[line % 2][x];
+        // NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc": a transparent pixel in front still gives its priority.
         if (drawing.attribute_2.priority < shown.priority or shown.palette_index == null) {
             if (palette_index != null) shown.palette_index = palette_index;
             shown.priority = drawing.attribute_2.priority;
@@ -567,7 +568,6 @@ test "an object's pixel is drawn where every object before it was transparent, w
     try expectEqual(pixel(2, 3), evaluate(0, &object_attributes, &tiles_of_one_colour).shown(0, 0));
 }
 
-// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
 test "a transparent pixel of a lower priority value takes the priority and leaves the colour" {
     const object_attributes = objectAttributesWith(&.{
         .{ .tile = 1, .priority = 2 },
