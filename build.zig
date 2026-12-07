@@ -122,6 +122,8 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_Mul.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_Mul.gba") });
     roms.addAnonymousImport("alyosha/Internal_Cycle_DMA_MUL_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Internal_Cycle_DMA_MUL_IRQ.gba") });
     roms.addAnonymousImport("alyosha/Halt_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Halt_IRQ.gba") });
+    roms.addAnonymousImport("alyosha/Sprite_Last_VRAM_Access.gba", .{ .root_source_file = alyosha.path(b, "ppu/Sprite_Last_VRAM_Access.gba") });
+    roms.addAnonymousImport("alyosha/Sprite_Last_VRAM_Access_Free.gba", .{ .root_source_file = alyosha.path(b, "ppu/Sprite_Last_VRAM_Access_Free.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
