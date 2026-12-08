@@ -4,6 +4,7 @@ const TextFetch = @import("Ppu/TextFetch.zig");
 const Ppu = @This();
 
 display_control: DisplayControl,
+earlier_display_controls: [3]DisplayControl,
 display_status: DisplayStatus,
 line: u8,
 cycle: u11,
@@ -142,6 +143,7 @@ const lines_per_frame = 228;
 pub fn powerOn() Ppu {
     return .{
         .display_control = @fromBackingInt(0),
+        .earlier_display_controls = @splat(@fromBackingInt(0)),
         .display_status = @fromBackingInt(0),
         .line = 0,
         .cycle = 0,
@@ -173,6 +175,8 @@ pub fn tick(ppu: *Ppu) Events {
     switch (ppu.cycle) {
         0 => {
             if (ppu.line < height and ppu.background2IsAffine()) ppu.background_2_affine.lineEnds();
+            ppu.earlier_display_controls[0] = ppu.earlier_display_controls[1];
+            ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             if (ppu.line < height) {
                 ppu.background_2_affine.lineBegins(ppu.line == 0);
@@ -195,6 +199,7 @@ pub fn tick(ppu: *Ppu) Events {
         3 => if (ppu.line >= 2 and ppu.line < 162) {
             events.dma_signal = .capture_line;
         },
+        40 => ppu.earlier_display_controls[2] = ppu.display_control,
         1007 => {
             status.horizontal_blank = true;
             if (ppu.line < 160) events.dma_signal = .horizontal_blank;
@@ -217,7 +222,7 @@ fn fetchText(ppu: *Ppu, cycle: u11) void {
     const slot = (cycle - 3) / 4;
     const control = ppu.display_control;
     const is_text = control.mode == 0 or (control.mode == 1 and background < 2);
-    if (!is_text or !ppu.backgroundEnabled(background) or control.forced_blank) return;
+    if (!is_text or !ppu.backgroundEnabled(background) or ppu.isBlanked()) return;
 
     const map_fetch: TextFetch.MapFetch = if (cycle < 1003) .kept else if (cycle < 1006) .dropped else .none;
     const fetched = ppu.text_fetches[background].fetchSlot(@intCast(slot), map_fetch, ppu.backgrounds[background], ppu.line, &ppu.video_ram);
@@ -227,8 +232,14 @@ fn fetchText(ppu: *Ppu, cycle: u11) void {
     if (x < width) ppu.background_lines[background][x] = fetched.pixel;
 }
 
+// NanoBoyAdvance hw-test, "ppu/dispcnt-latch"; mGBA suite, "Layer toggle" and "Layer toggle 2".
 fn backgroundEnabled(ppu: *const Ppu, background: usize) bool {
-    return ppu.display_control.backgrounds_enabled >> @intCast(background) & 1 != 0;
+    const enabled = ppu.display_control.backgrounds_enabled & ppu.earlier_display_controls[0].backgrounds_enabled;
+    return enabled >> @intCast(background) & 1 != 0;
+}
+
+fn isBlanked(ppu: *const Ppu) bool {
+    return ppu.display_control.forced_blank or ppu.earlier_display_controls[0].forced_blank;
 }
 
 fn fetchBackground2(ppu: *Ppu, slot: usize) void {
@@ -241,7 +252,7 @@ fn fetchBackground2(ppu: *Ppu, slot: usize) void {
         else => return,
     };
     const pixel = ppu.background_2_affine.fetchBitmap(bitmap, control.bitmap_frame, &ppu.video_ram);
-    if (control.forced_blank) return;
+    if (ppu.isBlanked()) return;
     ppu.used.background_video_ram = true;
     if (slot < width) ppu.background_lines[2][slot] = pixel;
 }
@@ -252,7 +263,7 @@ fn background2IsAffine(ppu: *const Ppu) bool {
 }
 
 fn composite(ppu: *Ppu, x: usize) Colour {
-    if (ppu.display_control.forced_blank) return .white;
+    if (ppu.isBlanked()) return .white;
     return switch (ppu.frontPixel(x)) {
         .colour => |colour| colour,
         .palette_index => |index| ppu.paletteEntry(index),
@@ -769,9 +780,15 @@ const all_backgrounds = 0x0F00;
 const forced_blank = 0x0080;
 const second_bitmap_frame = 0x0010;
 
-fn showingBackground2Unscaled(control: u16) Ppu {
+fn settledOn(control: u16) Ppu {
     var ppu: Ppu = .powerOn();
-    ppu.writeRegister(.display_control, background_2_enable | control, 0xFFFF);
+    ppu.writeRegister(.display_control, control, 0xFFFF);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+    return ppu;
+}
+
+fn showingBackground2Unscaled(control: u16) Ppu {
+    var ppu = settledOn(background_2_enable | control);
     ppu.writeRegister(.background_2_pa, 0x100, 0xFFFF);
     ppu.writeRegister(.background_2_pd, 0x100, 0xFFFF);
     return ppu;
@@ -889,8 +906,7 @@ test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with pa
 
 test "with every background off, or on in a mode that does not draw it, the frame is palette entry 0 and video RAM is not used" {
     for ([_]u16{ 0, 3, background_2_enable | background_3_enable | 1, all_backgrounds | 2, all_backgrounds & ~@as(u16, background_2_enable) | 3, all_backgrounds | 6, all_backgrounds | 7 }) |control| {
-        var ppu: Ppu = .powerOn();
-        ppu.writeRegister(.display_control, control, 0xFFFF);
+        var ppu = settledOn(control);
         ppu.writePalette(u16, 0, 0x001F);
         ppu.video_ram = @splat(0x22);
 
@@ -903,8 +919,7 @@ test "with every background off, or on in a mode that does not draw it, the fram
 
 test "forced blank draws white and uses neither memory" {
     for ([_]u16{ background_2_enable | 4, all_backgrounds | 0 }) |control| {
-        var ppu: Ppu = .powerOn();
-        ppu.writeRegister(.display_control, control | forced_blank, 0xFFFF);
+        var ppu = settledOn(control | forced_blank);
         ppu.writePalette(u16, 0, 0x001F);
 
         const used = usedWhileTicking(&ppu, 228 * 1232);
@@ -914,15 +929,19 @@ test "forced blank draws white and uses neither memory" {
     }
 }
 
-test "forced blank ending within a line leaves the rest of the line's pixels in their columns" {
-    var ppu = showingBackground2Unscaled(3 | forced_blank);
+test "forced blank on and off again within a line blanks the pixels drawn between and leaves the rest in their columns" {
+    var ppu = showingBackground2Unscaled(3);
     ppu.writeVideoRam(u16, 2 * 200, 0x1234);
 
-    tickUntil(&ppu, 0, 500);
+    tickUntil(&ppu, 0, 46 + 4 * 50);
+    ppu.writeRegister(.display_control, forced_blank, forced_blank);
+    tickUntil(&ppu, 0, 46 + 4 * 100);
     ppu.writeRegister(.display_control, 0, forced_blank);
     tickUntil(&ppu, 1, 0);
 
-    try expectEqual(.{ Colour.white, Colour.black, Colour.fromHalfword(0x1234), Colour.black }, .{ ppu.frame[0][0], ppu.frame[0][199], ppu.frame[0][200], ppu.frame[0][201] });
+    const drawn = ppu.frame[0];
+    try expectEqual(.{ Colour.black, Colour.white, Colour.white, Colour.black }, .{ drawn[49], drawn[50], drawn[99], drawn[100] });
+    try expectEqual(.{ Colour.black, Colour.fromHalfword(0x1234), Colour.black }, .{ drawn[199], drawn[200], drawn[201] });
 }
 
 // NanoBoyAdvance hw-docs, "ppu/background".
@@ -1037,8 +1056,21 @@ test "a reference point written during a frame moves the lines after the one it 
     }
 }
 
-test "the line start does not step on a line that ends with background 2 off or in mode 0, 6 or 7" {
-    for ([_]struct { u16, u16 }{ .{ 3, 5 }, .{ background_2_enable | 0, 5 }, .{ background_2_enable | 6, 5 }, .{ background_2_enable | 7, 5 }, .{ background_2_enable | 1, 10 }, .{ background_2_enable | 2, 10 }, .{ background_2_enable | 4, 10 }, .{ background_2_enable | 5, 10 } }) |case| {
+test "the line start does not step on a line background 2 is not shown on, the two after it is turned on among them" {
+    var ppu = showingNumberedRows();
+
+    tickUntil(&ppu, 5, 0);
+    ppu.writeRegister(.display_control, 0, background_2_enable);
+    tickUntil(&ppu, 10, 0);
+    ppu.writeRegister(.display_control, background_2_enable, background_2_enable);
+    tickUntil(&ppu, 14, 0);
+
+    try expectRowOnLine(&ppu, 5, 12);
+    try expectRowOnLine(&ppu, 6, 13);
+}
+
+test "the line start does not step on a line that ends in mode 0, 6 or 7" {
+    for ([_]struct { u16, u16 }{ .{ background_2_enable | 0, 5 }, .{ background_2_enable | 6, 5 }, .{ background_2_enable | 7, 5 }, .{ background_2_enable | 1, 10 }, .{ background_2_enable | 2, 10 }, .{ background_2_enable | 4, 10 }, .{ background_2_enable | 5, 10 } }) |case| {
         const control_for_five_lines, const row_on_line_10 = case;
         var ppu = showingNumberedRows();
 
@@ -1061,15 +1093,13 @@ const map_block_1_start = 0x800;
 const tile_size = 0x20;
 
 fn showingText(background: usize) Ppu {
-    var ppu: Ppu = .powerOn();
-    ppu.writeRegister(.display_control, background_enables[background], 0xFFFF);
+    var ppu = settledOn(background_enables[background]);
     ppu.writeRegister(control_registers[background], map_block_1, 0xFFFF);
     return ppu;
 }
 
 fn showingFourPlainBackgrounds() Ppu {
-    var ppu: Ppu = .powerOn();
-    ppu.writeRegister(.display_control, all_backgrounds, 0xFFFF);
+    var ppu = settledOn(all_backgrounds);
     ppu.writePalette(u16, 0, 0x7FFF);
     for (0..4) |background| {
         const number: u16 = @intCast(background + 1);
@@ -1309,4 +1339,99 @@ test "a priority written within a line orders the backgrounds from the next pixe
     tickUntil(&ppu, 2, 0);
 
     try expectEqual(.{ colourOfPlainBackground(0), colourOfPlainBackground(1) }, .{ ppu.frame[1][99], ppu.frame[1][100] });
+}
+
+const WriteAndFirstLine = struct { u8, u11, usize };
+const delayed_writes = [_]WriteAndFirstLine{ .{ 5, 0, 7 }, .{ 5, 39, 7 }, .{ 5, 40, 8 }, .{ 5, 1231, 8 }, .{ 200, 0, 0 }, .{ 227, 40, 2 } };
+
+fn expectFrameChangesAtLine(ppu: *const Ppu, first_line: usize, before: Colour, from: Colour) !void {
+    var expected: [height][width]Colour = @splat(@splat(before));
+    for (expected[first_line..]) |*line| line.* = @splat(from);
+    try expectEqual(expected, ppu.frame);
+}
+
+fn withOneWhiteTextBackgroundOff() Ppu {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.background_0_control, map_block_1, 0xFFFF);
+    ppu.video_ram[0..tile_size].* = @splat(0x11);
+    ppu.writePalette(u16, 2 * 1, 0x7FFF);
+    return ppu;
+}
+
+// NanoBoyAdvance hw-test, "ppu/dispcnt-latch"; mGBA suite, "Layer toggle".
+test "a background turned on before cycle 40 of a line is shown whole from the line two after, and turned on later, from the line three after" {
+    for (delayed_writes) |write| {
+        const line, const cycle, const first_line_shown = write;
+        var ppu = withOneWhiteTextBackgroundOff();
+
+        tickUntil(&ppu, line, cycle);
+        ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+        tickUntil(&ppu, 160, 0);
+
+        try expectFrameChangesAtLine(&ppu, first_line_shown, .black, .white);
+    }
+}
+
+test "a background turned on reads no video RAM until the line it is shown on" {
+    for ([_]struct { Ppu, u16, MemoriesUsed }{
+        .{ withOneWhiteTextBackgroundOff(), background_enables[0], .{ .palette = 240, .video_ram = 31 + 2 * 31 } },
+        .{ inMode(3), background_2_enable, .{ .video_ram = 243 } },
+    }) |case| {
+        var ppu, const enable, const used_once_shown = case;
+
+        tickUntil(&ppu, 5, 0);
+        ppu.writeRegister(.display_control, enable, all_backgrounds);
+
+        try expectEqual(MemoriesUsed{ .palette = 2 * 240, .video_ram = 0 }, usedWhileTicking(&ppu, 2 * 1232));
+        try expectEqual(used_once_shown, usedWhileTicking(&ppu, 1232));
+    }
+}
+
+// mGBA suite, "Layer toggle 2".
+test "a background off as cycle 40 of a line begins is not shown on the line two after, though it is on again" {
+    var ppu = showingText(0);
+    ppu.video_ram[0..tile_size].* = @splat(0x11);
+    ppu.writePalette(u16, 2 * 1, 0x7FFF);
+
+    tickUntil(&ppu, 5, 39);
+    ppu.writeRegister(.display_control, 0, all_backgrounds);
+    tickTimes(&ppu, 2);
+    ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+    tickUntil(&ppu, 9, 0);
+
+    for ([_]struct { usize, Colour }{ .{ 6, .white }, .{ 7, .black }, .{ 8, .white } }) |case| {
+        const line, const colour = case;
+        try expectEqual(@as([width]Colour, @splat(colour)), ppu.frame[line]);
+    }
+}
+
+// NanoBoyAdvance hw-test, "ppu/dispcnt-latch".
+test "forced blank ended before cycle 40 of a line blanks until the line two after, and ended later, until the line three after" {
+    for (delayed_writes) |write| {
+        const line, const cycle, const first_line_drawn = write;
+        var ppu = settledOn(forced_blank);
+        ppu.writePalette(u16, 0, 0x001F);
+
+        tickUntil(&ppu, line, cycle);
+        ppu.writeRegister(.display_control, 0, forced_blank);
+        tickUntil(&ppu, 160, 0);
+
+        try expectFrameChangesAtLine(&ppu, first_line_drawn, .white, .fromHalfword(0x001F));
+    }
+}
+
+test "forced blank that has ended uses neither memory until the line it stops blanking" {
+    for ([_]struct { u16, MemoriesUsed }{
+        .{ all_backgrounds | 0, .{ .palette = 240, .video_ram = 4 * (31 + 2 * 31) } },
+        .{ background_2_enable | 3, .{ .video_ram = 243 } },
+    }) |case| {
+        const control, const used_once_drawn = case;
+        var ppu = settledOn(forced_blank | control);
+
+        tickUntil(&ppu, 5, 0);
+        ppu.writeRegister(.display_control, 0, forced_blank);
+
+        try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 2 * 1232));
+        try expectEqual(used_once_drawn, usedWhileTicking(&ppu, 1232));
+    }
 }
