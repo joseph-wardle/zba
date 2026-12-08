@@ -1794,6 +1794,9 @@ const attribute_read_alone_cycle = 40;
 const tile_read_alone_cycle = 46;
 const lines_until_a_background_written_on_shows = 2;
 const first_bitmap_fetch_cycle = lines_until_a_background_written_on_shows * 1232 + 34;
+const mode_0_with_background_0 = 0x0100;
+const mode_0_with_backgrounds_0_and_1 = 0x0300;
+const first_text_fetch_cycle = lines_until_a_background_written_on_shows * 1232 + 31;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
@@ -1962,7 +1965,7 @@ test "a palette read, write or opcode fetch repeats a cycle in which the display
     try expectEqual(.{ first_palette_read_cycle + 2, first_palette_read_cycle + 2 }, .{ writing.cycles, fetching.cycles });
 }
 
-test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, and one to the object tiles does not" {
+test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, and one to the object tiles in that cycle does not" {
     var background = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
     var objects = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
     var late = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle + 1);
@@ -1970,6 +1973,20 @@ test "a video RAM access repeats a cycle in which the display fetches a bitmap p
     try expectEqual(.{ 2, 1, 1 }, .{
         cyclesOf(&background, u16, video_ram_address, .nonsequential),
         cyclesOf(&objects, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&late, u16, video_ram_address, .nonsequential),
+    });
+}
+
+test "a video RAM access repeats each of two cycles in a row in which the display fetches for a text background" {
+    var one_background = displayingAtCycle(mode_0_with_background_0, first_text_fetch_cycle);
+    var at_first = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle);
+    var at_second = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle + 1);
+    var late = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle + 2);
+
+    try expectEqual(.{ 2, 3, 2, 1 }, .{
+        cyclesOf(&one_background, u16, video_ram_address, .nonsequential),
+        cyclesOf(&at_first, u16, video_ram_address, .nonsequential),
+        cyclesOf(&at_second, u16, video_ram_address, .nonsequential),
         cyclesOf(&late, u16, video_ram_address, .nonsequential),
     });
 }

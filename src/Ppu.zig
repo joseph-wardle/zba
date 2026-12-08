@@ -221,14 +221,14 @@ pub fn tick(ppu: *Ppu) Events {
 
 fn fetchObjects(ppu: *Ppu, cycle: u11) void {
     const first_cycle = 40;
-    const end_when_horizontal_blank_is_free = 1000;
+    const last_cycle_when_horizontal_blank_is_free = 998;
     const following_line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
     const evaluated_line = if (cycle >= first_cycle) following_line else ppu.line;
     if (evaluated_line >= height) return;
     if (cycle == first_cycle) ppu.objects.lineBegins(evaluated_line);
 
     const control = ppu.display_control;
-    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle < end_when_horizontal_blank_is_free);
+    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle <= last_cycle_when_horizontal_blank_is_free);
     if (!control.objects_enabled or cycle % 2 != 0 or !in_budget) return;
     const fetched = ppu.objects.fetchSlot(evaluated_line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
     ppu.used.object_attributes = fetched.read_object_attributes;
@@ -1577,15 +1577,15 @@ test "an attribute read uses the object attributes and a tile read the object ti
     try expectEqual(.{ false, false }, .{ ppu.usedVideoRam(0x0000), ppu.usedVideoRam(0x0_FFFE) });
 }
 
-test "in a bitmap mode a tile read uses the object tiles from tile 512, and the background's fetch does not use them" {
+test "in a bitmap mode a tile read uses the object tiles from tile 512 and not the part that reads zero, and the background's fetch uses neither" {
     var ppu = showingBackground2Unscaled(3 | objects_enable);
     giveOneColourToEveryObjectTile(&ppu);
     placeObject(&ppu, 0, .{ .attribute_2 = 512 });
 
     tickUntil(&ppu, 4, 43);
-    try expectEqual(.{ true, false }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000) });
+    try expectEqual(.{ true, false, false }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_8000) });
     tickUntil(&ppu, 4, 45);
-    try expectEqual(.{ false, true }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000) });
+    try expectEqual(.{ false, true, false }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_8000) });
 }
 
 test "an object's pixel uses the palette in the cycle it is drawn" {
