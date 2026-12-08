@@ -77,17 +77,17 @@ const Attribute2 = packed struct(u16) {
 const Reading = union(enum) {
     attributes_0_and_1,
     attribute_2: Attributes0And1,
-    matrix: struct { attributes: Attributes0And1, attribute_2: Attribute2, parameters: [4]i16, read: u2 },
+    matrix: struct { attributes: Attributes0And1, attribute_2: Attribute2, parameters: [4]i16, parameters_read: u2 },
 };
 
 const Drawing = struct {
     attributes: Attributes0And1,
     attribute_2: Attribute2,
     matrix: ?[4]i16,
-    slot: u9,
+    slots_done: u9,
 
     // NanoBoyAdvance hw-docs, "ppu/sprite": an affine object's first slot reads no tile.
-    fn slots(drawing: Drawing) u9 {
+    fn slotCount(drawing: Drawing) u9 {
         const columns = drawing.attributes.boxWidth() - drawing.attributes.firstVisibleColumn();
         return if (drawing.matrix == null) columns / 2 else 1 + columns;
     }
@@ -118,16 +118,16 @@ pub fn fetchSlot(objects: *Objects, line: u8, mapping: Mapping, object_tiles_sta
     var attribute_stage_runs = true;
 
     if (objects.drawing) |*drawing| {
-        const is_first = drawing.slot == 0;
-        const is_last = drawing.slot + 1 == drawing.slots();
+        const is_first = drawing.slots_done == 0;
+        const is_last = drawing.slots_done + 1 == drawing.slotCount();
         attribute_stage_runs = is_first or is_last;
-        const first_column = drawing.attributes.firstVisibleColumn();
+        const first_visible_column = drawing.attributes.firstVisibleColumn();
         if (drawing.matrix) |matrix| {
-            if (!is_first) fetched.read_video_ram = objects.drawPixel(drawing.*, matrix, first_column + drawing.slot - 1, line, mapping, object_tiles_start, video_ram);
+            if (!is_first) fetched.read_video_ram = objects.drawPixel(drawing.*, matrix, first_visible_column + drawing.slots_done - 1, line, mapping, object_tiles_start, video_ram);
         } else {
-            fetched.read_video_ram = objects.drawPair(drawing.*, first_column + 2 * drawing.slot, line, mapping, object_tiles_start, video_ram);
+            fetched.read_video_ram = objects.drawPair(drawing.*, first_visible_column + 2 * drawing.slots_done, line, mapping, object_tiles_start, video_ram);
         }
-        if (is_last) objects.drawing = null else drawing.slot += 1;
+        if (is_last) objects.drawing = null else drawing.slots_done += 1;
     }
 
     if (!attribute_stage_runs) return fetched;
@@ -142,21 +142,21 @@ pub fn fetchSlot(objects: *Objects, line: u8, mapping: Mapping, object_tiles_sta
             fetched.read_object_attributes = true;
             const attribute_2: Attribute2 = @fromBackingInt(std.mem.readInt(u16, entry[4..6], .little));
             if (attributes.isAffine()) {
-                objects.reading = .{ .matrix = .{ .attributes = attributes, .attribute_2 = attribute_2, .parameters = @splat(0), .read = 0 } };
+                objects.reading = .{ .matrix = .{ .attributes = attributes, .attribute_2 = attribute_2, .parameters = @splat(0), .parameters_read = 0 } };
             } else objects.beginDrawing(attributes, attribute_2, null);
         },
         .matrix => |*matrix| {
             fetched.read_object_attributes = true;
-            const parameter = @as(usize, matrix.attributes.orientation.matrix) * 32 + 6 + @as(usize, matrix.read) * 8;
-            matrix.parameters[matrix.read] = std.mem.readInt(i16, object_attributes[parameter..][0..2], .little);
-            if (matrix.read == 3) objects.beginDrawing(matrix.attributes, matrix.attribute_2, matrix.parameters) else matrix.read += 1;
+            const parameter = @as(usize, matrix.attributes.orientation.matrix) * 32 + 6 + @as(usize, matrix.parameters_read) * 8;
+            matrix.parameters[matrix.parameters_read] = std.mem.readInt(i16, object_attributes[parameter..][0..2], .little);
+            if (matrix.parameters_read == 3) objects.beginDrawing(matrix.attributes, matrix.attribute_2, matrix.parameters) else matrix.parameters_read += 1;
         },
     }
     return fetched;
 }
 
 fn beginDrawing(objects: *Objects, attributes: Attributes0And1, attribute_2: Attribute2, matrix: ?[4]i16) void {
-    objects.drawing = .{ .attributes = attributes, .attribute_2 = attribute_2, .matrix = matrix, .slot = 0 };
+    objects.drawing = .{ .attributes = attributes, .attribute_2 = attribute_2, .matrix = matrix, .slots_done = 0 };
     objects.reading = .attributes_0_and_1;
     objects.next_entry += 1;
 }
@@ -601,6 +601,9 @@ test "a tile below where the object tiles start takes its slots, reads nothing a
     const at = evaluateWith(0, .one_dimensional, bitmap_mode_start, &objectAttributesWith(&.{.{ .tile = 512 }}), &video_ram);
     try expectEqual(.{ 4, slots_with_nothing_drawn + 3 }, .{ at.tile_reads, at.slots });
     try expectEqual(pixel(1, 0), at.shown(0, 0));
+
+    const affine_below = withMatrix(objectAttributesWith(&.{.{ .kind = .affine, .tile = 511 }}), 0, identity);
+    try expectEqual(0, evaluateWith(0, .one_dimensional, bitmap_mode_start, &affine_below, &video_ram).tile_reads);
 }
 
 test "a disabled object and one in the prohibited mode each take one attribute read and draw nothing" {
