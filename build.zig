@@ -40,6 +40,8 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("jsmolka/memory.gba", .{ .root_source_file = jsmolka.path(b, "memory/memory.gba") });
     roms.addAnonymousImport("jsmolka/sram.gba", .{ .root_source_file = jsmolka.path(b, "save/sram.gba") });
     roms.addAnonymousImport("jsmolka/none.gba", .{ .root_source_file = jsmolka.path(b, "save/none.gba") });
+    roms.addAnonymousImport("jsmolka/stripes.gba", .{ .root_source_file = jsmolka.path(b, "ppu/stripes.gba") });
+    roms.addAnonymousImport("jsmolka/shades.gba", .{ .root_source_file = jsmolka.path(b, "ppu/shades.gba") });
 
     const alyosha = pinnedClone(b, "https://github.com/alyosha-tas/gba-tests", "66f5f1d60cd7030b600606886c76f5c821ecaf9d");
     roms.addAnonymousImport("alyosha/arm.gba", .{ .root_source_file = alyosha.path(b, "arm/arm.gba") });

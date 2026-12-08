@@ -496,6 +496,7 @@ test "nba ppu status-irq-dma, DMA" {
 const ram_access_timing = @embedFile("nba/ram-access-timing.gba");
 const ram_access_timing_key_poll_address = 0x0800_1876;
 const ram_access_timing_cycles = 1231;
+const ram_access_timing_byte_of_cycle_0 = 139;
 
 // NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM delays its access by each of 1 to 1,231 cycles and saves a byte for each, 1 where it waited.
 fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
@@ -511,8 +512,8 @@ fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles
     return waits;
 }
 
-const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(173, 243);
-const waiting_at_each_palette_read = waitingEveryFourthCycle(185, 240);
+const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 34, 243);
+const waiting_at_each_palette_read = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 46, 240);
 const never_waiting: [ram_access_timing_cycles]u8 = @splat(0);
 
 test "nba ppu ram-access-timing, Mode 3" {
@@ -529,6 +530,129 @@ test "nba ppu ram-access-timing, PRAM (OFF)" {
 
 test "nba ppu ram-access-timing, PRAM Mode 3" {
     try std.testing.expectEqual(never_waiting, try accessWaits(&.{ 5, 9 }));
+}
+
+const TileDepth = enum { four_bits, eight_bits };
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing": Mode 0 asks for a background and its tile depth, then for a horizontal scroll that Right raises.
+fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_access_timing_cycles]u8 {
+    const backgrounds_entry = switch (depth) {
+        .four_bits => background,
+        .eight_bits => 4 + background,
+    };
+    var machine = try boot(ram_access_timing, .static_ram);
+    try chooseMenuEntry(&machine, 0, ram_access_timing_key_poll_address);
+    try chooseMenuEntry(&machine, backgrounds_entry, ram_access_timing_key_poll_address);
+    for (0..scroll) |_| try press(&machine, .{ .right = true }, ram_access_timing_key_poll_address);
+    try press(&machine, .{ .a = true }, ram_access_timing_key_poll_address);
+    try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
+    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background": a map entry every 32 cycles, then its tile's halfwords. NanoBoyAdvance's source, unconfirmed on hardware: an entry read in cycles 1003 to 1005 is dropped, and none is read later.
+fn waitingAtEachTextFetch(background: usize, depth: TileDepth, scroll: usize) [ram_access_timing_cycles]u8 {
+    const halfword_cycles_after_map: []const usize = switch (depth) {
+        .four_bits => &.{ 4, 20 },
+        .eight_bits => &.{ 4, 12, 20, 28 },
+    };
+    var waits: [ram_access_timing_cycles]u8 = @splat(0);
+    var map_cycle = 31 + background - 4 * (scroll % 8);
+    while (map_cycle < 1006) : (map_cycle += 32) {
+        waits[ram_access_timing_byte_of_cycle_0 + map_cycle] = 1;
+        const entry_is_kept = map_cycle < 1003;
+        if (entry_is_kept) {
+            for (halfword_cycles_after_map) |after| waits[ram_access_timing_byte_of_cycle_0 + map_cycle + after] = 1;
+        }
+    }
+    return waits;
+}
+
+fn expectTextFetchWaits(background: usize, depth: TileDepth, scroll: usize) !void {
+    try std.testing.expectEqual(waitingAtEachTextFetch(background, depth, scroll), try textAccessWaits(background, depth, scroll));
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 0" {
+    try expectTextFetchWaits(0, .four_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 1 at 4 bits, scroll 0" {
+    try expectTextFetchWaits(1, .four_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 2 at 4 bits, scroll 0" {
+    try expectTextFetchWaits(2, .four_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 3 at 4 bits, scroll 0" {
+    try expectTextFetchWaits(3, .four_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 8 bits, scroll 0" {
+    try expectTextFetchWaits(0, .eight_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 1 at 8 bits, scroll 0" {
+    try expectTextFetchWaits(1, .eight_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 2 at 8 bits, scroll 0" {
+    try expectTextFetchWaits(2, .eight_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 3 at 8 bits, scroll 0" {
+    try expectTextFetchWaits(3, .eight_bits, 0);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 1" {
+    try expectTextFetchWaits(0, .four_bits, 1);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 2" {
+    try expectTextFetchWaits(0, .four_bits, 2);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 3" {
+    try expectTextFetchWaits(0, .four_bits, 3);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 4" {
+    try expectTextFetchWaits(0, .four_bits, 4);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 5" {
+    try expectTextFetchWaits(0, .four_bits, 5);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 6" {
+    try expectTextFetchWaits(0, .four_bits, 6);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 7" {
+    try expectTextFetchWaits(0, .four_bits, 7);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 4 bits, scroll 8" {
+    try expectTextFetchWaits(0, .four_bits, 8);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 1 at 4 bits, scroll 5" {
+    try expectTextFetchWaits(1, .four_bits, 5);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 2 at 4 bits, scroll 5" {
+    try expectTextFetchWaits(2, .four_bits, 5);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 3 at 4 bits, scroll 5" {
+    try expectTextFetchWaits(3, .four_bits, 5);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 3 at 4 bits, scroll 6" {
+    try expectTextFetchWaits(3, .four_bits, 6);
+}
+
+test "nba ppu ram-access-timing, Mode 0, background 0 at 8 bits, scroll 5" {
+    try expectTextFetchWaits(0, .eight_bits, 5);
 }
 
 fn runToLine(machine: *zba.Machine, line: u8) !void {
@@ -556,4 +680,22 @@ test "nba ppu bgx" {
     for (1..160) |line| expected[line][130] = .white;
 
     try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("nba/bgx.gba"), 9));
+}
+
+test "jsmolka ppu stripes" {
+    var expected: [160][240]zba.Machine.Colour = undefined;
+    for (&expected) |*row| {
+        for (row, 0..) |*colour, x| colour.* = .fromHalfword(if (x / 8 % 2 == 0) 0x560B else 0x6290);
+    }
+
+    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/stripes.gba"), 1));
+}
+
+test "jsmolka ppu shades" {
+    var expected: [160][240]zba.Machine.Colour = undefined;
+    for (&expected) |*row| {
+        for (row, 0..) |*colour, x| colour.* = .fromHalfword(@intCast((x / 16) << 11));
+    }
+
+    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }
