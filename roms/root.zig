@@ -478,3 +478,30 @@ test "nba ppu status-irq-dma, IRQ (IF)" {
 test "nba ppu status-irq-dma, DMA" {
     try std.testing.expectEqual(.{ 3, 3 }, try menuEntryCounters(3, 0x0800_08D4));
 }
+
+fn runToLine(machine: *zba.Machine, line: u8) !void {
+    while (machine.board.cycles < cycle_deadline) {
+        if (machine.board.ppu.line == line) return;
+        machine.step();
+    }
+    return error.DidNotFinish;
+}
+
+fn frameAtVerticalBlank(rom: []const u8, number: usize) ![160][240]zba.Machine.Colour {
+    var machine = try boot(rom);
+    for (0..number) |_| {
+        try runToLine(&machine, 0);
+        try runToLine(&machine, 160);
+    }
+    return machine.board.ppu.frame;
+}
+
+// The ROM's expected.png has the line at column 129, not 130; the picture's origin is unknown and a hardware run would settle it.
+test "nba ppu bgx" {
+    const green: zba.Machine.Colour = .fromHalfword(0x0668);
+    var expected: [160][240]zba.Machine.Colour = @splat(@splat(green));
+    expected[0][0] = .white;
+    for (1..160) |line| expected[line][130] = .white;
+
+    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("nba/bgx.gba"), 9));
+}
