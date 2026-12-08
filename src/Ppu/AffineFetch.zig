@@ -4,6 +4,7 @@ const AffineFetch = @This();
 
 x: Axis,
 y: Axis,
+map_entry: u8,
 
 // GBATEK, "LCD I/O BG Rotation/Scaling": every value is signed with 8 fractional bits.
 pub const Axis = struct {
@@ -64,9 +65,10 @@ pub const Bitmap = enum {
 };
 
 const second_bitmap_frame_start = 0xA000;
+const background_video_ram_size = 0x1_0000;
 
 pub fn powerOn() AffineFetch {
-    return .{ .x = .power_on, .y = .power_on };
+    return .{ .x = .power_on, .y = .power_on, .map_entry = 0 };
 }
 
 pub fn lineBegins(fetch: *AffineFetch, first_of_frame: bool) void {
@@ -77,6 +79,42 @@ pub fn lineBegins(fetch: *AffineFetch, first_of_frame: bool) void {
 pub fn lineEnds(fetch: *AffineFetch) void {
     fetch.x.line_start +%= fetch.x.step_per_line;
     fetch.y.line_start +%= fetch.y.step_per_line;
+}
+
+const MapPosition = struct { x: usize, y: usize, map_size: usize, is_in_map: bool };
+
+// GBATEK, "LCD I/O BG Control", for the map's size.
+fn mapPosition(fetch: *const AffineFetch, control: Ppu.BackgroundControl) MapPosition {
+    const map_size = @as(i28, 128) << @as(u2, @bitCast(control.size));
+    const x = fetch.x.position >> 8;
+    const y = fetch.y.position >> 8;
+    return .{
+        .x = @intCast(@mod(x, map_size)),
+        .y = @intCast(@mod(y, map_size)),
+        .map_size = @intCast(map_size),
+        .is_in_map = x >= 0 and x < map_size and y >= 0 and y < map_size,
+    };
+}
+
+// GBATEK, "LCD VRAM BG Screen Data Format (BG Map)": one byte an entry.
+pub fn fetchMapEntry(fetch: *AffineFetch, control: Ppu.BackgroundControl, video_ram: *const [0x1_8000]u8) bool {
+    const position = fetch.mapPosition(control);
+    const address = @as(usize, control.map_block) * 0x800 + position.y / 8 * (position.map_size / 8) + position.x / 8;
+    const is_readable = address < background_video_ram_size;
+    fetch.map_entry = if (is_readable) video_ram[address] else 0;
+    return is_readable;
+}
+
+// GBATEK, "LCD I/O BG Control": a position outside the map is transparent unless bit 13 wraps it.
+pub fn fetchTilePixel(fetch: *AffineFetch, control: Ppu.BackgroundControl, video_ram: *const [0x1_8000]u8) Ppu.BackgroundPixel {
+    const position = fetch.mapPosition(control);
+    fetch.x.position +%= fetch.x.step_per_pixel;
+    fetch.y.position +%= fetch.y.step_per_pixel;
+
+    const address = @as(usize, control.tile_block) * 0x4000 + @as(usize, fetch.map_entry) * 64 + 8 * (position.y % 8) + position.x % 8;
+    const index = video_ram[address];
+    const is_shown = control.wraps or position.is_in_map;
+    return if (index == 0 or !is_shown) .transparent else .{ .palette_index = index };
 }
 
 pub fn fetchBitmap(fetch: *AffineFetch, bitmap: Bitmap, bitmap_frame: u1, video_ram: *const [0x1_8000]u8) Ppu.BackgroundPixel {
@@ -135,12 +173,13 @@ fn videoRamWith(halfwords: []const struct { usize, u16 }) [0x1_8000]u8 {
     return video_ram;
 }
 
-test "power-on leaves the reference point, the steps and the position zero, with no write waiting" {
+test "power-on leaves the reference point, the steps, the position and the map entry zero, with no write waiting" {
     const fetch: AffineFetch = .powerOn();
 
     for ([_]Axis{ fetch.x, fetch.y }) |axis| {
         try expectEqual(.{ 0, false, 0, 0, 0, 0 }, .{ axis.reference, axis.reference_written, axis.step_per_pixel, axis.step_per_line, axis.line_start, axis.position });
     }
+    try expectEqual(0, fetch.map_entry);
 }
 
 // GBATEK, "LCD VRAM Bitmap BG Modes".
@@ -339,4 +378,102 @@ test "a position wraps at 28 bits" {
     fetch.lineEnds();
     fetch.lineBegins(false);
     try expectEqual(std.math.maxInt(i28), fetch.y.position);
+}
+
+fn controlWith(bits: u16) Ppu.BackgroundControl {
+    return @fromBackingInt(bits);
+}
+
+fn fetchTile(fetch: *AffineFetch, control: Ppu.BackgroundControl, video_ram: *const [0x1_8000]u8) BackgroundPixel {
+    _ = fetch.fetchMapEntry(control, video_ram);
+    return fetch.fetchTilePixel(control, video_ram);
+}
+
+// GBATEK, "LCD VRAM BG Screen Data Format (BG Map)".
+test "an affine map has one byte an entry, in the map block, in rows of 16, 32, 64 or 128 entries by the size" {
+    for (0..4) |size| {
+        const control = controlWith(@intCast(0x0200 | size << 14));
+        const entries_in_a_row = @as(usize, 16) << @intCast(size);
+        var video_ram: [0x1_8000]u8 = @splat(0);
+        video_ram[0x1000 + 3 * entries_in_a_row + 5] = 7;
+        video_ram[7 * 64 + 8 * 2 + 1] = 0x21;
+
+        var fetch = at((8 * 5 + 1) * one, (8 * 3 + 2) * one);
+        try expectEqual(true, fetch.fetchMapEntry(control, &video_ram));
+        try expectEqual(BackgroundPixel{ .palette_index = 0x21 }, fetch.fetchTilePixel(control, &video_ram));
+    }
+}
+
+// GBATEK, "LCD VRAM Character Data".
+test "an affine tile is 64 palette indices in the tile block, whatever the colours bit, and index 0 is transparent" {
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    video_ram[0] = 3;
+    video_ram[0x8000 + 3 * 64 + 8 * 7 + 7] = 9;
+
+    for ([_]u16{ 0x0008, 0x0088 }) |bits| {
+        var fetch = at(7 * one, 7 * one);
+        try expectEqual(BackgroundPixel{ .palette_index = 9 }, fetchTile(&fetch, controlWith(bits), &video_ram));
+        fetch = at(6 * one, 7 * one);
+        try expectEqual(BackgroundPixel.transparent, fetchTile(&fetch, controlWith(bits), &video_ram));
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "a position outside the map is transparent on every side, and its map entry is read all the same" {
+    const video_ram: [0x1_8000]u8 = @splat(0x11);
+    const control = controlWith(0);
+
+    for ([_]struct { i28, i28 }{ .{ -1, 0 }, .{ 128 * one, 0 }, .{ 0, -1 }, .{ 0, 128 * one } }) |case| {
+        const x, const y = case;
+        var fetch = at(x, y);
+        try expectEqual(true, fetch.fetchMapEntry(control, &video_ram));
+        try expectEqual(BackgroundPixel.transparent, fetch.fetchTilePixel(control, &video_ram));
+    }
+
+    var fetch = at(127 * one, 127 * one);
+    try expectEqual(BackgroundPixel{ .palette_index = 0x11 }, fetchTile(&fetch, control, &video_ram));
+}
+
+// GBATEK, "LCD I/O BG Control".
+test "with bit 13 of the control set a position outside the map wraps into it" {
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    video_ram[16 * 1 + 15] = 2;
+    video_ram[2 * 64 + 8 * 1 + 7] = 5;
+
+    var fetch = at(-1, (128 + 9) * one);
+    try expectEqual(BackgroundPixel{ .palette_index = 5 }, fetchTile(&fetch, controlWith(0x2000), &video_ram));
+    fetch = at((128 + 127) * one, -119 * one);
+    try expectEqual(BackgroundPixel{ .palette_index = 5 }, fetchTile(&fetch, controlWith(0x2000), &video_ram));
+}
+
+test "an affine map entry at or past 64 KB is not read and is tile 0" {
+    const control = controlWith(0xDF00);
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    video_ram[0xFFFF] = 5;
+    video_ram[0x1_007F] = 5;
+    video_ram[5 * 64 + 8 * 7] = 2;
+    video_ram[0] = 1;
+    var fetch = at(1016 * one, 127 * one);
+    fetch.y.writeStepPerPixel(one, 0xFFFF);
+
+    try expectEqual(true, fetch.fetchMapEntry(control, &video_ram));
+    try expectEqual(BackgroundPixel{ .palette_index = 2 }, fetch.fetchTilePixel(control, &video_ram));
+    try expectEqual(false, fetch.fetchMapEntry(control, &video_ram));
+    try expectEqual(BackgroundPixel{ .palette_index = 1 }, fetch.fetchTilePixel(control, &video_ram));
+}
+
+test "the map read leaves the position and the tile read steps it by the two steps per pixel, in the map or out of it" {
+    const video_ram: [0x1_8000]u8 = @splat(0);
+    const y: i28 = 10 * one;
+
+    for ([_]i28{ 20 * one, -20 * one }) |x| {
+        var fetch = at(x, y);
+        fetch.x.writeStepPerPixel(2 * one, 0xFFFF);
+        fetch.y.writeStepPerPixel(@bitCast(@as(i16, -one)), 0xFFFF);
+
+        _ = fetch.fetchMapEntry(controlWith(0), &video_ram);
+        try expectEqual(.{ x, y }, .{ fetch.x.position, fetch.y.position });
+        _ = fetch.fetchTilePixel(controlWith(0), &video_ram);
+        try expectEqual(.{ x + 2 * one, y - one }, .{ fetch.x.position, fetch.y.position });
+    }
 }

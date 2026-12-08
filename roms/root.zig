@@ -526,6 +526,29 @@ const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(ram_access_timing_b
 const waiting_at_each_palette_read = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 46, 240);
 const never_waiting: [ram_access_timing_cycles]u8 = @splat(0);
 
+// NanoBoyAdvance hw-docs, "ppu/background": a map entry and its tile in the cycle after, every four cycles, and nothing from cycle 1006. No expected result is published for the Mode 2 entries.
+fn waitingAtEachAffineFetch(first_map_cycles: []const usize) [ram_access_timing_cycles]u8 {
+    var waits: [ram_access_timing_cycles]u8 = @splat(0);
+    for (first_map_cycles) |first| {
+        for (first..1006) |cycle| {
+            if ((cycle - first) % 4 < 2) waits[ram_access_timing_byte_of_cycle_0 + cycle] = 1;
+        }
+    }
+    return waits;
+}
+
+test "nba ppu ram-access-timing, Mode 2, background 2" {
+    try std.testing.expectEqual(waitingAtEachAffineFetch(&.{33}), try accessWaits(&.{ 1, 0 }));
+}
+
+test "nba ppu ram-access-timing, Mode 2, background 3" {
+    try std.testing.expectEqual(waitingAtEachAffineFetch(&.{31}), try accessWaits(&.{ 1, 1 }));
+}
+
+test "nba ppu ram-access-timing, Mode 2, backgrounds 2 and 3" {
+    try std.testing.expectEqual(waitingAtEachAffineFetch(&.{ 33, 31 }), try accessWaits(&.{ 1, 2 }));
+}
+
 test "nba ppu ram-access-timing, Mode 3" {
     try std.testing.expectEqual(waiting_at_each_bitmap_fetch, try accessWaits(&.{2}));
 }
@@ -570,6 +593,22 @@ test "nba ppu ram-access-timing, Sprite, three objects 16 wide, attributes" {
 
 test "nba ppu ram-access-timing, Sprite, three objects 16 wide, tiles" {
     try expectObjectFetchWaits(1, &.{.{ .first = 44, .last = 90 }});
+}
+
+test "nba ppu ram-access-timing, Sprite, three affine objects 16 wide, attributes" {
+    try expectObjectFetchWaits(4, &.{ .{ .first = 40, .last = 52 }, .{ .first = 84, .last = 94 }, .{ .first = 126, .last = 136 }, .{ .first = 168, .last = 414 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, three affine objects 16 wide, tiles" {
+    try expectObjectFetchWaits(5, &.{ .{ .first = 54, .last = 84 }, .{ .first = 96, .last = 126 }, .{ .first = 138, .last = 168 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, three double-size affine objects 16 wide, attributes" {
+    try expectObjectFetchWaits(6, &.{ .{ .first = 40, .last = 52 }, .{ .first = 116, .last = 126 }, .{ .first = 190, .last = 200 }, .{ .first = 264, .last = 510 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, three double-size affine objects 16 wide, tiles" {
+    try expectObjectFetchWaits(7, &.{ .{ .first = 54, .last = 116 }, .{ .first = 128, .last = 190 }, .{ .first = 202, .last = 264 } });
 }
 
 // alyosha-tas gba-tests, "ppu/Sprite_Last_VRAM_Access_Free", for cycle 998.

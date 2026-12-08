@@ -11,7 +11,7 @@ line: u8,
 cycle: u11,
 backgrounds: [4]Background,
 text_fetches: [4]TextFetch,
-background_2_affine: AffineFetch,
+affine_fetches: [2]AffineFetch,
 background_lines: [4][width]BackgroundPixel,
 objects: Objects,
 used: Used,
@@ -70,6 +70,14 @@ pub const Register = enum(u10) {
     background_2_x_high = 0x2A,
     background_2_y_low = 0x2C,
     background_2_y_high = 0x2E,
+    background_3_pa = 0x30,
+    background_3_pb = 0x32,
+    background_3_pc = 0x34,
+    background_3_pd = 0x36,
+    background_3_x_low = 0x38,
+    background_3_x_high = 0x3A,
+    background_3_y_low = 0x3C,
+    background_3_y_high = 0x3E,
     _,
 
     pub fn at(aligned: u32) ?Register {
@@ -108,7 +116,7 @@ pub const BackgroundControl = packed struct(u16) {
     mosaic: bool,
     colours: Colours,
     map_block: u5,
-    unbuilt_bit_13: u1,
+    wraps: bool,
     size: packed struct(u2) { wide: bool, tall: bool },
 
     pub const Colours = enum(u1) { sixteen_palettes_of_16, one_palette_of_256 };
@@ -156,7 +164,7 @@ pub fn powerOn() Ppu {
         .cycle = 0,
         .backgrounds = @splat(.power_on),
         .text_fetches = @splat(.powerOn()),
-        .background_2_affine = .powerOn(),
+        .affine_fetches = @splat(.powerOn()),
         .background_lines = @splat(@splat(.transparent)),
         .objects = .powerOn(),
         .used = .{},
@@ -174,7 +182,7 @@ pub fn tick(ppu: *Ppu) Events {
     ppu.fetchObjects(ending_cycle);
     if (ppu.line < height) {
         ppu.fetchText(ending_cycle);
-        if (slotStartingAt(34, ending_cycle)) |slot| ppu.fetchBackground2(slot);
+        ppu.fetchAffine(ending_cycle);
         if (slotStartingAt(46, ending_cycle)) |x| ppu.frame[ppu.line][x] = ppu.composite(x);
     }
 
@@ -183,12 +191,14 @@ pub fn tick(ppu: *Ppu) Events {
     ppu.cycle = if (ppu.cycle == cycles_per_line - 1) 0 else ppu.cycle + 1;
     switch (ppu.cycle) {
         0 => {
-            if (ppu.line < height and ppu.background2IsAffine()) ppu.background_2_affine.lineEnds();
+            for (affine_backgrounds) |background| {
+                if (ppu.line < height and ppu.backgroundEnabled(background) and ppu.affineSource(background) != null) ppu.affine_fetches[background - 2].lineEnds();
+            }
             ppu.earlier_display_controls[0] = ppu.earlier_display_controls[1];
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             if (ppu.line < height) {
-                ppu.background_2_affine.lineBegins(ppu.line == 0);
+                for (&ppu.affine_fetches) |*fetch| fetch.lineBegins(ppu.line == 0);
                 for (&ppu.text_fetches) |*fetch| fetch.lineBegins();
                 ppu.background_lines = @splat(@splat(.transparent));
             }
@@ -267,24 +277,42 @@ fn isBlanked(ppu: *const Ppu) bool {
     return ppu.display_control.forced_blank or ppu.earlier_display_controls[0].forced_blank;
 }
 
-fn fetchBackground2(ppu: *Ppu, slot: usize) void {
-    const control = ppu.display_control;
-    if (!ppu.backgroundEnabled(2)) return;
-    const bitmap: AffineFetch.Bitmap = switch (control.mode) {
-        3 => .colours_240_by_160,
-        4 => .palette_indices_240_by_160,
-        5 => .colours_160_by_128,
-        else => return,
+const affine_backgrounds = [2]usize{ 2, 3 };
+
+const AffineSource = union(enum) { tiles, bitmap: AffineFetch.Bitmap };
+
+fn affineSource(ppu: *const Ppu, background: usize) ?AffineSource {
+    return switch (ppu.display_control.mode) {
+        1 => if (background == 2) .tiles else null,
+        2 => .tiles,
+        3 => if (background == 2) .{ .bitmap = .colours_240_by_160 } else null,
+        4 => if (background == 2) .{ .bitmap = .palette_indices_240_by_160 } else null,
+        5 => if (background == 2) .{ .bitmap = .colours_160_by_128 } else null,
+        else => null,
     };
-    const pixel = ppu.background_2_affine.fetchBitmap(bitmap, control.bitmap_frame, &ppu.video_ram);
-    if (ppu.isBlanked()) return;
-    ppu.used.background_video_ram = true;
-    if (slot < width) ppu.background_lines[2][slot] = pixel;
 }
 
-fn background2IsAffine(ppu: *const Ppu) bool {
-    const control = ppu.display_control;
-    return ppu.backgroundEnabled(2) and control.mode >= 1 and control.mode <= 5;
+// NanoBoyAdvance hw-docs, "ppu/background": background 3's map entry in cycle 31 + 4x and its pixel in the next, background 2's two cycles later.
+fn fetchAffine(ppu: *Ppu, cycle: u11) void {
+    for (affine_backgrounds, [2]u11{ 33, 31 }) |background, first_map_cycle| {
+        if (!ppu.backgroundEnabled(background)) continue;
+        const source = ppu.affineSource(background) orelse continue;
+        const fetch = &ppu.affine_fetches[background - 2];
+        const control = ppu.backgrounds[background].control;
+
+        if (slotStartingAt(first_map_cycle, cycle) != null and source == .tiles and !ppu.isBlanked()) {
+            if (fetch.fetchMapEntry(control, &ppu.video_ram)) ppu.used.background_video_ram = true;
+        }
+        if (slotStartingAt(first_map_cycle + 1, cycle)) |x| {
+            const pixel = switch (source) {
+                .tiles => fetch.fetchTilePixel(control, &ppu.video_ram),
+                .bitmap => |bitmap| fetch.fetchBitmap(bitmap, ppu.display_control.bitmap_frame, &ppu.video_ram),
+            };
+            if (ppu.isBlanked()) continue;
+            ppu.used.background_video_ram = true;
+            if (x < width) ppu.background_lines[background][x] = pixel;
+        }
+    }
 }
 
 fn composite(ppu: *Ppu, x: usize) Colour {
@@ -346,7 +374,8 @@ pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
 }
 
 pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void {
-    const background_2 = &ppu.background_2_affine;
+    const background_2 = &ppu.affine_fetches[0];
+    const background_3 = &ppu.affine_fetches[1];
     switch (register) {
         .display_control => ppu.display_control = @fromBackingInt(merged(@backingInt(ppu.display_control), value, mask)),
         .display_status => ppu.display_status = @fromBackingInt(merged(@backingInt(ppu.display_status), value, mask & 0xFF38)),
@@ -370,6 +399,14 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
         .background_2_x_high => background_2.x.writeReference(.high, value, mask),
         .background_2_y_low => background_2.y.writeReference(.low, value, mask),
         .background_2_y_high => background_2.y.writeReference(.high, value, mask),
+        .background_3_pa => background_3.x.writeStepPerPixel(value, mask),
+        .background_3_pb => background_3.x.writeStepPerLine(value, mask),
+        .background_3_pc => background_3.y.writeStepPerPixel(value, mask),
+        .background_3_pd => background_3.y.writeStepPerLine(value, mask),
+        .background_3_x_low => background_3.x.writeReference(.low, value, mask),
+        .background_3_x_high => background_3.x.writeReference(.high, value, mask),
+        .background_3_y_low => background_3.y.writeReference(.low, value, mask),
+        .background_3_y_high => background_3.y.writeReference(.high, value, mask),
         else => {},
     }
 }
@@ -940,7 +977,7 @@ test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with pa
 }
 
 test "with every background off, or on in a mode that does not draw it, the frame is palette entry 0 and video RAM is not used" {
-    for ([_]u16{ 0, 3, background_2_enable | background_3_enable | 1, all_backgrounds | 2, all_backgrounds & ~@as(u16, background_2_enable) | 3, all_backgrounds | 6, all_backgrounds | 7 }) |control| {
+    for ([_]u16{ 0, 3, background_3_enable | 1, background_enables[0] | background_enables[1] | 2, all_backgrounds & ~@as(u16, background_2_enable) | 3, all_backgrounds | 6, all_backgrounds | 7 }) |control| {
         var ppu = settledOn(control);
         ppu.writePalette(u16, 0, 0x001F);
         ppu.video_ram = @splat(0x22);
@@ -953,7 +990,7 @@ test "with every background off, or on in a mode that does not draw it, the fram
 }
 
 test "forced blank draws white and uses neither memory" {
-    for ([_]u16{ background_2_enable | 4, all_backgrounds | 0 }) |control| {
+    for ([_]u16{ background_2_enable | 4, all_backgrounds | 0, all_backgrounds | 2 }) |control| {
         var ppu = settledOn(control | forced_blank);
         ppu.writePalette(u16, 0, 0x001F);
 
@@ -1116,6 +1153,143 @@ test "the line start does not step on a line that ends in mode 0, 6 or 7" {
         tickUntil(&ppu, 11, 0);
 
         try expectRowOnLine(&ppu, row_on_line_10, 10);
+    }
+}
+
+const AffineRegisters = struct { pa: Register, pb: Register, pc: Register, pd: Register, x_low: Register, x_high: Register, y_low: Register, y_high: Register };
+
+const affine_registers = [2]AffineRegisters{
+    .{ .pa = .background_2_pa, .pb = .background_2_pb, .pc = .background_2_pc, .pd = .background_2_pd, .x_low = .background_2_x_low, .x_high = .background_2_x_high, .y_low = .background_2_y_low, .y_high = .background_2_y_high },
+    .{ .pa = .background_3_pa, .pb = .background_3_pb, .pc = .background_3_pc, .pd = .background_3_pd, .x_low = .background_3_x_low, .x_high = .background_3_x_high, .y_low = .background_3_y_low, .y_high = .background_3_y_high },
+};
+
+fn showingAffineTilesUnscaled(mode: u16, background: usize) Ppu {
+    var ppu = settledOn(background_enables[background] | mode);
+    ppu.writeRegister(control_registers[background], map_block_1, 0xFFFF);
+    ppu.writeRegister(affine_registers[background - 2].pa, 0x100, 0xFFFF);
+    ppu.writeRegister(affine_registers[background - 2].pd, 0x100, 0xFFFF);
+    return ppu;
+}
+
+// GBATEK, "LCD I/O BG Rotation/Scaling".
+test "backgrounds 2 and 3 each have four steps and a reference point of two halves a coordinate" {
+    var ppu: Ppu = .powerOn();
+    for (affine_registers, [2]u16{ 0x0200, 0x0300 }) |registers, base| {
+        ppu.writeRegister(registers.pa, base + 1, 0xFFFF);
+        ppu.writeRegister(registers.pb, base + 2, 0xFFFF);
+        ppu.writeRegister(registers.pc, base + 3, 0xFFFF);
+        ppu.writeRegister(registers.pd, base + 4, 0xFFFF);
+        ppu.writeRegister(registers.x_low, base + 5, 0xFFFF);
+        ppu.writeRegister(registers.x_high, base + 6, 0xFFFF);
+        ppu.writeRegister(registers.y_low, base + 7, 0xFFFF);
+        ppu.writeRegister(registers.y_high, base + 8, 0xFFFF);
+    }
+
+    for (ppu.affine_fetches, [2]i16{ 0x0200, 0x0300 }) |fetch, base| {
+        try expectEqual(.{ base + 1, base + 2, base + 3, base + 4 }, .{ fetch.x.step_per_pixel, fetch.x.step_per_line, fetch.y.step_per_pixel, fetch.y.step_per_line });
+        const x: i28 = @as(i28, base + 6) << 16 | (base + 5);
+        const y: i28 = @as(i28, base + 8) << 16 | (base + 7);
+        try expectEqual(.{ x, y }, .{ fetch.x.reference, fetch.y.reference });
+    }
+}
+
+// GBATEK, "LCD I/O Display Control", "LCD VRAM BG Screen Data Format (BG Map)".
+test "mode 1 draws background 2's tiles and mode 2 backgrounds 2 and 3's where the map and the reference point put them" {
+    for ([_]struct { u16, usize }{ .{ 1, 2 }, .{ 2, 2 }, .{ 2, 3 } }) |case| {
+        const mode, const background = case;
+        var ppu = showingAffineTilesUnscaled(mode, background);
+        ppu.writePalette(u16, 0, 0x001F);
+        ppu.writePalette(u16, 2 * 1, 0x7FFF);
+        ppu.video_ram[map_block_1_start + 16 * 3 + 5] = 1;
+        ppu.video_ram[64 + 8 * 2 + 6] = 1;
+        var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+        expected[3 * 8 + 2][5 * 8 + 6] = .white;
+
+        tickUntil(&ppu, 160, 0);
+        try expectEqual(expected, ppu.frame);
+
+        ppu.writeRegister(affine_registers[background - 2].x_low, 3 * 0x100, 0xFFFF);
+        ppu.writeRegister(affine_registers[background - 2].y_low, 5 * 0x100, 0xFFFF);
+        expected[3 * 8 + 2][5 * 8 + 6] = .fromHalfword(0x001F);
+        expected[3 * 8 + 2 - 5][5 * 8 + 6 - 3] = .white;
+
+        tickTimes(&ppu, 228 * 1232);
+        try expectEqual(expected, ppu.frame);
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "an affine tile background reads a map entry and its tile in the cycle after, background 3 from cycle 31 and background 2 from 33, every four cycles to 1005" {
+    for ([_]struct { u16, u11, usize }{
+        .{ background_2_enable | 1, 33, 487 },
+        .{ background_2_enable | 2, 33, 487 },
+        .{ background_3_enable | 2, 31, 488 },
+    }) |case| {
+        const control, const first_cycle, const uses_in_a_line = case;
+        var ppu = settledOn(control);
+        tickTimes(&ppu, 5 * 1232);
+
+        for (0..1232) |cycle| {
+            _ = ppu.tick();
+            const fetches = cycle >= first_cycle and cycle <= 1005 and (cycle - first_cycle) % 4 < 2;
+            try expectEqual(fetches, ppu.usedVideoRam(0));
+        }
+
+        tickUntil(&ppu, 160, 0);
+        try expectEqual(MemoriesUsed{}, usedWhileTicking(&ppu, 68 * 1232));
+        try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = uses_in_a_line }, usedWhileTicking(&ppu, 1232));
+    }
+
+    var both = settledOn(background_2_enable | background_3_enable | 2);
+    try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 975 }, usedWhileTicking(&both, 1232));
+}
+
+// NanoBoyAdvance hw-docs, "ppu/background".
+test "background 2's tiles are read for pixel x as cycle 34 + 4x ends, from the map entry read as the cycle before ends" {
+    var ppu = showingAffineTilesUnscaled(2, 2);
+    ppu.writePalette(u16, 2 * 1, 0x1111);
+    ppu.writePalette(u16, 2 * 2, 0x2222);
+    ppu.writePalette(u16, 2 * 3, 0x3333);
+    const map_entry = map_block_1_start + 1;
+    const pixel_in_tile = 8 * 5 + 2;
+    ppu.video_ram[2 * 64 + pixel_in_tile] = 2;
+
+    tickUntil(&ppu, 5, 33 + 4 * 10);
+    ppu.video_ram[map_entry] = 1;
+    tickTimes(&ppu, 1);
+    ppu.video_ram[map_entry] = 2;
+    ppu.video_ram[1 * 64 + pixel_in_tile] = 1;
+    tickTimes(&ppu, 1);
+    ppu.video_ram[1 * 64 + pixel_in_tile] = 3;
+    tickUntil(&ppu, 6, 0);
+
+    try expectEqual(Colour.fromHalfword(0x1111), ppu.frame[5][10]);
+}
+
+test "an affine map entry at or past 64 KB is not a use of video RAM, and its tile is" {
+    var ppu = settledOn(background_2_enable | 2);
+    ppu.writeRegister(.background_2_control, 0xDF00, 0xFFFF);
+    ppu.writeRegister(.background_2_y_low, 128 * 0x100, 0xFFFF);
+    tickTimes(&ppu, 5 * 1232);
+
+    try expectEqual(MemoriesUsed{ .palette = 240, .video_ram = 243 }, usedWhileTicking(&ppu, 1232));
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/background.cc".
+test "background 3's line start steps only on a line it is shown on in mode 2" {
+    for ([_]struct { u16, i28 }{
+        .{ background_3_enable | 2, 10 * 0x100 },
+        .{ background_3_enable | 1, 0 },
+        .{ background_3_enable | 3, 0 },
+        .{ background_2_enable | 2, 0 },
+    }) |case| {
+        const control, const line_start = case;
+        var ppu = settledOn(control);
+        ppu.writeRegister(.background_3_pd, 0x100, 0xFFFF);
+
+        tickUntil(&ppu, 10, 0);
+
+        try expectEqual(line_start, ppu.affine_fetches[1].y.line_start);
     }
 }
 
