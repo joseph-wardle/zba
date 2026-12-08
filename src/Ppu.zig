@@ -221,14 +221,14 @@ pub fn tick(ppu: *Ppu) Events {
 
 fn fetchObjects(ppu: *Ppu, cycle: u11) void {
     const first_cycle = 40;
-    const end_when_horizontal_blank_is_free = 1004;
+    const last_cycle_when_horizontal_blank_is_free = 998;
     const following_line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
     const evaluated_line = if (cycle >= first_cycle) following_line else ppu.line;
     if (evaluated_line >= height) return;
     if (cycle == first_cycle) ppu.objects.lineBegins(evaluated_line);
 
     const control = ppu.display_control;
-    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle < end_when_horizontal_blank_is_free);
+    const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle <= last_cycle_when_horizontal_blank_is_free);
     if (!control.objects_enabled or cycle % 2 != 0 or !in_budget) return;
     const fetched = ppu.objects.fetchSlot(evaluated_line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
     ppu.used.object_attributes = fetched.read_object_attributes;
@@ -325,7 +325,11 @@ pub fn usedPalette(ppu: *const Ppu) bool {
 
 pub fn usedVideoRam(ppu: *const Ppu, address: u32) bool {
     const index = ppu.videoRamIndex(address) orelse return false;
-    return ppu.used.background_video_ram and index < ppu.objectTilesStart();
+    return if (index < ppu.objectTilesStart()) ppu.used.background_video_ram else ppu.used.object_video_ram;
+}
+
+pub fn usedObjectAttributes(ppu: *const Ppu) bool {
+    return ppu.used.object_attributes;
 }
 
 pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
@@ -1535,11 +1539,11 @@ test "the objects of a line are read from cycle 40 of the line before, the first
     }
 }
 
-// NanoBoyAdvance hw-docs, "ppu/sprite"; NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc", for cycle 1002.
-test "a line's objects are read until cycle 38 of that line, or 1002 of the line before with bit 5 set, for lines 0 to 159 only and under forced blank too" {
+// NanoBoyAdvance hw-docs, "ppu/sprite"; alyosha-tas gba-tests, "ppu/Sprite_Last_VRAM_Access_Free", for cycle 998.
+test "a line's objects are read until cycle 38 of that line, or 998 of the line before with bit 5 set, for lines 0 to 159 only and under forced blank too" {
     for ([_]struct { u16, [4]usize }{
         .{ 0, .{ 616, 20, 0, 596 } },
-        .{ objects_free_in_horizontal_blank, .{ 482, 0, 0, 482 } },
+        .{ objects_free_in_horizontal_blank, .{ 480, 0, 0, 480 } },
         .{ forced_blank, .{ 616, 20, 0, 596 } },
     }) |case| {
         const control, const cycles = case;
@@ -1560,6 +1564,28 @@ test "bit 5 set while a line's objects are still being read in that line ends th
         _ = ppu.tick();
         try expectEqual(.{ false, false }, .{ ppu.used.object_attributes, ppu.used.object_video_ram });
     }
+}
+
+test "an attribute read uses the object attributes and a tile read the object tiles' part of video RAM, through its repeat" {
+    var ppu = showingObjects(0);
+    placeObject(&ppu, 0, objectAt(0, 0));
+
+    tickUntil(&ppu, 4, 43);
+    try expectEqual(.{ true, false }, .{ ppu.usedObjectAttributes(), ppu.usedVideoRam(0x1_0000) });
+    tickUntil(&ppu, 4, 47);
+    try expectEqual(.{ false, true, true, true }, .{ ppu.usedObjectAttributes(), ppu.usedVideoRam(0x1_0000), ppu.usedVideoRam(0x1_7FFE), ppu.usedVideoRam(0x1_8000) });
+    try expectEqual(.{ false, false }, .{ ppu.usedVideoRam(0x0000), ppu.usedVideoRam(0x0_FFFE) });
+}
+
+test "in a bitmap mode a tile read uses the object tiles from tile 512 and not the part that reads zero, and the background's fetch uses neither" {
+    var ppu = showingBackground2Unscaled(3 | objects_enable);
+    giveOneColourToEveryObjectTile(&ppu);
+    placeObject(&ppu, 0, .{ .attribute_2 = 512 });
+
+    tickUntil(&ppu, 4, 43);
+    try expectEqual(.{ true, false, false }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_8000) });
+    tickUntil(&ppu, 4, 45);
+    try expectEqual(.{ false, true, false }, .{ ppu.usedVideoRam(0x1_3FFE), ppu.usedVideoRam(0x1_4000), ppu.usedVideoRam(0x1_8000) });
 }
 
 test "an object's pixel uses the palette in the cycle it is drawn" {

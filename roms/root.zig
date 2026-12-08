@@ -395,6 +395,16 @@ test "alyosha Halt_IRQ" {
     try std.testing.expectEqual(.{ 0, 0x74 }, try firstFailedTestAndHandlerReturn(@embedFile("alyosha/Halt_IRQ.gba"), 0x0800_0210));
 }
 
+// This ROM also passes when the timer byte it checks reads zero.
+test "alyosha Sprite_Last_VRAM_Access" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Sprite_Last_VRAM_Access.gba"), 0x0800_0330, 12));
+}
+
+// This ROM also passes when the timer byte it checks reads zero.
+test "alyosha Sprite_Last_VRAM_Access_Free" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Sprite_Last_VRAM_Access_Free.gba"), 0x0800_0350, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});
@@ -530,6 +540,53 @@ test "nba ppu ram-access-timing, PRAM (OFF)" {
 
 test "nba ppu ram-access-timing, PRAM Mode 3" {
     try std.testing.expectEqual(never_waiting, try accessWaits(&.{ 5, 9 }));
+}
+
+const EvenCycles = struct { first: usize, last: usize };
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing": the byte of cycle 1,092 is the one the ROM does not save.
+fn waitingAtEvenCycles(ranges: []const EvenCycles) [ram_access_timing_cycles]u8 {
+    const cycles_per_line = ram_access_timing_cycles + 1;
+    var waits: [ram_access_timing_cycles]u8 = @splat(0);
+    for (ranges) |range| {
+        var cycle = range.first;
+        while (cycle <= range.last) : (cycle += 2) {
+            const byte = (ram_access_timing_byte_of_cycle_0 + cycle) % cycles_per_line;
+            if (byte < ram_access_timing_cycles) waits[byte] = 1;
+        }
+    }
+    return waits;
+}
+
+fn expectObjectFetchWaits(entry: usize, ranges: []const EvenCycles) !void {
+    const sprite_menu = 6;
+    try std.testing.expectEqual(waitingAtEvenCycles(ranges), try accessWaits(&.{ sprite_menu, entry }));
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite": no expected result is published for the Sprite entries, so these are the cycles its rules give.
+test "nba ppu ram-access-timing, Sprite, three objects 16 wide, attributes" {
+    try expectObjectFetchWaits(0, &.{ .{ .first = 40, .last = 44 }, .{ .first = 58, .last = 60 }, .{ .first = 74, .last = 76 }, .{ .first = 90, .last = 336 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, three objects 16 wide, tiles" {
+    try expectObjectFetchWaits(1, &.{.{ .first = 44, .last = 90 }});
+}
+
+// alyosha-tas gba-tests, "ppu/Sprite_Last_VRAM_Access_Free", for cycle 998.
+test "nba ppu ram-access-timing, Sprite, 128 objects with bit 5 set, tiles" {
+    try expectObjectFetchWaits(9, &.{.{ .first = 44, .last = 998 }});
+}
+
+test "nba ppu ram-access-timing, Sprite, 128 objects with bit 5 clear, tiles" {
+    try expectObjectFetchWaits(11, &.{ .{ .first = 0, .last = 38 }, .{ .first = 44, .last = 1230 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, objects off each edge, attributes" {
+    try expectObjectFetchWaits(12, &.{ .{ .first = 40, .last = 44 }, .{ .first = 52, .last = 56 }, .{ .first = 70, .last = 316 } });
+}
+
+test "nba ppu ram-access-timing, Sprite, objects off each edge, tiles" {
+    try expectObjectFetchWaits(13, &.{ .{ .first = 44, .last = 52 }, .{ .first = 56, .last = 70 } });
 }
 
 const TileDepth = enum { four_bits, eight_bits };

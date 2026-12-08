@@ -202,6 +202,7 @@ fn displayUsedMemoryAt(board: *const Board, address: u32) bool {
     return switch (Region.of(address)) {
         .palette_ram => board.ppu.usedPalette(),
         .video_ram => board.ppu.usedVideoRam(address),
+        .object_attributes => board.ppu.usedObjectAttributes(),
         else => false,
     };
 }
@@ -1788,8 +1789,14 @@ const forced_blank = 0x0080;
 const mode_0 = 0x0000;
 const mode_3_with_background_2 = 0x0403;
 const first_palette_read_cycle = 46;
+const mode_0_with_objects = 0x1000;
+const attribute_read_alone_cycle = 40;
+const tile_read_alone_cycle = 46;
 const lines_until_a_background_written_on_shows = 2;
 const first_bitmap_fetch_cycle = lines_until_a_background_written_on_shows * 1232 + 34;
+const mode_0_with_background_0 = 0x0100;
+const mode_0_with_backgrounds_0_and_1 = 0x0300;
+const first_text_fetch_cycle = lines_until_a_background_written_on_shows * 1232 + 31;
 
 test "palette, video RAM and object attributes are separate memories, read back at every width" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
@@ -1958,7 +1965,7 @@ test "a palette read, write or opcode fetch repeats a cycle in which the display
     try expectEqual(.{ first_palette_read_cycle + 2, first_palette_read_cycle + 2 }, .{ writing.cycles, fetching.cycles });
 }
 
-test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, unless it is to the object tiles" {
+test "a video RAM access repeats a cycle in which the display fetches a bitmap pixel, and one to the object tiles in that cycle does not" {
     var background = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
     var objects = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
     var late = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle + 1);
@@ -1966,6 +1973,20 @@ test "a video RAM access repeats a cycle in which the display fetches a bitmap p
     try expectEqual(.{ 2, 1, 1 }, .{
         cyclesOf(&background, u16, video_ram_address, .nonsequential),
         cyclesOf(&objects, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&late, u16, video_ram_address, .nonsequential),
+    });
+}
+
+test "a video RAM access repeats each of two cycles in a row in which the display fetches for a text background" {
+    var one_background = displayingAtCycle(mode_0_with_background_0, first_text_fetch_cycle);
+    var at_first = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle);
+    var at_second = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle + 1);
+    var late = displayingAtCycle(mode_0_with_backgrounds_0_and_1, first_text_fetch_cycle + 2);
+
+    try expectEqual(.{ 2, 3, 2, 1 }, .{
+        cyclesOf(&one_background, u16, video_ram_address, .nonsequential),
+        cyclesOf(&at_first, u16, video_ram_address, .nonsequential),
+        cyclesOf(&at_second, u16, video_ram_address, .nonsequential),
         cyclesOf(&late, u16, video_ram_address, .nonsequential),
     });
 }
@@ -1982,7 +2003,7 @@ test "either cycle of a 32-bit access to video memory repeats, the second as wel
     });
 }
 
-test "an access waits only for the memory it addresses, and never for the object attributes" {
+test "an access waits only for the memory it addresses" {
     var video_ram_at_palette_read = displayingAtCycle(mode_0, first_palette_read_cycle);
     var palette_at_fetch = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
     var attributes_at_fetch = displayingAtCycle(mode_3_with_background_2, first_bitmap_fetch_cycle);
@@ -1993,6 +2014,28 @@ test "an access waits only for the memory it addresses, and never for the object
         cyclesOf(&palette_at_fetch, u16, palette_address, .nonsequential),
         cyclesOf(&attributes_at_fetch, u16, object_attributes_address, .nonsequential),
         cyclesOf(&attributes_at_palette_read, u16, object_attributes_address, .nonsequential),
+    });
+}
+
+test "an access to the object attributes or the object tiles repeats a cycle in which the display reads that memory for an object" {
+    var attributes_at_attribute_read = displayingAtCycle(mode_0_with_objects, attribute_read_alone_cycle);
+    var attributes_late = displayingAtCycle(mode_0_with_objects, attribute_read_alone_cycle + 1);
+    var attributes_at_tile_read = displayingAtCycle(mode_0_with_objects, tile_read_alone_cycle);
+    var tiles_at_tile_read = displayingAtCycle(mode_0_with_objects, tile_read_alone_cycle);
+    var tiles_late = displayingAtCycle(mode_0_with_objects, tile_read_alone_cycle + 1);
+    var tiles_at_attribute_read = displayingAtCycle(mode_0_with_objects, attribute_read_alone_cycle);
+    var background_at_tile_read = displayingAtCycle(mode_0_with_objects, tile_read_alone_cycle);
+
+    try expectEqual(.{ 2, 1, 1 }, .{
+        cyclesOf(&attributes_at_attribute_read, u16, object_attributes_address, .nonsequential),
+        cyclesOf(&attributes_late, u16, object_attributes_address, .nonsequential),
+        cyclesOf(&attributes_at_tile_read, u16, object_attributes_address, .nonsequential),
+    });
+    try expectEqual(.{ 2, 1, 1, 1 }, .{
+        cyclesOf(&tiles_at_tile_read, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&tiles_late, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&tiles_at_attribute_read, u16, object_tiles_address, .nonsequential),
+        cyclesOf(&background_at_tile_read, u16, video_ram_address, .nonsequential),
     });
 }
 
@@ -2068,6 +2111,22 @@ test "a transfer's read from video RAM repeats a cycle in which the display fetc
     try expectEqual(.{ behind_one_halfword + 1, behind_one_halfword }, .{
         cyclesOfAReadBehindATransfer(&waiting, video_ram_address, 0x0300_0100, 1, 0),
         cyclesOfAReadBehindATransfer(&late, video_ram_address, 0x0300_0100, 1, 0),
+    });
+}
+
+test "a transfer's write to the object attributes or the object tiles repeats a cycle in which the display reads that memory for an object" {
+    const write_at_attribute_read = attribute_read_alone_cycle - transfer_write_after_start;
+    const write_at_tile_read = tile_read_alone_cycle - transfer_write_after_start;
+    var attributes_waiting = displayingAtCycle(mode_0_with_objects, write_at_attribute_read);
+    var attributes_late = displayingAtCycle(mode_0_with_objects, write_at_attribute_read + 1);
+    var tiles_waiting = displayingAtCycle(mode_0_with_objects, write_at_tile_read);
+    var tiles_late = displayingAtCycle(mode_0_with_objects, write_at_tile_read + 1);
+
+    try expectEqual(.{ behind_one_halfword + 1, behind_one_halfword, behind_one_halfword + 1, behind_one_halfword }, .{
+        cyclesOfAReadBehindATransfer(&attributes_waiting, 0x0300_0000, object_attributes_address, 1, 0),
+        cyclesOfAReadBehindATransfer(&attributes_late, 0x0300_0000, object_attributes_address, 1, 0),
+        cyclesOfAReadBehindATransfer(&tiles_waiting, 0x0300_0000, object_tiles_address, 1, 0),
+        cyclesOfAReadBehindATransfer(&tiles_late, 0x0300_0000, object_tiles_address, 1, 0),
     });
 }
 
