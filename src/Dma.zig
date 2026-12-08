@@ -55,6 +55,10 @@ pub const Width = enum(u1) {
             .word => 4,
         };
     }
+
+    fn aligned(width: Width, address: u32) u32 {
+        return address & ~(width.bytes() - 1);
+    }
 };
 
 pub const Half = enum { low, high };
@@ -155,13 +159,13 @@ fn readyChannel(dma: *const Dma) ?u2 {
     return null;
 }
 
-pub fn tick(dma: *Dma, signal: ?Signal) u4 {
+pub fn tick(dma: *Dma, signal: ?Signal, access_waits: bool) u4 {
     for (&dma.channels) |*channel| {
         if (channel.request_delay) |delay| channel.request_delay = delay -| 1;
     }
     if (signal) |raised| dma.heed(raised);
     const channel = dma.channels[dma.running];
-    const last_write_ends = dma.phase == .writing and dma.cycles_left == 1 and channel.units_left == 1;
+    const last_write_ends = !access_waits and dma.phase == .writing and dma.cycles_left == 1 and channel.units_left == 1;
     return if (last_write_ends and channel.control.interrupt) @as(u4, 1) << dma.running else 0;
 }
 
@@ -220,13 +224,24 @@ fn beginning(dma: *const Dma, address: u32) Beginning {
     const width = dma.channels[dma.running].control.width;
     return .{
         .width = width,
-        .address = address & ~(width.bytes() - 1),
+        .address = width.aligned(address),
         .access = if (dma.running_first_unit) .nonsequential else .sequential,
     };
 }
 
 pub fn accessTakes(dma: *Dma, cycles: u8) void {
     dma.cycles_left = cycles;
+}
+
+pub fn addressInFlight(dma: *const Dma) ?u32 {
+    if (dma.cycles_left == 0) return null;
+    const channel = dma.channels[dma.running];
+    const width = channel.control.width;
+    return switch (dma.phase) {
+        .reading => width.aligned(channel.source),
+        .writing => width.aligned(channel.destination),
+        .idle, .taking_bus, .releasing => null,
+    };
 }
 
 // NBA hw-test, dma/latch.
@@ -241,10 +256,10 @@ pub fn endCycle(dma: *Dma) Ended {
         .taking_bus => return .nothing,
         .reading => {
             if (channel.source < first_readable_source) return .nothing;
-            return .{ .load = .{ .width = width, .address = channel.source & ~(width.bytes() - 1) } };
+            return .{ .load = .{ .width = width, .address = width.aligned(channel.source) } };
         },
         .writing => {
-            const address = channel.destination & ~(width.bytes() - 1);
+            const address = width.aligned(channel.destination);
             const data = switch (width) {
                 .halfword => (channel.latch >> @intCast(8 * (address & 2))) & 0xFFFF,
                 .word => channel.latch,
@@ -317,8 +332,8 @@ fn program(dma: *Dma, number: u2, source: u32, destination: u32, count: u16, con
 }
 
 fn takeBus(dma: *Dma) void {
-    _ = dma.tick(null);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
+    _ = dma.tick(null, false);
     _ = transferCycle(dma, 0);
 }
 
@@ -334,7 +349,7 @@ const Cycle = struct { began: ?Beginning, interrupts: u4, ended: Ended };
 fn transferCycle(dma: *Dma, access_cycles: u8) Cycle {
     const began = dma.beginCycle();
     if (began != null) dma.accessTakes(access_cycles);
-    const interrupts = dma.tick(null);
+    const interrupts = dma.tick(null, false);
     return .{ .began = began, .interrupts = interrupts, .ended = dma.endCycle() };
 }
 
@@ -391,9 +406,9 @@ test "an enabled immediate channel asks for the bus from the second cycle after 
 
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled);
     try expectEqual(false, dma.holdsBus());
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
     try expectEqual(false, dma.holdsBus());
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
     try expectEqual(true, dma.holdsBus());
 }
 
@@ -401,8 +416,8 @@ test "an enabled immediate channel asks for the bus from the second cycle after 
 test "a transfer is an idle cycle, a read and a write for each unit, and an idle cycle" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 2, enabled);
-    _ = dma.tick(null);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
+    _ = dma.tick(null, false);
 
     try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
 
@@ -609,7 +624,7 @@ test "an immediate transfer clears its enable bit on finishing, repeat or not, a
     _ = moveUnit(&dma, 0);
     _ = transferCycle(&dma, 0);
     try expectEqual(repeating, dma.control(2));
-    for (0..4) |_| _ = dma.tick(null);
+    for (0..4) |_| _ = dma.tick(null, false);
     try expectEqual(false, dma.holdsBus());
 
     dma.writeControl(2, enabled, 0xFFFF);
@@ -621,11 +636,11 @@ test "an immediate transfer clears its enable bit on finishing, repeat or not, a
 test "a channel enabled for a later start waits for its signal, even if set to start at once" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled | at_vertical_blank);
-    for (0..4) |_| _ = dma.tick(null);
+    for (0..4) |_| _ = dma.tick(null, false);
     try expectEqual(false, dma.holdsBus());
 
     dma.writeControl(0, enabled, 0xFFFF);
-    for (0..4) |_| _ = dma.tick(null);
+    for (0..4) |_| _ = dma.tick(null, false);
 
     try expectEqual(false, dma.holdsBus());
     try expectEqual(enabled, dma.control(0));
@@ -634,10 +649,10 @@ test "a channel enabled for a later start waits for its signal, even if set to s
 test "a channel waiting to start immediately still runs when it is rewritten to start later" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
 
     dma.writeControl(0, enabled | at_vertical_blank, 0xFFFF);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
 
     try expectEqual(true, dma.holdsBus());
 }
@@ -671,10 +686,10 @@ test "width and steps are read from the control register as each unit runs" {
 test "a channel disabled while it waits never runs" {
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
 
     dma.writeControl(0, 0, 0xFFFF);
-    for (0..4) |_| _ = dma.tick(null);
+    for (0..4) |_| _ = dma.tick(null, false);
 
     try expectEqual(false, dma.holdsBus());
 }
@@ -711,7 +726,7 @@ test "a transfer with its interrupt enabled requests it in the last cycle of its
     try expectEqual(0b0100, transferCycle(&dma, 0).interrupts);
 
     try expectEqual(0, transferCycle(&dma, 0).interrupts);
-    try expectEqual(0, dma.tick(null));
+    try expectEqual(0, dma.tick(null, false));
 }
 
 test "a lower channel becoming ready cuts in with no idle cycle; each switch is nonsequential" {
@@ -733,7 +748,7 @@ test "a channel that becomes ready as the bus is given up waits an idle cycle of
     var dma = afterTakingBus(1, 0x0200_0000, 0x0300_0000, 1, enabled);
     _ = moveUnit(&dma, 0);
     program(&dma, 0, 0x0200_1000, 0x0300_1000, 1, enabled);
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
 
     try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
     try expectEqual(true, dma.holdsBus());
@@ -743,9 +758,9 @@ test "a channel that becomes ready as the bus is given up waits an idle cycle of
 }
 
 fn asksForBusAfter(dma: *Dma, signal: Signal) bool {
-    _ = dma.tick(signal);
-    _ = dma.tick(null);
-    _ = dma.tick(null);
+    _ = dma.tick(signal, false);
+    _ = dma.tick(null, false);
+    _ = dma.tick(null, false);
     return dma.holdsBus();
 }
 
@@ -754,11 +769,11 @@ test "a signalled channel asks for the bus from the second cycle after its signa
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled | at_horizontal_blank);
 
-    _ = dma.tick(.horizontal_blank);
+    _ = dma.tick(.horizontal_blank, false);
     try expectEqual(false, dma.holdsBus());
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
     try expectEqual(false, dma.holdsBus());
-    _ = dma.tick(null);
+    _ = dma.tick(null, false);
     try expectEqual(true, dma.holdsBus());
 }
 
@@ -800,9 +815,9 @@ test "a second signal does not restart the delay of a channel the first has star
     var dma: Dma = .powerOn();
     program(&dma, 0, 0x0200_0000, 0x0300_0000, 1, enabled | at_horizontal_blank);
 
-    _ = dma.tick(.horizontal_blank);
-    _ = dma.tick(.horizontal_blank);
-    _ = dma.tick(null);
+    _ = dma.tick(.horizontal_blank, false);
+    _ = dma.tick(.horizontal_blank, false);
+    _ = dma.tick(null, false);
 
     try expectEqual(true, dma.holdsBus());
 }
@@ -814,7 +829,7 @@ test "a signal for the channel that is running changes nothing" {
     _ = transferCycle(&dma, 0);
     _ = moveUnit(&dma, 0);
 
-    _ = dma.tick(.horizontal_blank);
+    _ = dma.tick(.horizontal_blank, false);
 
     try expectEqual(@as(?Beginning, .{ .width = .halfword, .address = 0x0200_0002, .access = .sequential }), transferCycle(&dma, 1).began);
 }
@@ -891,7 +906,7 @@ test "channel 3 set to capture starts on a capture line only after a range ends 
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
     try expectEqual(false, asksForBusAfter(&dma, .capture_line));
 
-    _ = dma.tick(.capture_boundary);
+    _ = dma.tick(.capture_boundary, false);
 
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
 }
@@ -899,7 +914,7 @@ test "channel 3 set to capture starts on a capture line only after a range ends 
 test "video capture starts channel 3 alone" {
     var dma: Dma = .powerOn();
     for (0..4) |number| program(&dma, @intCast(number), 0x0200_0000, 0x0300_0000, 1, enabled | at_special);
-    _ = dma.tick(.capture_boundary);
+    _ = dma.tick(.capture_boundary, false);
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
     _ = transferCycle(&dma, 0);
 
@@ -913,10 +928,10 @@ test "video capture starts channel 3 alone" {
 test "a capture range's end withdraws the request of a capturing channel 3 that has not run" {
     var dma: Dma = .powerOn();
     program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, enabled | repeating | at_special);
-    _ = dma.tick(.capture_boundary);
+    _ = dma.tick(.capture_boundary, false);
     try expectEqual(true, asksForBusAfter(&dma, .capture_line));
 
-    _ = dma.tick(.capture_boundary);
+    _ = dma.tick(.capture_boundary, false);
 
     try expectEqual(false, dma.holdsBus());
 }
@@ -936,13 +951,47 @@ test "a capture range's end begins or ends capturing, disabling a channel 3 stil
     }) |row| {
         var dma: Dma = .powerOn();
         program(&dma, 3, 0x0200_0000, 0x0300_0000, 1, capture);
-        for (0..row.ends_before) |_| _ = dma.tick(.capture_boundary);
+        for (0..row.ends_before) |_| _ = dma.tick(.capture_boundary, false);
         dma.writeControl(3, row.at_end, 0xFFFF);
 
-        _ = dma.tick(.capture_boundary);
+        _ = dma.tick(.capture_boundary, false);
 
         try expectEqual(row.after_end, dma.control(3));
         dma.writeControl(3, capture, 0xFFFF);
         try expectEqual(row.captures_after, asksForBusAfter(&dma, .capture_line));
     }
+}
+
+test "the address in flight is the unit being read or written, and nothing between accesses" {
+    var dma: Dma = .powerOn();
+    program(&dma, 0, 0x0200_0002, 0x0600_0006, 1, enabled | words);
+    try expectEqual(null, dma.addressInFlight());
+    _ = dma.tick(null, false);
+    _ = dma.tick(null, false);
+
+    _ = dma.beginCycle();
+    try expectEqual(null, dma.addressInFlight());
+    _ = dma.endCycle();
+
+    _ = dma.beginCycle();
+    dma.accessTakes(1);
+    try expectEqual(0x0200_0000, dma.addressInFlight());
+    _ = dma.endCycle();
+    try expectEqual(null, dma.addressInFlight());
+
+    _ = dma.beginCycle();
+    dma.accessTakes(1);
+    try expectEqual(0x0600_0004, dma.addressInFlight());
+}
+
+test "the last write's interrupt is held off while its access waits" {
+    var dma = afterTakingBus(1, 0x0200_0000, 0x0600_0000, 1, enabled | interrupt_enabled);
+    _ = transferCycle(&dma, 1);
+    _ = dma.beginCycle();
+    dma.accessTakes(1);
+
+    const while_waiting = dma.tick(null, true);
+    const once_made = dma.tick(null, false);
+
+    try expectEqual(.{ 0, 0b0010 }, .{ while_waiting, once_made });
 }
