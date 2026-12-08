@@ -4,7 +4,7 @@ const Objects = @This();
 
 lines: [2][Ppu.width]Pixel,
 next_entry: u8,
-found: ?Attributes0And1,
+reading: Reading,
 drawing: ?Drawing,
 
 pub const Pixel = struct {
@@ -24,20 +24,19 @@ pub const Fetched = struct {
 // GBATEK, "LCD OBJ - OAM Attributes".
 const Attributes0And1 = packed struct(u32) {
     y: u8,
-    affine: bool,
-    disabled: bool,
+    kind: Kind,
     mode: Mode,
     mosaic: bool,
     colours: Colours,
     shape: u2,
     x: u9,
-    unused: u3,
-    flipped_horizontally: bool,
-    flipped_vertically: bool,
+    orientation: packed union { flips: Flips, matrix: u5 },
     size: u2,
 
+    const Kind = enum(u2) { regular, affine, disabled, affine_double_size };
     const Mode = enum(u2) { normal, semi_transparent, window, prohibited };
     const Colours = enum(u1) { sixteen_palettes_of_16, one_palette_of_256 };
+    const Flips = packed struct(u5) { unused: u3 = 0, horizontally: bool = false, vertically: bool = false };
 
     const widths: [4][4]u8 = .{ .{ 8, 16, 32, 64 }, .{ 16, 32, 32, 64 }, .{ 8, 8, 16, 32 }, .{ 8, 8, 8, 8 } };
     const heights: [4][4]u8 = .{ .{ 8, 16, 32, 64 }, .{ 8, 8, 16, 32 }, .{ 16, 32, 32, 64 }, .{ 8, 8, 8, 8 } };
@@ -50,8 +49,22 @@ const Attributes0And1 = packed struct(u32) {
         return heights[attributes.shape][attributes.size];
     }
 
+    fn isAffine(attributes: Attributes0And1) bool {
+        return attributes.kind == .affine or attributes.kind == .affine_double_size;
+    }
+
+    fn boxWidth(attributes: Attributes0And1) u9 {
+        return if (attributes.kind == .affine_double_size) 2 * @as(u9, attributes.width()) else attributes.width();
+    }
+
+    fn boxHeight(attributes: Attributes0And1) u8 {
+        return if (attributes.kind == .affine_double_size) 2 * attributes.height() else attributes.height();
+    }
+
     fn firstVisibleColumn(attributes: Attributes0And1) u9 {
-        return if (attributes.x < Ppu.width) 0 else (0 -% attributes.x) & ~@as(u9, 1);
+        if (attributes.x < Ppu.width) return 0;
+        const columns_off_the_left = 0 -% attributes.x;
+        return if (attributes.isAffine()) columns_off_the_left else columns_off_the_left & ~@as(u9, 1);
     }
 };
 
@@ -61,10 +74,23 @@ const Attribute2 = packed struct(u16) {
     palette: u4,
 };
 
+const Reading = union(enum) {
+    attributes_0_and_1,
+    attribute_2: Attributes0And1,
+    matrix: struct { attributes: Attributes0And1, attribute_2: Attribute2, parameters: [4]i16, read: u2 },
+};
+
 const Drawing = struct {
     attributes: Attributes0And1,
     attribute_2: Attribute2,
-    column: u9,
+    matrix: ?[4]i16,
+    slot: u9,
+
+    // NanoBoyAdvance hw-docs, "ppu/sprite": an affine object's first slot reads no tile.
+    fn slots(drawing: Drawing) u9 {
+        const columns = drawing.attributes.boxWidth() - drawing.attributes.firstVisibleColumn();
+        return if (drawing.matrix == null) columns / 2 else 1 + columns;
+    }
 };
 
 const entries = 128;
@@ -72,13 +98,13 @@ const tile_numbering_start = 0x1_0000;
 const tile_numbering_size = 0x8000;
 
 pub fn powerOn() Objects {
-    return .{ .lines = @splat(@splat(.none)), .next_entry = 0, .found = null, .drawing = null };
+    return .{ .lines = @splat(@splat(.none)), .next_entry = 0, .reading = .attributes_0_and_1, .drawing = null };
 }
 
 pub fn lineBegins(objects: *Objects, line: u8) void {
     objects.lines[line % 2] = @splat(.none);
     objects.next_entry = 0;
-    objects.found = null;
+    objects.reading = .attributes_0_and_1;
     objects.drawing = null;
 }
 
@@ -92,66 +118,108 @@ pub fn fetchSlot(objects: *Objects, line: u8, mapping: Mapping, object_tiles_sta
     var attribute_stage_runs = true;
 
     if (objects.drawing) |*drawing| {
-        const is_first = drawing.column == drawing.attributes.firstVisibleColumn();
-        const is_last = drawing.column + 2 == drawing.attributes.width();
+        const is_first = drawing.slot == 0;
+        const is_last = drawing.slot + 1 == drawing.slots();
         attribute_stage_runs = is_first or is_last;
-        fetched.read_video_ram = objects.drawPair(drawing.*, line, mapping, object_tiles_start, video_ram);
-        if (is_last) objects.drawing = null else drawing.column += 2;
+        const first_column = drawing.attributes.firstVisibleColumn();
+        if (drawing.matrix) |matrix| {
+            if (!is_first) fetched.read_video_ram = objects.drawPixel(drawing.*, matrix, first_column + drawing.slot - 1, line, mapping, object_tiles_start, video_ram);
+        } else {
+            fetched.read_video_ram = objects.drawPair(drawing.*, first_column + 2 * drawing.slot, line, mapping, object_tiles_start, video_ram);
+        }
+        if (is_last) objects.drawing = null else drawing.slot += 1;
     }
 
-    if (attribute_stage_runs and objects.next_entry < entries) {
-        const entry = object_attributes[@as(usize, objects.next_entry) * 8 ..];
-        fetched.read_object_attributes = true;
-        if (objects.found) |attributes| {
-            objects.drawing = .{
-                .attributes = attributes,
-                .attribute_2 = @fromBackingInt(std.mem.readInt(u16, entry[4..6], .little)),
-                .column = attributes.firstVisibleColumn(),
-            };
-            objects.found = null;
-            objects.next_entry += 1;
-        } else {
+    if (!attribute_stage_runs) return fetched;
+    const entry = object_attributes[@as(usize, objects.next_entry % entries) * 8 ..];
+    switch (objects.reading) {
+        .attributes_0_and_1 => if (objects.next_entry < entries) {
+            fetched.read_object_attributes = true;
             const attributes: Attributes0And1 = @fromBackingInt(std.mem.readInt(u32, entry[0..4], .little));
-            if (isDrawnOn(attributes, line)) objects.found = attributes else objects.next_entry += 1;
-        }
+            if (isDrawnOn(attributes, line)) objects.reading = .{ .attribute_2 = attributes } else objects.next_entry += 1;
+        },
+        .attribute_2 => |attributes| {
+            fetched.read_object_attributes = true;
+            const attribute_2: Attribute2 = @fromBackingInt(std.mem.readInt(u16, entry[4..6], .little));
+            if (attributes.isAffine()) {
+                objects.reading = .{ .matrix = .{ .attributes = attributes, .attribute_2 = attribute_2, .parameters = @splat(0), .read = 0 } };
+            } else objects.beginDrawing(attributes, attribute_2, null);
+        },
+        .matrix => |*matrix| {
+            fetched.read_object_attributes = true;
+            const parameter = @as(usize, matrix.attributes.orientation.matrix) * 32 + 6 + @as(usize, matrix.read) * 8;
+            matrix.parameters[matrix.read] = std.mem.readInt(i16, object_attributes[parameter..][0..2], .little);
+            if (matrix.read == 3) objects.beginDrawing(matrix.attributes, matrix.attribute_2, matrix.parameters) else matrix.read += 1;
+        },
     }
     return fetched;
 }
 
-fn isDrawnOn(attributes: Attributes0And1, line: u8) bool {
-    if (attributes.affine or attributes.disabled or attributes.mode == .prohibited) return false;
-    return line -% attributes.y < attributes.height() and attributes.firstVisibleColumn() < attributes.width();
+fn beginDrawing(objects: *Objects, attributes: Attributes0And1, attribute_2: Attribute2, matrix: ?[4]i16) void {
+    objects.drawing = .{ .attributes = attributes, .attribute_2 = attribute_2, .matrix = matrix, .slot = 0 };
+    objects.reading = .attributes_0_and_1;
+    objects.next_entry += 1;
 }
 
-fn drawPair(objects: *Objects, drawing: Drawing, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
-    const attributes = drawing.attributes;
-    const row = line -% attributes.y;
-    const texture_row = if (attributes.flipped_vertically) attributes.height() - 1 - row else row;
-    var read_video_ram = false;
-    for ([2]u9{ drawing.column, drawing.column + 1 }) |column| {
-        const texture_column = if (attributes.flipped_horizontally) attributes.width() - 1 - column else column;
-        const address = texelAddress(drawing, mapping, texture_column, texture_row);
-        const in_object_tiles = address >= object_tiles_start;
-        read_video_ram = read_video_ram or in_object_tiles;
-        const byte = if (in_object_tiles) video_ram[address] else 0;
-        const palette_index: ?u8 = switch (attributes.colours) {
-            .sixteen_palettes_of_16 => index: {
-                const nibble: u4 = @truncate(if (texture_column % 2 == 0) byte else byte >> 4);
-                break :index if (nibble == 0) null else @as(u8, drawing.attribute_2.palette) << 4 | nibble;
-            },
-            .one_palette_of_256 => if (byte == 0) null else byte,
-        };
+fn isDrawnOn(attributes: Attributes0And1, line: u8) bool {
+    if (attributes.kind == .disabled or attributes.mode == .prohibited) return false;
+    return line -% attributes.y < attributes.boxHeight() and attributes.firstVisibleColumn() < attributes.boxWidth();
+}
 
-        const x = attributes.x +% column;
-        if (x >= Ppu.width or attributes.mode == .window) continue;
-        const shown = &objects.lines[line % 2][x];
-        // NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc": a transparent pixel in front still gives its priority.
-        if (drawing.attribute_2.priority < shown.priority or shown.palette_index == null) {
-            if (palette_index != null) shown.palette_index = palette_index;
-            shown.priority = drawing.attribute_2.priority;
-        }
+fn drawPair(objects: *Objects, drawing: Drawing, first_column: u9, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
+    const attributes = drawing.attributes;
+    const flips = attributes.orientation.flips;
+    const row = line -% attributes.y;
+    const texture_row = if (flips.vertically) attributes.height() - 1 - row else row;
+    var read_video_ram = false;
+    for ([2]u9{ first_column, first_column + 1 }) |column| {
+        const texture_column = if (flips.horizontally) attributes.width() - 1 - column else column;
+        const texel = readTexel(drawing, mapping, texture_column, texture_row, object_tiles_start, video_ram);
+        read_video_ram = read_video_ram or texel.read_video_ram;
+        objects.show(drawing, line, column, texel.palette_index);
     }
     return read_video_ram;
+}
+
+// GBATEK, "LCD I/O BG Rotation/Scaling"; NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc", for a texel outside the object.
+fn drawPixel(objects: *Objects, drawing: Drawing, matrix: [4]i16, column: u9, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
+    const attributes = drawing.attributes;
+    const from_centre_x = @as(i32, column) - attributes.boxWidth() / 2;
+    const from_centre_y = @as(i32, line -% attributes.y) - attributes.boxHeight() / 2;
+    const texture_column = ((matrix[0] * from_centre_x + matrix[1] * from_centre_y) >> 8) + attributes.width() / 2;
+    const texture_row = ((matrix[2] * from_centre_x + matrix[3] * from_centre_y) >> 8) + attributes.height() / 2;
+    if (texture_column < 0 or texture_column >= attributes.width() or texture_row < 0 or texture_row >= attributes.height()) return false;
+
+    const texel = readTexel(drawing, mapping, @intCast(texture_column), @intCast(texture_row), object_tiles_start, video_ram);
+    objects.show(drawing, line, column, texel.palette_index);
+    return texel.read_video_ram;
+}
+
+const Texel = struct { palette_index: ?u8, read_video_ram: bool };
+
+fn readTexel(drawing: Drawing, mapping: Mapping, texture_column: u9, texture_row: u8, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) Texel {
+    const address = texelAddress(drawing, mapping, texture_column, texture_row);
+    const in_object_tiles = address >= object_tiles_start;
+    const byte = if (in_object_tiles) video_ram[address] else 0;
+    const palette_index: ?u8 = switch (drawing.attributes.colours) {
+        .sixteen_palettes_of_16 => index: {
+            const nibble: u4 = @truncate(if (texture_column % 2 == 0) byte else byte >> 4);
+            break :index if (nibble == 0) null else @as(u8, drawing.attribute_2.palette) << 4 | nibble;
+        },
+        .one_palette_of_256 => if (byte == 0) null else byte,
+    };
+    return .{ .palette_index = palette_index, .read_video_ram = in_object_tiles };
+}
+
+fn show(objects: *Objects, drawing: Drawing, line: u8, column: u9, palette_index: ?u8) void {
+    const x = drawing.attributes.x +% column;
+    if (x >= Ppu.width or drawing.attributes.mode == .window) return;
+    const shown = &objects.lines[line % 2][x];
+    // NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc": a transparent pixel in front still gives its priority.
+    if (drawing.attribute_2.priority < shown.priority or shown.palette_index == null) {
+        if (palette_index != null) shown.palette_index = palette_index;
+        shown.priority = drawing.attribute_2.priority;
+    }
 }
 
 // GBATEK, "LCD OBJ - VRAM Character (Tile) Mapping".
@@ -189,8 +257,8 @@ const Object = struct {
     y: u8 = 0,
     shape: u2 = 0,
     size: u2 = 0,
-    affine: bool = false,
-    disabled: bool = false,
+    kind: Attributes0And1.Kind = .regular,
+    matrix: u5 = 0,
     mode: Attributes0And1.Mode = .normal,
     colours: Attributes0And1.Colours = .sixteen_palettes_of_16,
     flipped_horizontally: bool = false,
@@ -203,19 +271,19 @@ const Object = struct {
 fn objectAttributesWith(listed: []const Object) [0x400]u8 {
     var object_attributes: [0x400]u8 = undefined;
     for (0..entries) |entry| {
-        const object: Object = if (entry < listed.len) listed[entry] else .{ .disabled = true };
+        const object: Object = if (entry < listed.len) listed[entry] else .{ .kind = .disabled };
         const attributes: Attributes0And1 = .{
             .y = object.y,
-            .affine = object.affine,
-            .disabled = object.disabled,
+            .kind = object.kind,
             .mode = object.mode,
             .mosaic = false,
             .colours = object.colours,
             .shape = object.shape,
             .x = object.x,
-            .unused = 0,
-            .flipped_horizontally = object.flipped_horizontally,
-            .flipped_vertically = object.flipped_vertically,
+            .orientation = switch (object.kind) {
+                .regular, .disabled => .{ .flips = .{ .horizontally = object.flipped_horizontally, .vertically = object.flipped_vertically } },
+                .affine, .affine_double_size => .{ .matrix = object.matrix },
+            },
             .size = object.size,
         };
         const attribute_2: Attribute2 = .{ .tile = object.tile, .priority = object.priority, .palette = object.palette };
@@ -223,6 +291,14 @@ fn objectAttributesWith(listed: []const Object) [0x400]u8 {
         std.mem.writeInt(u32, object_attributes[entry * 8 + 4 ..][0..4], @backingInt(attribute_2), .little);
     }
     return object_attributes;
+}
+
+const identity: [4]i16 = .{ 0x100, 0, 0, 0x100 };
+
+fn withMatrix(object_attributes: [0x400]u8, group: usize, parameters: [4]i16) [0x400]u8 {
+    var with_matrix = object_attributes;
+    for (parameters, 0..) |parameter, index| std.mem.writeInt(i16, with_matrix[group * 32 + 6 + index * 8 ..][0..2], parameter, .little);
+    return with_matrix;
 }
 
 fn videoRamWith(halfwords: []const struct { usize, u16 }) [0x1_8000]u8 {
@@ -273,7 +349,7 @@ test "power-on leaves both lines empty and no object in hand" {
     for (0..2) |line| {
         for (0..Ppu.width) |x| try expectEqual(Pixel.none, objects.displayed(@intCast(line), x));
     }
-    try expectEqual(.{ 0, null, null }, .{ objects.next_entry, objects.found, objects.drawing });
+    try expectEqual(.{ 0, Reading.attributes_0_and_1, null }, .{ objects.next_entry, objects.reading, objects.drawing });
 }
 
 // NanoBoyAdvance hw-docs, "ppu/sprite".
@@ -524,14 +600,206 @@ test "a tile below where the object tiles start takes its slots, reads nothing a
     try expectEqual(pixel(1, 0), at.shown(0, 0));
 }
 
-test "an affine object, a disabled one and one in the prohibited mode each take one attribute read and draw nothing" {
+test "a disabled object and one in the prohibited mode each take one attribute read and draw nothing" {
     const video_ram: [0x1_8000]u8 = @splat(0x11);
 
-    for ([_]Object{ .{ .affine = true }, .{ .affine = true, .disabled = true }, .{ .disabled = true }, .{ .mode = .prohibited } }) |object| {
+    for ([_]Object{ .{ .kind = .disabled }, .{ .mode = .prohibited } }) |object| {
         const evaluated = evaluate(0, &objectAttributesWith(&.{object}), &video_ram);
 
         try expectEqual(.{ 0, slots_with_nothing_drawn, Pixel.none }, .{ evaluated.tile_reads, evaluated.slots, evaluated.shown(0, 0) });
     }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "an affine object takes two attribute reads, four matrix reads and a slot with no tile read, then a tile read for every pixel, and the next attribute read comes with its first slot and its last" {
+    const object_attributes = objectAttributesWith(&.{ .{ .kind = .affine }, .{ .kind = .affine }, .{ .kind = .affine } });
+    const video_ram: [0x1_8000]u8 = @splat(0);
+    var objects: Objects = .powerOn();
+    objects.lineBegins(0);
+
+    for (0..28) |slot| {
+        const fetched = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
+        const reads_attributes = switch (slot) {
+            0...6, 14...19, 27 => true,
+            else => false,
+        };
+        const reads_tile = switch (slot) {
+            7...14, 20...27 => true,
+            else => false,
+        };
+        try expectEqual(.{ reads_attributes, reads_tile }, .{ fetched.read_object_attributes, fetched.read_video_ram });
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "an affine object on the line takes five slots and one for every column of its box, which is the object's size or twice it" {
+    const video_ram: [0x1_8000]u8 = @splat(0);
+
+    for ([_]struct { Attributes0And1.Kind, u2, usize }{
+        .{ .affine, 0, 8 },
+        .{ .affine, 3, 64 },
+        .{ .affine_double_size, 0, 16 },
+        .{ .affine_double_size, 3, 128 },
+    }) |case| {
+        const kind, const size, const box = case;
+        const object_attributes = objectAttributesWith(&.{.{ .kind = kind, .size = size }});
+
+        try expectEqual(slots_with_nothing_drawn + 4 + box, evaluate(@intCast(box - 1), &object_attributes, &video_ram).slots);
+        try expectEqual(slots_with_nothing_drawn, evaluate(@intCast(box), &object_attributes, &video_ram).slots);
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "the four matrix parameters are read one a slot, PA to PD, after attribute 2" {
+    const video_ram = videoRamWith(&.{.{ tileAddress(0), 0x0001 }});
+
+    for (0..4) |parameter| {
+        var wrong = identity;
+        wrong[parameter] = 0x200;
+        const object_attributes = objectAttributesWith(&.{.{ .kind = .affine }});
+        const with_identity = withMatrix(object_attributes, 0, identity);
+        const with_wrong_parameter = withMatrix(object_attributes, 0, wrong);
+        var objects: Objects = .powerOn();
+        objects.lineBegins(0);
+
+        for (0..15) |slot| {
+            const read = if (slot == 2 + parameter) &with_identity else &with_wrong_parameter;
+            _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, read, &video_ram);
+        }
+        try expectEqual(pixel(1, 0), objects.displayed(0, 0));
+    }
+}
+
+// GBATEK, "LCD OBJ - OAM Rotation/Scaling Parameters".
+test "an affine object's matrix is the group its attribute 1 numbers, and it is not flipped" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine, .matrix = 31 }}), 31, identity);
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+    const evaluated = evaluate(0, &object_attributes, &video_ram);
+
+    for (0..8) |x| try expectEqual(pixel(x + 1, 0), evaluated.shown(0, x));
+}
+
+// GBATEK, "LCD I/O BG Rotation/Scaling".
+test "PA steps the texture column for each pixel from the centre of the box, rounding down, and a pixel outside the object reads nothing" {
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+
+    for ([_]struct { i16, [8]?u8 }{
+        .{ 0x200, .{ null, null, 1, 3, 5, 7, null, null } },
+        .{ 0x080, .{ 3, 3, 4, 4, 5, 5, 6, 6 } },
+    }) |case| {
+        const pa, const shown = case;
+        const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine }}), 0, .{ pa, 0, 0, 0x100 });
+        const evaluated = evaluate(0, &object_attributes, &video_ram);
+
+        var inside: usize = 0;
+        for (shown, 0..) |palette_index, x| {
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0 }, evaluated.shown(0, x));
+            if (palette_index != null) inside += 1;
+        }
+        try expectEqual(inside, evaluated.tile_reads);
+    }
+}
+
+// GBATEK, "LCD I/O BG Rotation/Scaling".
+test "PD steps the texture row for each line from the centre of the box, rounding down, and a line outside the object reads nothing" {
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    for (0..8) |row| video_ram[tileAddress(0) + 4 * row] = @intCast(row + 1);
+
+    for ([_]struct { i16, [8]?u8 }{
+        .{ 0x200, .{ null, null, 1, 3, 5, 7, null, null } },
+        .{ 0x080, .{ 3, 3, 4, 4, 5, 5, 6, 6 } },
+    }) |case| {
+        const pd, const shown = case;
+        const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine }}), 0, .{ 0x100, 0, 0, pd });
+
+        for (shown, 0..) |palette_index, line| {
+            const evaluated = evaluate(@intCast(line), &object_attributes, &video_ram);
+
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0 }, evaluated.shown(@intCast(line), 0));
+            const tile_reads: usize = if (palette_index == null) 0 else 8;
+            try expectEqual(tile_reads, evaluated.tile_reads);
+        }
+    }
+}
+
+// GBATEK, "LCD I/O BG Rotation/Scaling".
+test "PB steps the texture column for each line and PC the texture row for each pixel" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine }}), 0, .{ 0, 0x100, -0x100, 0 });
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    for (0..8) |row| video_ram[tileAddress(0) + 4 * row] = @intCast((0xF - row) << 4 | (row + 1));
+
+    for (0..2) |line| {
+        const evaluated = evaluate(@intCast(line), &object_attributes, &video_ram);
+
+        try expectEqual(Pixel.none, evaluated.shown(@intCast(line), 0));
+        for (1..8) |x| {
+            const texture_row = 8 - x;
+            const expected = if (line == 0) texture_row + 1 else 0xF - texture_row;
+            try expectEqual(pixel(expected, 0), evaluated.shown(@intCast(line), x));
+        }
+    }
+}
+
+test "a double-size affine object is drawn in the middle of its box" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine_double_size }}), 0, identity);
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+
+    const evaluated = evaluate(4, &object_attributes, &video_ram);
+    for (0..16) |x| {
+        const expected = if (x >= 4 and x < 12) pixel(x - 3, 0) else Pixel.none;
+        try expectEqual(expected, evaluated.shown(4, x));
+    }
+    try expectEqual(8, evaluated.tile_reads);
+    try expectEqual(0, evaluate(3, &object_attributes, &video_ram).tile_reads);
+}
+
+test "a double-size affine object is on the line with more than the object's width off the left edge" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine_double_size, .x = 503 }}), 0, identity);
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+    const evaluated = evaluate(4, &object_attributes, &video_ram);
+
+    try expectEqual(.{ pixel(6, 0), pixel(8, 0), Pixel.none }, .{ evaluated.shown(4, 0), evaluated.shown(4, 2), evaluated.shown(4, 3) });
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "an affine object off the left edge begins at its first column on the display, odd or even" {
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+
+    for ([_]u9{ 511, 510, 509, 505, 504, 240 }) |x| {
+        const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine, .x = x }}), 0, identity);
+        const evaluated = evaluate(0, &object_attributes, &video_ram);
+
+        const columns_off_the_left: usize = 512 - @as(usize, x);
+        const columns_drawn = 8 -| columns_off_the_left;
+        const slots = if (columns_drawn == 0) slots_with_nothing_drawn else slots_with_nothing_drawn + 4 + columns_drawn;
+        try expectEqual(.{ columns_drawn, slots }, .{ evaluated.tile_reads, evaluated.slots });
+        for (0..8) |shown_x| {
+            const expected = if (shown_x < columns_drawn) pixel(shown_x + columns_off_the_left + 1, 0) else Pixel.none;
+            try expectEqual(expected, evaluated.shown(0, shown_x));
+        }
+    }
+}
+
+// NanoBoyAdvance hw-docs, "ppu/sprite".
+test "an affine object over the right edge takes every slot of its box and its pixels past column 239 are dropped" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine, .x = 236 }}), 0, identity);
+    const video_ram = videoRamWith(&.{ .{ tileAddress(0), 0x4321 }, .{ tileAddress(0) + 2, 0x8765 } });
+    const evaluated = evaluate(0, &object_attributes, &video_ram);
+
+    try expectEqual(.{ 8, slots_with_nothing_drawn + 12 }, .{ evaluated.tile_reads, evaluated.slots });
+    for (236..240) |x| try expectEqual(pixel(x - 235, 0), evaluated.shown(0, x));
+    for (0..8) |x| try expectEqual(Pixel.none, evaluated.shown(0, x));
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+test "an affine object's pixel outside the object leaves the priority, and a transparent one inside takes it" {
+    const object_attributes = withMatrix(objectAttributesWith(&.{
+        .{ .tile = 1, .priority = 2 },
+        .{ .kind = .affine, .tile = 0, .priority = 1 },
+    }), 0, .{ 0x200, 0, 0, 0x100 });
+    const evaluated = evaluate(0, &object_attributes, &tiles_of_one_colour);
+
+    try expectEqual(.{ pixel(1, 2), pixel(1, 1) }, .{ evaluated.shown(0, 0), evaluated.shown(0, 2) });
 }
 
 test "an object-window object makes its reads and draws nothing, and a semi-transparent one is drawn" {
@@ -600,6 +868,6 @@ test "a line begins at the first object with none in hand" {
     for (0..3) |_| _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
 
     objects.lineBegins(1);
-    try expectEqual(.{ 0, null, null }, .{ objects.next_entry, objects.found, objects.drawing });
+    try expectEqual(.{ 0, Reading.attributes_0_and_1, null }, .{ objects.next_entry, objects.reading, objects.drawing });
     try expectEqual(Fetched{ .read_object_attributes = true, .read_video_ram = false }, objects.fetchSlot(1, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram));
 }
