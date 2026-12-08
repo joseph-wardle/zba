@@ -115,7 +115,7 @@ const four_bit: BackgroundControl = .{
     .mosaic = false,
     .colours = .sixteen_palettes_of_16,
     .map_block = 1,
-    .unbuilt_bit_13 = 0,
+    .wraps = false,
     .size = .{ .wide = false, .tall = false },
 };
 
