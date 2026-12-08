@@ -442,6 +442,8 @@ test "with bit 13 of the control set a position outside the map wraps into it" {
 
     var fetch = at(-1, (128 + 9) * one);
     try expectEqual(BackgroundPixel{ .palette_index = 5 }, fetchTile(&fetch, controlWith(0x2000), &video_ram));
+    fetch = at((128 + 127) * one, -119 * one);
+    try expectEqual(BackgroundPixel{ .palette_index = 5 }, fetchTile(&fetch, controlWith(0x2000), &video_ram));
 }
 
 test "an affine map entry at or past 64 KB is not read and is tile 0" {

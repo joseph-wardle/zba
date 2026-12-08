@@ -1941,6 +1941,20 @@ test "writes to the video registers and video RAM draw background 2 into the fra
     try expectEqual(expected, board.ppu.frame);
 }
 
+// GBATEK, "LCD I/O BG Rotation/Scaling".
+test "background 3's four steps are written at 0x0400_0030 to 0x0400_0037 and its reference point at 0x0400_0038 to 0x0400_003F" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    for ([_]u16{ 0x0101, 0x0102, 0x0103, 0x0104 }, 0..) |step, index| {
+        board.write(u16, 0x0400_0030 + 2 * @as(u32, @intCast(index)), .nonsequential, step);
+    }
+    board.write(u32, 0x0400_0038, .nonsequential, 0x0123_4567);
+    board.write(u32, 0x0400_003C, .nonsequential, 0x0765_4321);
+
+    const background_3 = board.ppu.affine_fetches[1];
+    try expectEqual([4]i16{ 0x0101, 0x0102, 0x0103, 0x0104 }, .{ background_3.x.step_per_pixel, background_3.x.step_per_line, background_3.y.step_per_pixel, background_3.y.step_per_line });
+    try expectEqual([2]i28{ 0x0123_4567, 0x0765_4321 }, .{ background_3.x.reference, background_3.y.reference });
+}
+
 fn displayingAtCycle(display_control: u16, cycle: u64) Board {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, display_control_address, .nonsequential, display_control);

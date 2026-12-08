@@ -161,9 +161,12 @@ fn beginDrawing(objects: *Objects, attributes: Attributes0And1, attribute_2: Att
     objects.next_entry += 1;
 }
 
+// GBATEK, "LCD OBJ - OAM Attributes": a box that runs past line 255 is shown from line 0 and not at its Y.
 fn isDrawnOn(attributes: Attributes0And1, line: u8) bool {
     if (attributes.kind == .disabled or attributes.mode == .prohibited) return false;
-    return line -% attributes.y < attributes.boxHeight() and attributes.firstVisibleColumn() < attributes.boxWidth();
+    const end = attributes.y +% attributes.boxHeight();
+    const is_on_line = if (end > attributes.y) line >= attributes.y and line < end else line < end;
+    return is_on_line and attributes.firstVisibleColumn() < attributes.boxWidth();
 }
 
 fn drawPair(objects: *Objects, drawing: Drawing, first_column: u9, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
@@ -751,6 +754,17 @@ test "a double-size affine object is drawn in the middle of its box" {
     }
     try expectEqual(8, evaluated.tile_reads);
     try expectEqual(0, evaluate(3, &object_attributes, &video_ram).tile_reads);
+    try expectEqual(0, evaluate(12, &object_attributes, &video_ram).tile_reads);
+}
+
+test "a box 128 lines tall that runs past line 255 is drawn from line 0 and not at its Y" {
+    const half_steps: [4]i16 = .{ 0x80, 0, 0, 0x80 };
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine_double_size, .size = 3, .y = 140 }}), 0, half_steps);
+    const video_ram = videoRamWith(&.{});
+
+    try expectEqual(128, evaluate(11, &object_attributes, &video_ram).tile_reads);
+    try expectEqual(0, evaluate(12, &object_attributes, &video_ram).tile_reads);
+    try expectEqual(0, evaluate(140, &object_attributes, &video_ram).tile_reads);
 }
 
 test "a double-size affine object is on the line with more than the object's width off the left edge" {
