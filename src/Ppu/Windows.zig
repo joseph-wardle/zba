@@ -69,10 +69,11 @@ pub fn columnBegins(windows: *Windows, x: usize) void {
     for (&windows.horizontal) |*span| span.reach(x);
 }
 
-pub fn layersHere(windows: *const Windows, enabled: Enabled) Layers {
+pub fn layersHere(windows: *const Windows, enabled: Enabled, is_in_object_window: bool) Layers {
     if (@backingInt(enabled) == 0) return .all;
     if (enabled.window_0 and windows.isOpen(0)) return windows.layers_inside.window_0;
     if (enabled.window_1 and windows.isOpen(1)) return windows.layers_inside.window_1;
+    if (enabled.object_window and is_in_object_window) return windows.layers_outside.object_window;
     return windows.layers_outside.outside;
 }
 
@@ -111,7 +112,7 @@ fn layersOfLine(windows: *Windows, line: usize, enabled: Enabled) [columns_per_l
     windows.lineBegins(line);
     for (&layers, 0..) |*here, x| {
         windows.columnBegins(x);
-        here.* = windows.layersHere(enabled);
+        here.* = windows.layersHere(enabled, false);
     }
     return layers;
 }
@@ -183,6 +184,27 @@ test "window 0 is in front of window 1, and a window that is not enabled gives w
     try expectEqual(.{ 0x04, 0x01, 0x01, 0x04 }, .{ @backingInt(only_0[9]), @backingInt(only_0[10]), @backingInt(only_0[19]), @backingInt(only_0[20]) });
 }
 
+// GBATEK, "LCD I/O Window Feature".
+test "the object window is behind both windows and in front of outside, where it is enabled and a pixel is marked" {
+    var windows = withLayers(0x01, 0x02, 0x04);
+    windows.writeLayersOutside(0x0800, 0xFF00);
+    windows.horizontal[0].write(0x0001, 0xFFFF);
+    windows.horizontal[1].write(0x0102, 0xFFFF);
+    windows.vertical[0].write(0x00E4, 0xFFFF);
+    windows.vertical[1].write(0x00E4, 0xFFFF);
+    windows.lineBegins(0);
+
+    const every_window: Enabled = .{ .window_0 = true, .window_1 = true, .object_window = true };
+    for ([3]u6{ 0x01, 0x02, 0x08 }, 0..) |layers, x| {
+        windows.columnBegins(x);
+        try expectEqual(layers, @backingInt(windows.layersHere(every_window, true)));
+    }
+    try expectEqual(0x04, @backingInt(windows.layersHere(every_window, false)));
+    try expectEqual(0x04, @backingInt(windows.layersHere(both_windows, true)));
+    try expectEqual(0x08, @backingInt(windows.layersHere(.{ .window_0 = false, .window_1 = false, .object_window = true }, true)));
+    try expectEqual(Layers.all, windows.layersHere(.{ .window_0 = false, .window_1 = false, .object_window = false }, true));
+}
+
 test "a window whose two bounds are equal on either axis is never open" {
     var windows = withLayers(0x3F, 0, 0);
     windows.horizontal[0].write(0x0A0A, 0xFFFF);
@@ -247,7 +269,7 @@ test "a bound written after the counter passed it waits for the counter to come 
     windows.horizontal[0].write(0x000C, 0x00FF);
     for (15..columns_per_line) |x| {
         windows.columnBegins(x);
-        try expectEqual(Layers.all, windows.layersHere(only_window_0));
+        try expectEqual(Layers.all, windows.layersHere(only_window_0, false));
     }
     try expectWindow0Columns(&.{.{ 0, 12 }}, &windows, 1);
     try expectWindow0Columns(&.{.{ 10, 12 }}, &windows, 2);

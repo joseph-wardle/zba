@@ -339,7 +339,9 @@ fn composite(ppu: *Ppu, x: usize) Colour {
 // GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
 fn frontColour(ppu: *Ppu, x: usize) Colour {
     const object = ppu.objects.displayed(ppu.line, x);
-    const layers = ppu.windows.layersHere(ppu.display_control.windows_enabled);
+    var windows_enabled = ppu.display_control.windows_enabled;
+    windows_enabled.object_window = windows_enabled.object_window and ppu.objectsEnabled();
+    const layers = ppu.windows.layersHere(windows_enabled, object.is_in_window);
     for (0..4) |priority| {
         if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
             if (object.palette_index) |index| return ppu.paletteEntry(object_palette_start + @as(u9, index));
@@ -2003,6 +2005,7 @@ test "forced blank draws white over objects" {
 
 const window_enables = [2]u16{ 0x2000, 0x4000 };
 const object_window_enable = 0x8000;
+const object_window_mode = 0x0800;
 const horizontal_registers = [2]Register{ .window_0_horizontal, .window_1_horizontal };
 const vertical_registers = [2]Register{ .window_0_vertical, .window_1_vertical };
 
@@ -2050,14 +2053,57 @@ test "inside a window and outside it a background is shown only where the region
     }
 }
 
-test "with only the object window enabled the outside layers apply to the whole frame" {
+// GBATEK, "LCD I/O Window Feature"; NanoBoyAdvance, "src/nba/src/hw/ppu/merge.cc", for the object window needing the objects on.
+test "inside the object window its layers show and outside it the outside layers, and with the objects off there is no object window" {
     var ppu = showingFourPlainBackgrounds();
-    ppu.writeRegister(.display_control, object_window_enable, object_window_enable);
-    ppu.writeRegister(.layers_outside_windows, 0x0004, 0xFFFF);
+    giveOneColourToEveryObjectTile(&ppu);
+    ppu.writeRegister(.display_control, objects_enable | object_window_enable, objects_enable | object_window_enable);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+    placeObject(&ppu, 0, .{ .attribute_0 = object_window_mode });
+    ppu.writeRegister(.layers_outside_windows, 0x0204, 0xFFFF);
 
+    tickTimes(&ppu, 2 * 228 * 1232);
+    var expected: [height][width]Colour = @splat(@splat(colourOfPlainBackground(2)));
+    for (expected[0..8]) |*line| line[0..8].* = @splat(colourOfPlainBackground(1));
+    try expectEqual(expected, ppu.frame);
+
+    ppu.writeRegister(.display_control, 0, objects_enable);
     tickTimes(&ppu, 228 * 1232);
+    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(0)))), ppu.frame);
+}
 
-    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(2)))), ppu.frame);
+test "the object window begins on the line that objects turned on are first shown on" {
+    var ppu = showingFourPlainBackgrounds();
+    giveOneColourToEveryObjectTile(&ppu);
+    ppu.writeRegister(.display_control, object_window_enable, object_window_enable);
+    placeObject(&ppu, 0, .{ .attribute_0 = object_window_mode, .attribute_1 = object_64_by_64 });
+    ppu.writeRegister(.layers_outside_windows, 0x0204, 0xFFFF);
+
+    tickUntil(&ppu, 5, 0);
+    ppu.writeRegister(.display_control, objects_enable, objects_enable);
+    tickUntil(&ppu, 160, 0);
+
+    for (0..64) |line| {
+        const expected: [2]Colour = if (line >= 7) .{ colourOfPlainBackground(1), colourOfPlainBackground(2) } else @splat(colourOfPlainBackground(0));
+        try expectEqual(expected, .{ ppu.frame[line][0], ppu.frame[line][100] });
+    }
+}
+
+test "an object-window object is not drawn, and an object under its mark is drawn if the object window's layers show objects" {
+    for ([_]struct { u16, Colour }{ .{ 0x1100, object_colour }, .{ 0x0100, colourOfPlainBackground(0) } }) |case| {
+        const layers, const under_both = case;
+        var ppu = showingFourPlainBackgrounds();
+        giveOneColourToEveryObjectTile(&ppu);
+        ppu.writeRegister(.display_control, objects_enable | object_window_enable, objects_enable | object_window_enable);
+        ppu.earlier_display_controls = @splat(ppu.display_control);
+        placeObject(&ppu, 0, .{ .attribute_0 = object_window_mode });
+        placeObject(&ppu, 1, objectAt(4, 0));
+        ppu.writeRegister(.layers_outside_windows, layers | 0x0012, 0xFFFF);
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        try expectEqual(.{ colourOfPlainBackground(0), under_both, object_colour, colourOfPlainBackground(1) }, .{ ppu.frame[0][3], ppu.frame[0][4], ppu.frame[0][8], ppu.frame[0][12] });
+    }
 }
 
 test "an object is shown only where the region's object bit is set" {
