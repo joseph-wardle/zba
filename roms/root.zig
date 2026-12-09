@@ -796,18 +796,18 @@ test "jsmolka ppu shades" {
     try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
 }
 
-// The ROM's expected.png is scaled by 2.5, so each line is checked by what it is made of, past the 8 columns that show objects and above the lines that show windows; the objects are checked pixel by pixel in the first 16 columns: the 127 entries the ROM never writes, 8 by 8 at the origin, and its one object, 16 by 16 at line 64, turned on in the horizontal blank of line 71.
+// The ROM's expected.png is scaled by 2.5, so each of the first 64 lines is checked by what it is made of, past the 8 columns that show objects, the last 32 being a window with no layers that is enabled for 8 lines and disabled for 8, twice; the objects are checked pixel by pixel in the first 16 columns: the 127 entries the ROM never writes, 8 by 8 at the origin, and its one object, 16 by 16 at line 64, turned on in the horizontal blank of line 71.
 test "nba ppu dispcnt-latch" {
     const Colour = zba.Machine.Colour;
     const Content = enum { backdrop, white, text };
     const backdrop: Colour = .fromHalfword(0x51A7);
     const frame = try frameAtVerticalBlank(@embedFile("nba/dispcnt-latch.gba"), 10);
 
-    var expected: [32]Content = undefined;
-    var drawn: [32]Content = undefined;
-    for (&expected, &drawn, frame[0..32], 0..) |*expected_content, *drawn_content, *line, number| {
+    var expected: [64]Content = undefined;
+    var drawn: [64]Content = undefined;
+    for (&expected, &drawn, frame[0..64], 0..) |*expected_content, *drawn_content, *line, number| {
         expected_content.* = switch (number) {
-            0...9, 15, 31 => .backdrop,
+            0...9, 15, 31, 32...39, 47, 48...55, 63 => .backdrop,
             16...25 => .white,
             else => .text,
         };
@@ -840,5 +840,23 @@ test "nba ppu dispcnt-latch" {
                 try std.testing.expect(colour != green and colour != red);
             }
         }
+    }
+}
+
+// The ROM fills video RAM during its first 13 frames. Its expected.png is one off in some channels, so the frame is built from the ROM's source: a bitmap of 10 * (240 * y + x), and the backdrop on the lines its two windows cover, window 0's lines rewritten as the frame goes. Two frames running are checked, because the ROM waits on the vertical count match after writing the compare value, and a core that misses a match shows the picture on every other frame.
+test "destoer window_midframe" {
+    var expected: [160][240]zba.Machine.Colour = undefined;
+    for (&expected, 0..) |*row, y| {
+        for (row, 0..) |*colour, x| colour.* = switch (y) {
+            0...4, 10...40, 101...140 => .black,
+            else => .fromHalfword(@truncate(10 * (240 * y + x))),
+        };
+    }
+
+    var machine = try boot(@embedFile("destoer/window_midframe.gba"), .none);
+    for (0..17) |frame| {
+        try runToLine(&machine, 0);
+        try runToLine(&machine, 160);
+        if (frame >= 15) try std.testing.expectEqual(expected, machine.board.ppu.frame);
     }
 }
