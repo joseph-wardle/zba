@@ -1955,6 +1955,20 @@ test "background 3's four steps are written at 0x0400_0030 to 0x0400_0037 and it
     try expectEqual([2]i28{ 0x0123_4567, 0x0765_4321 }, .{ background_3.x.reference, background_3.y.reference });
 }
 
+// GBATEK, "LCD I/O Window Feature".
+test "the windows' bounds are written at 0x0400_0040 to 0x0400_0047 and the two layer registers are at 0x0400_0048 and 0x0400_004A" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    for ([_]u16{ 0x0102, 0x0304, 0x0506, 0x0708 }, 0..) |bounds, index| {
+        board.write(u16, 0x0400_0040 + 2 * @as(u32, @intCast(index)), .nonsequential, bounds);
+    }
+    board.write(u16, 0x0400_0048, .nonsequential, 0x1122);
+    board.write(u16, 0x0400_004A, .nonsequential, 0x3334);
+
+    const windows = board.ppu.windows;
+    try expectEqual([4]u16{ 0x0102, 0x0304, 0x0506, 0x0708 }, .{ @backingInt(windows.horizontal[0].bounds), @backingInt(windows.horizontal[1].bounds), @backingInt(windows.vertical[0].bounds), @backingInt(windows.vertical[1].bounds) });
+    try expectEqual(.{ 0x1122, 0x3334 }, .{ board.read(u16, 0x0400_0048, .nonsequential), board.read(u16, 0x0400_004A, .nonsequential) });
+}
+
 fn displayingAtCycle(display_control: u16, cycle: u64) Board {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, display_control_address, .nonsequential, display_control);

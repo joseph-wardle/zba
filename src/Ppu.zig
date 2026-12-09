@@ -2,6 +2,7 @@ const std = @import("std");
 const AffineFetch = @import("Ppu/AffineFetch.zig");
 const Objects = @import("Ppu/Objects.zig");
 const TextFetch = @import("Ppu/TextFetch.zig");
+const Windows = @import("Ppu/Windows.zig");
 const Ppu = @This();
 
 display_control: DisplayControl,
@@ -15,6 +16,7 @@ text_fetches: [4]TextFetch,
 affine_fetches: [2]AffineFetch,
 background_lines: [4][width]BackgroundPixel,
 objects: Objects,
+windows: Windows,
 used: Used,
 frame: [height][width]Colour,
 palette: [0x400]u8,
@@ -31,7 +33,7 @@ const DisplayControl = packed struct(u16) {
     forced_blank: bool,
     backgrounds_enabled: u4,
     objects_enabled: bool,
-    unbuilt_bits_13_to_15: u3,
+    windows_enabled: Windows.Enabled,
 };
 
 // GBATEK, "LCD I/O Interrupts and Status".
@@ -79,6 +81,12 @@ pub const Register = enum(u10) {
     background_3_x_high = 0x3A,
     background_3_y_low = 0x3C,
     background_3_y_high = 0x3E,
+    window_0_horizontal = 0x40,
+    window_1_horizontal = 0x42,
+    window_0_vertical = 0x44,
+    window_1_vertical = 0x46,
+    layers_inside_windows = 0x48,
+    layers_outside_windows = 0x4A,
     _,
 
     pub fn at(aligned: u32) ?Register {
@@ -169,6 +177,7 @@ pub fn powerOn() Ppu {
         .affine_fetches = @splat(.powerOn()),
         .background_lines = @splat(@splat(.transparent)),
         .objects = .powerOn(),
+        .windows = .powerOn(),
         .used = .{},
         .frame = @splat(@splat(.black)),
         .palette = @splat(0),
@@ -185,7 +194,12 @@ pub fn tick(ppu: *Ppu) Events {
     if (ppu.line < height) {
         ppu.fetchText(ending_cycle);
         ppu.fetchAffine(ending_cycle);
-        if (slotStartingAt(46, ending_cycle)) |x| ppu.frame[ppu.line][x] = ppu.composite(x);
+    }
+    const first_pixel_cycle = 46;
+    if (ending_cycle >= first_pixel_cycle and (ending_cycle - first_pixel_cycle) % 4 == 0) {
+        const x = (ending_cycle - first_pixel_cycle) / 4;
+        ppu.windows.columnBegins(x);
+        if (x < width and ppu.line < height) ppu.frame[ppu.line][x] = ppu.composite(x);
     }
 
     const status = &ppu.display_status;
@@ -203,6 +217,7 @@ pub fn tick(ppu: *Ppu) Events {
             ppu.earlier_display_controls[0] = ppu.earlier_display_controls[1];
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
+            ppu.windows.lineBegins(ppu.line);
             if (ppu.line < height) {
                 for (&ppu.affine_fetches) |*fetch| fetch.lineBegins(ppu.line == 0);
                 for (&ppu.text_fetches) |*fetch| fetch.lineBegins();
@@ -324,12 +339,14 @@ fn composite(ppu: *Ppu, x: usize) Colour {
 // GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
 fn frontColour(ppu: *Ppu, x: usize) Colour {
     const object = ppu.objects.displayed(ppu.line, x);
+    const layers = ppu.windows.layersHere(ppu.display_control.windows_enabled);
     for (0..4) |priority| {
-        if (ppu.objectsEnabled() and object.priority == priority) {
+        if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
             if (object.palette_index) |index| return ppu.paletteEntry(object_palette_start + @as(u9, index));
         }
         for (0..4) |background| {
-            if (!ppu.backgroundEnabled(background) or ppu.backgrounds[background].control.priority != priority) continue;
+            const is_shown = ppu.backgroundEnabled(background) and layers.backgrounds >> @intCast(background) & 1 != 0;
+            if (!is_shown or ppu.backgrounds[background].control.priority != priority) continue;
             switch (ppu.background_lines[background][x]) {
                 .transparent => {},
                 .palette_index => |index| return ppu.paletteEntry(index),
@@ -371,6 +388,8 @@ pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
         .background_1_control => @backingInt(ppu.backgrounds[1].control),
         .background_2_control => @backingInt(ppu.backgrounds[2].control),
         .background_3_control => @backingInt(ppu.backgrounds[3].control),
+        .layers_inside_windows => @backingInt(ppu.windows.layers_inside),
+        .layers_outside_windows => @backingInt(ppu.windows.layers_outside),
         else => null,
     };
 }
@@ -409,6 +428,12 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
         .background_3_x_high => background_3.x.writeReference(.high, value, mask),
         .background_3_y_low => background_3.y.writeReference(.low, value, mask),
         .background_3_y_high => background_3.y.writeReference(.high, value, mask),
+        .window_0_horizontal => ppu.windows.horizontal[0].write(value, mask),
+        .window_1_horizontal => ppu.windows.horizontal[1].write(value, mask),
+        .window_0_vertical => ppu.windows.vertical[0].write(value, mask),
+        .window_1_vertical => ppu.windows.vertical[1].write(value, mask),
+        .layers_inside_windows => ppu.windows.writeLayersInside(value, mask),
+        .layers_outside_windows => ppu.windows.writeLayersOutside(value, mask),
         else => {},
     }
 }
@@ -943,7 +968,7 @@ test "power-on leaves the frame black and neither memory used" {
     try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
 }
 
-test "only the display control, the display status, the vertical count and the four background controls read back" {
+test "only the display control, the display status, the vertical count, the four background controls and the two window layer registers read back" {
     var ppu: Ppu = .powerOn();
 
     for (0..0x400) |offset| {
@@ -952,6 +977,7 @@ test "only the display control, the display status, the vertical count and the f
         const reads_back = switch (register) {
             .display_control, .display_status, .vertical_count => true,
             .background_0_control, .background_1_control, .background_2_control, .background_3_control => true,
+            .layers_inside_windows, .layers_outside_windows => true,
             else => false,
         };
         try expectEqual(reads_back, ppu.readRegister(register) != null);
@@ -1973,4 +1999,130 @@ test "forced blank draws white over objects" {
     tickTimes(&ppu, 2 * 228 * 1232);
 
     try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+}
+
+const window_enables = [2]u16{ 0x2000, 0x4000 };
+const object_window_enable = 0x8000;
+const horizontal_registers = [2]Register{ .window_0_horizontal, .window_1_horizontal };
+const vertical_registers = [2]Register{ .window_0_vertical, .window_1_vertical };
+
+fn showingBackground1InsideWindow0AndBackground0Outside() Ppu {
+    var ppu = showingFourPlainBackgrounds();
+    ppu.writeRegister(.display_control, window_enables[0], window_enables[0]);
+    ppu.writeRegister(.layers_inside_windows, 0x0002, 0xFFFF);
+    ppu.writeRegister(.layers_outside_windows, 0x0001, 0xFFFF);
+    return ppu;
+}
+
+// GBATEK, "LCD I/O Window Feature".
+test "the two window layer registers read back six bits a byte, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+
+    ppu.writeRegister(.layers_inside_windows, 0xFFFF, 0xFFFF);
+    ppu.writeRegister(.layers_outside_windows, 0xFFFF, 0x00FF);
+    try expectEqual(.{ 0x3F3F, 0x003F }, .{ ppu.readRegister(.layers_inside_windows).?, ppu.readRegister(.layers_outside_windows).? });
+}
+
+// GBATEK, "LCD I/O Window Feature".
+test "inside a window and outside it a background is shown only where the region's layer bit for it is set" {
+    for ([_]struct { u16, u16, ?u16, ?u16 }{
+        .{ 0x3F, 0x3F, 0, 0 },
+        .{ 0x02, 0x01, 1, 0 },
+        .{ 0x0C, 0x08, 2, 3 },
+        .{ 0x30, 0x0E, null, 1 },
+    }) |case| {
+        const layers_inside, const layers_outside, const inside, const outside = case;
+        for (0..2) |window| {
+            var ppu = showingFourPlainBackgrounds();
+            ppu.writeRegister(.display_control, window_enables[window], window_enables[window]);
+            ppu.writeRegister(horizontal_registers[window], 0x0A14, 0xFFFF);
+            ppu.writeRegister(vertical_registers[window], 0x0508, 0xFFFF);
+            ppu.writeRegister(.layers_inside_windows, layers_inside << @intCast(8 * window), 0xFFFF);
+            ppu.writeRegister(.layers_outside_windows, layers_outside, 0xFFFF);
+
+            tickTimes(&ppu, 2 * 228 * 1232);
+
+            const colour_outside: Colour = if (outside) |background| colourOfPlainBackground(background) else .white;
+            var expected: [height][width]Colour = @splat(@splat(colour_outside));
+            for (expected[5..8]) |*line| line[10..20].* = @splat(if (inside) |background| colourOfPlainBackground(background) else .white);
+            try expectEqual(expected, ppu.frame);
+        }
+    }
+}
+
+test "with only the object window enabled the outside layers apply to the whole frame" {
+    var ppu = showingFourPlainBackgrounds();
+    ppu.writeRegister(.display_control, object_window_enable, object_window_enable);
+    ppu.writeRegister(.layers_outside_windows, 0x0004, 0xFFFF);
+
+    tickTimes(&ppu, 228 * 1232);
+
+    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(2)))), ppu.frame);
+}
+
+test "an object is shown only where the region's object bit is set" {
+    var ppu = showingFourPlainBackgrounds();
+    giveOneColourToEveryObjectTile(&ppu);
+    ppu.writeRegister(.display_control, background_enables[0] | objects_enable | window_enables[0], 0xFFFF);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+    placeObject(&ppu, 0, .{});
+    ppu.writeRegister(.window_0_horizontal, 0x0004, 0xFFFF);
+    ppu.writeRegister(.window_0_vertical, 0x00A0, 0xFFFF);
+    ppu.writeRegister(.layers_inside_windows, 0x0001, 0xFFFF);
+    ppu.writeRegister(.layers_outside_windows, 0x0011, 0xFFFF);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    try expectEqual(.{ colourOfPlainBackground(0), object_colour, colourOfPlainBackground(0) }, .{ ppu.frame[0][3], ppu.frame[0][4], ppu.frame[0][8] });
+}
+
+test "a window's bound is compared with column x as cycle 46 + 4x ends, and one written later waits for the next line" {
+    for ([_]struct { u11, usize }{ .{ 46 + 4 * 100, 3 }, .{ 46 + 4 * 100 + 1, 4 } }) |case| {
+        const cycle, const first_line_open = case;
+        var ppu = showingBackground1InsideWindow0AndBackground0Outside();
+        ppu.writeRegister(.window_0_horizontal, 0xFAFB, 0xFFFF);
+        ppu.writeRegister(.window_0_vertical, 0x01E4, 0xFFFF);
+
+        tickUntil(&ppu, 3, cycle);
+        ppu.writeRegister(.window_0_horizontal, 0x6400, 0xFF00);
+        tickUntil(&ppu, 5, 0);
+
+        for (3..5) |line| {
+            const at_bound = colourOfPlainBackground(if (line >= first_line_open) 1 else 0);
+            try expectEqual(.{ colourOfPlainBackground(0), at_bound }, .{ ppu.frame[line][99], ppu.frame[line][100] });
+        }
+    }
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/window.cc".
+test "a window's bounds are compared on the lines of vertical blank too" {
+    var ppu = showingBackground1InsideWindow0AndBackground0Outside();
+    ppu.writeRegister(.window_0_horizontal, 0xFAFB, 0xFFFF);
+    ppu.writeRegister(.window_0_vertical, 0xC80A, 0xFFFF);
+
+    tickUntil(&ppu, 227, 0);
+    ppu.writeRegister(.window_0_horizontal, 0xC832, 0xFFFF);
+    tickUntil(&ppu, 160, 0);
+
+    const inside = colourOfPlainBackground(1);
+    const outside = colourOfPlainBackground(0);
+    try expectEqual(.{ inside, outside, inside }, .{ ppu.frame[0][49], ppu.frame[0][50], ppu.frame[0][200] });
+    try expectEqual(.{ inside, outside, outside }, .{ ppu.frame[9][0], ppu.frame[10][0], ppu.frame[159][200] });
+}
+
+test "a window enabled or disabled within a line acts from the next pixel drawn" {
+    var ppu = showingBackground1InsideWindow0AndBackground0Outside();
+    ppu.writeRegister(.display_control, 0, window_enables[0]);
+    ppu.writeRegister(.window_0_horizontal, 0x00F0, 0xFFFF);
+    ppu.writeRegister(.window_0_vertical, 0x01E4, 0xFFFF);
+
+    tickUntil(&ppu, 3, 46 + 4 * 100);
+    ppu.writeRegister(.display_control, window_enables[0], window_enables[0]);
+    tickUntil(&ppu, 3, 46 + 4 * 200);
+    ppu.writeRegister(.display_control, 0, window_enables[0]);
+    tickUntil(&ppu, 4, 0);
+
+    const inside = colourOfPlainBackground(1);
+    const outside = colourOfPlainBackground(0);
+    try expectEqual(.{ outside, inside, inside, outside }, .{ ppu.frame[3][99], ppu.frame[3][100], ppu.frame[3][199], ppu.frame[3][200] });
 }
