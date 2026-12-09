@@ -7,6 +7,7 @@ const Ppu = @This();
 display_control: DisplayControl,
 earlier_display_controls: [3]DisplayControl,
 display_status: DisplayStatus,
+vertical_count_match_rose: bool,
 line: u8,
 cycle: u11,
 backgrounds: [4]Background,
@@ -160,6 +161,7 @@ pub fn powerOn() Ppu {
         .display_control = @fromBackingInt(0),
         .earlier_display_controls = @splat(@fromBackingInt(0)),
         .display_status = @fromBackingInt(0),
+        .vertical_count_match_rose = false,
         .line = 0,
         .cycle = 0,
         .backgrounds = @splat(.power_on),
@@ -175,7 +177,7 @@ pub fn powerOn() Ppu {
     };
 }
 
-// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels.
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; destoer gba_tests, "lyc_midline", for a written compare value; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels.
 pub fn tick(ppu: *Ppu) Events {
     const ending_cycle = ppu.cycle;
     ppu.used = .{};
@@ -188,6 +190,10 @@ pub fn tick(ppu: *Ppu) Events {
 
     const status = &ppu.display_status;
     var events: Events = .{};
+    const matches = ppu.line == status.compare;
+    events.interrupts.vertical_count_match = ppu.vertical_count_match_rose and status.vertical_count_match_interrupt;
+    ppu.vertical_count_match_rose = matches and !status.vertical_count_match;
+    status.vertical_count_match = matches;
     ppu.cycle = if (ppu.cycle == cycles_per_line - 1) 0 else ppu.cycle + 1;
     switch (ppu.cycle) {
         0 => {
@@ -210,11 +216,7 @@ pub fn tick(ppu: *Ppu) Events {
                 else => null,
             };
         },
-        1 => {
-            status.vertical_count_match = ppu.line == status.compare;
-            events.interrupts.vertical_blank = ppu.line == 160 and status.vertical_blank_interrupt;
-        },
-        2 => events.interrupts.vertical_count_match = status.vertical_count_match and status.vertical_count_match_interrupt,
+        1 => events.interrupts.vertical_blank = ppu.line == 160 and status.vertical_blank_interrupt,
         3 => if (ppu.line >= 2 and ppu.line < 162) {
             events.dma_signal = .capture_line;
         },
@@ -586,6 +588,23 @@ test "the vertical count match flag changes one cycle after the vertical count" 
     try expectEqual(0, ppu.readRegister(.display_status).? & vertical_count_match_flag);
 }
 
+// destoer gba_tests, "lyc_midline".
+test "a compare value written mid-line moves the match flag in the next cycle" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_status, 0xFF00, 0xFF00);
+    tickTimes(&ppu, 3 * 1232 + 500);
+
+    ppu.writeRegister(.display_status, 0x0300, 0xFF00);
+    try expectEqual(0, ppu.readRegister(.display_status).? & vertical_count_match_flag);
+    tickTimes(&ppu, 1);
+    try expectEqual(vertical_count_match_flag, ppu.readRegister(.display_status).? & vertical_count_match_flag);
+
+    ppu.writeRegister(.display_status, 0x0400, 0xFF00);
+    try expectEqual(vertical_count_match_flag, ppu.readRegister(.display_status).? & vertical_count_match_flag);
+    tickTimes(&ppu, 1);
+    try expectEqual(0, ppu.readRegister(.display_status).? & vertical_count_match_flag);
+}
+
 test "the vertical blank interrupt is raised once a frame, one cycle after its flag rises" {
     var ppu: Ppu = .powerOn();
     ppu.writeRegister(.display_status, 0xFF00 | vertical_blank_interrupt_enable, 0xFFFF);
@@ -618,6 +637,31 @@ test "the vertical count match interrupt is raised once a frame, one cycle after
     try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
     try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 228 * 1232 - 1));
     try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
+}
+
+// destoer gba_tests, "lyc_midline".
+test "the vertical count match interrupt is raised each time a written compare value makes the flag rise" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_status, 0xFF00 | vertical_count_match_interrupt_enable, 0xFFFF);
+    tickTimes(&ppu, 3 * 1232 + 500);
+
+    for (0..2) |_| {
+        ppu.writeRegister(.display_status, 0x0300, 0xFF00);
+        try expectEqual(Interrupts{}, ppu.tick().interrupts);
+        try expectEqual(Interrupts{ .vertical_count_match = true }, ppu.tick().interrupts);
+        try expectEqual(Interrupts{}, ppu.tick().interrupts);
+        ppu.writeRegister(.display_status, 0xFF00, 0xFF00);
+        try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 3));
+    }
+}
+
+test "setting the match interrupt enable while the flag is set raises nothing" {
+    var ppu: Ppu = .powerOn();
+    ppu.writeRegister(.display_status, 0x0300, 0xFF00);
+    tickTimes(&ppu, 3 * 1232 + 500);
+
+    ppu.writeRegister(.display_status, vertical_count_match_interrupt_enable, 0x00FF);
+    try expectEqual(Interrupts{}, raisedWhileTicking(&ppu, 732));
 }
 
 test "no interrupt is raised with its enable clear" {
