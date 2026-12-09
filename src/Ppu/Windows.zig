@@ -96,7 +96,7 @@ fn merged(old: u16, value: u16, mask: u16) u16 {
 const expectEqual = std.testing.expectEqual;
 
 const lines_per_frame = 228;
-const columns_per_line = 308;
+const columns_per_line = 297;
 const only_window_0: Enabled = .{ .window_0 = true, .window_1 = false, .object_window = false };
 const both_windows: Enabled = .{ .window_0 = true, .window_1 = true, .object_window = false };
 
@@ -174,13 +174,15 @@ test "window 0 is in front of window 1, and a window that is not enabled gives w
     windows.horizontal[0].write(0x0A14, 0xFFFF);
     windows.horizontal[1].write(0x0F19, 0xFFFF);
     windows.vertical[0].write(0x00E4, 0xFFFF);
-    windows.vertical[1].write(0x00E4, 0xFFFF);
+    windows.vertical[1].write(0x0002, 0xFFFF);
 
     const both = layersOfLine(&windows, 0, both_windows);
     try expectEqual(.{ 0x01, 0x01, 0x02, 0x02, 0x04 }, .{ @backingInt(both[10]), @backingInt(both[19]), @backingInt(both[20]), @backingInt(both[24]), @backingInt(both[25]) });
     const only_1 = layersOfLine(&windows, 1, .{ .window_0 = false, .window_1 = true, .object_window = false });
     try expectEqual(.{ 0x04, 0x02, 0x02, 0x04 }, .{ @backingInt(only_1[14]), @backingInt(only_1[15]), @backingInt(only_1[24]), @backingInt(only_1[25]) });
-    const only_0 = layersOfLine(&windows, 2, only_window_0);
+    const below_window_1 = layersOfLine(&windows, 2, both_windows);
+    try expectEqual(.{ 0x04, 0x01, 0x01, 0x04 }, .{ @backingInt(below_window_1[9]), @backingInt(below_window_1[10]), @backingInt(below_window_1[19]), @backingInt(below_window_1[24]) });
+    const only_0 = layersOfLine(&windows, 3, only_window_0);
     try expectEqual(.{ 0x04, 0x01, 0x01, 0x04 }, .{ @backingInt(only_0[9]), @backingInt(only_0[10]), @backingInt(only_0[19]), @backingInt(only_0[20]) });
 }
 

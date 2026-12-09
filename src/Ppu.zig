@@ -339,11 +339,12 @@ fn composite(ppu: *Ppu, x: usize) Colour {
 // GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
 fn frontColour(ppu: *Ppu, x: usize) Colour {
     const object = ppu.objects.displayed(ppu.line, x);
+    const objects_enabled = ppu.objectsEnabled();
     var windows_enabled = ppu.display_control.windows_enabled;
-    windows_enabled.object_window = windows_enabled.object_window and ppu.objectsEnabled();
-    const layers = ppu.windows.layersHere(windows_enabled, object.is_in_window);
+    windows_enabled.object_window = windows_enabled.object_window and objects_enabled;
+    const layers = ppu.windows.layersHere(windows_enabled, object.is_in_object_window);
     for (0..4) |priority| {
-        if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
+        if (objects_enabled and layers.objects and object.priority == priority) {
             if (object.palette_index) |index| return ppu.paletteEntry(object_palette_start + @as(u9, index));
         }
         for (0..4) |background| {
