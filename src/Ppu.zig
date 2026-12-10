@@ -23,6 +23,7 @@ colour_effects: ColourEffects,
 pending: ?Pending,
 used: Used,
 frame: [height][width]Colour,
+frames_finished: u64,
 palette: [0x400]u8,
 video_ram: [0x1_8000]u8,
 object_attributes: [0x400]u8,
@@ -207,6 +208,7 @@ pub fn powerOn() Ppu {
         .pending = null,
         .used = .{},
         .frame = @splat(@splat(.black)),
+        .frames_finished = 0,
         .palette = @splat(0),
         .video_ram = @splat(0),
         .object_attributes = @splat(0),
@@ -254,6 +256,7 @@ pub fn tick(ppu: *Ppu) Events {
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             ppu.windows.lineBegins(ppu.line);
+            if (ppu.line == height) ppu.frames_finished += 1;
             if (ppu.line < height) {
                 for (&ppu.affine_fetches) |*fetch| fetch.lineBegins(ppu.line == 0);
                 for (&ppu.text_fetches) |*fetch| fetch.lineBegins();
@@ -680,6 +683,19 @@ test "the vertical blank flag is set from the start of line 160 and clear from l
     try expectEqual(.{ 227, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_blank_flag });
     tickTimes(&ppu, 1232);
     try expectEqual(.{ 0, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_blank_flag });
+}
+
+test "a frame is finished each time line 160 begins" {
+    var ppu = atStartOfLine(159);
+
+    tickTimes(&ppu, 1231);
+    try expectEqual(0, ppu.frames_finished);
+    tickTimes(&ppu, 1);
+    try expectEqual(1, ppu.frames_finished);
+    tickTimes(&ppu, 228 * 1232 - 1);
+    try expectEqual(1, ppu.frames_finished);
+    tickTimes(&ppu, 1);
+    try expectEqual(2, ppu.frames_finished);
 }
 
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".

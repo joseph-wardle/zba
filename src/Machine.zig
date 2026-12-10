@@ -12,6 +12,7 @@ board: Board,
 pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
+pub const Frame = [Ppu.height][Ppu.width]Colour;
 pub const SaveChip = SaveMemory.Kind;
 
 // A machine is half a megabyte, and returning one takes over twice that in stack.
@@ -22,6 +23,19 @@ pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, s
 
 pub fn step(machine: *Machine) void {
     if (machine.board.halted) machine.board.stepHalted() else machine.cpu.step(&machine.board);
+}
+
+pub fn runFrame(machine: *Machine) void {
+    const finished = machine.board.ppu.frames_finished;
+    while (machine.board.ppu.frames_finished == finished) machine.step();
+}
+
+pub fn frame(machine: *const Machine) *const Frame {
+    return &machine.board.ppu.frame;
+}
+
+pub fn holdKeys(machine: *Machine, keys: Keys) void {
+    machine.board.keypad.held = keys;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -167,8 +181,66 @@ test "a key held between two steps is seen by the next read of the key input reg
     machine.powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
 
-    machine.board.keypad.held = .{ .a = true };
+    machine.holdKeys(.{ .a = true });
     machine.step();
 
     try expectEqual(.{ 0x03FF, 0x03FE }, .{ machine.cpu.registers.read(0), machine.cpu.registers.read(4) });
+}
+
+test "holding keys releases the keys held before" {
+    const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
+    const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
+    const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
+    const bios = biosRunning(&program);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..program.len - 1) |_| machine.step();
+
+    machine.holdKeys(.{ .a = true });
+    machine.step();
+    machine.holdKeys(.{ .b = true });
+    machine.step();
+
+    try expectEqual(.{ 0x03FE, 0x03FD }, .{ machine.cpu.registers.read(0), machine.cpu.registers.read(4) });
+}
+
+const b_to_itself: u32 = 0xEAFF_FFFE;
+const b_to_itself_cycles = 3;
+const vertical_blank_begins = 160 * 1232;
+const cycles_per_frame = 228 * 1232;
+
+test "a frame run returns at the first instruction boundary after vertical blank begins" {
+    const bios = biosRunning(&.{b_to_itself});
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    const cycles = machine.board.cycles;
+    try expectEqual(true, cycles >= vertical_blank_begins and cycles < vertical_blank_begins + b_to_itself_cycles);
+}
+
+test "a frame run begun in vertical blank returns in the next one" {
+    const bios = biosRunning(&.{b_to_itself});
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
+    const first_return = machine.board.cycles;
+
+    machine.runFrame();
+
+    try expectEqual(first_return + cycles_per_frame, machine.board.cycles);
+}
+
+test "a frame run leaves the whole picture drawn" {
+    const mov_r1_0x05000000: u32 = 0xE3A0_1405;
+    const mov_r0_0x1F: u32 = 0xE3A0_001F;
+    const strh_r0_at_r1: u32 = 0xE1C1_00B0;
+    const bios = biosRunning(&.{ mov_r1_0x05000000, mov_r0_0x1F, strh_r0_at_r1, b_to_itself });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    try expectEqual(@as(Frame, @splat(@splat(.fromHalfword(0x001F)))), machine.frame().*);
 }
