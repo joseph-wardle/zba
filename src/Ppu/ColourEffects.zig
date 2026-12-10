@@ -168,9 +168,11 @@ test "with the effect off, or where a window does not allow effects, nothing is 
 // GBATEK, "LCD OBJ - OAM Attributes"; NanoBoyAdvance, "src/nba/src/hw/ppu/merge.cc", for the window.
 test "a semi-transparent object mixes with a second target behind it, whatever the effect, the first targets and the window" {
     for ([_]u16{ 0, mix, brighten, darken }) |effect| {
-        const effects = withControl(effect | secondTarget(.background_1));
-        try expectEqual(Effect{ .mix = test_weights }, effects.effectOn(.objects, true, .background_1, true));
-        try expectEqual(Effect{ .mix = test_weights }, effects.effectOn(.objects, true, .background_1, false));
+        for ([_]u16{ 0, every_first_target }) |first_targets| {
+            const effects = withControl(effect | first_targets | secondTarget(.background_1));
+            try expectEqual(Effect{ .mix = test_weights }, effects.effectOn(.objects, true, .background_1, true));
+            try expectEqual(Effect{ .mix = test_weights }, effects.effectOn(.objects, true, .background_1, false));
+        }
     }
 }
 
