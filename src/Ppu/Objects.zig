@@ -881,6 +881,16 @@ test "an object's pixel is drawn where every object before it was transparent, w
     try expectEqual(pixel(2, 3), evaluate(0, &object_attributes, &tiles_of_one_colour).shown(0, 0));
 }
 
+// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+test "a pixel is semi-transparent when the object whose colour it shows is" {
+    const covered = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mode = .semi_transparent }, .{ .tile = 2, .priority = 0 } });
+    try expectEqual(pixel(2, 0), evaluate(0, &covered, &tiles_of_one_colour).shown(0, 0));
+
+    const under_a_transparent_pixel = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mode = .semi_transparent }, .{ .tile = 0, .priority = 0 } });
+    const semi_transparent: Pixel = .{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true };
+    try expectEqual(semi_transparent, evaluate(0, &under_a_transparent_pixel, &tiles_of_one_colour).shown(0, 0));
+}
+
 test "a transparent pixel of a lower priority value takes the priority and leaves the colour" {
     const object_attributes = objectAttributesWith(&.{
         .{ .tile = 1, .priority = 2 },

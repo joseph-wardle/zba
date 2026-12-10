@@ -384,7 +384,8 @@ fn pickLayers(ppu: *Ppu, x: usize) ?Pending {
 fn finishPixel(ppu: *Ppu, x: usize) Colour {
     const pending = ppu.pending orelse return .white;
     const front = pending.front_colour;
-    return switch (ppu.colour_effects.effectOn(pending.front, pending.front_is_semi_transparent, pending.behind, ppu.windowLayers(x).colour_effects)) {
+    const window_allows_effects = ppu.windowLayers(x).colour_effects;
+    return switch (ppu.colour_effects.effectOn(pending.front, pending.front_is_semi_transparent, pending.behind, window_allows_effects)) {
         .none => front,
         .mix => |weights| ColourEffects.mixed(front, ppu.colourFrom(pending.behind_source), weights),
         .brighten => |coefficient| ColourEffects.brightened(front, coefficient),
@@ -407,7 +408,8 @@ fn topTwoLayers(ppu: *const Ppu, x: usize) [2]Visible {
     for (0..4) |priority| {
         if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
             if (object.palette_index) |index| {
-                top[found] = .{ .layer = .objects, .source = .{ .palette_index = object_palette_start + @as(u9, index) }, .is_semi_transparent = object.is_semi_transparent };
+                const source: Source = .{ .palette_index = object_palette_start + @as(u9, index) };
+                top[found] = .{ .layer = .objects, .source = source, .is_semi_transparent = object.is_semi_transparent };
                 found += 1;
                 if (found == top.len) return top;
             }
