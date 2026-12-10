@@ -11,8 +11,9 @@ pub const Pixel = struct {
     palette_index: ?u8,
     priority: u2,
     is_in_object_window: bool,
+    is_semi_transparent: bool,
 
-    const none: Pixel = .{ .palette_index = null, .priority = 0, .is_in_object_window = false };
+    const none: Pixel = .{ .palette_index = null, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false };
 };
 
 pub const Mapping = enum(u1) { two_dimensional, one_dimensional };
@@ -223,7 +224,10 @@ fn show(objects: *Objects, drawing: Drawing, line: u8, column: u9, palette_index
     if (drawing.attributes.mode == .window and palette_index != null) {
         shown.is_in_object_window = true;
     } else if (drawing.attribute_2.priority < shown.priority or shown.palette_index == null) {
-        if (palette_index != null) shown.palette_index = palette_index;
+        if (palette_index != null) {
+            shown.palette_index = palette_index;
+            shown.is_semi_transparent = drawing.attributes.mode == .semi_transparent;
+        }
         shown.priority = drawing.attribute_2.priority;
     }
 }
@@ -321,7 +325,7 @@ fn tileAddress(number: usize) usize {
 }
 
 fn pixel(palette_index: usize, priority: u2) Pixel {
-    return .{ .palette_index = @intCast(palette_index), .priority = priority, .is_in_object_window = false };
+    return .{ .palette_index = @intCast(palette_index), .priority = priority, .is_in_object_window = false, .is_semi_transparent = false };
 }
 
 const Evaluated = struct {
@@ -702,7 +706,7 @@ test "PA steps the texture column for each pixel from the centre of the box, rou
 
         var inside: usize = 0;
         for (shown, 0..) |palette_index, x| {
-            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false }, evaluated.shown(0, x));
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false }, evaluated.shown(0, x));
             if (palette_index != null) inside += 1;
         }
         try expectEqual(inside, evaluated.tile_reads);
@@ -724,7 +728,7 @@ test "PD steps the texture row for each line from the centre of the box, roundin
         for (shown, 0..) |palette_index, line| {
             const evaluated = evaluate(@intCast(line), &object_attributes, &video_ram);
 
-            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false }, evaluated.shown(@intCast(line), 0));
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false }, evaluated.shown(@intCast(line), 0));
             const tile_reads: usize = if (palette_index == null) 0 else 8;
             try expectEqual(tile_reads, evaluated.tile_reads);
         }
@@ -823,10 +827,10 @@ test "an affine object's pixel outside the object leaves the priority, and a tra
 }
 
 fn inObjectWindow(shown: Pixel) Pixel {
-    return .{ .palette_index = shown.palette_index, .priority = shown.priority, .is_in_object_window = true };
+    return .{ .palette_index = shown.palette_index, .priority = shown.priority, .is_in_object_window = true, .is_semi_transparent = false };
 }
 
-test "an object-window object makes its reads and marks its pixels without drawing them, and a semi-transparent one is drawn" {
+test "an object-window object makes its reads and marks its pixels without drawing them, and a semi-transparent one is drawn and marked so" {
     const video_ram: [0x1_8000]u8 = @splat(0x11);
 
     const window = evaluate(0, &objectAttributesWith(&.{.{ .mode = .window, .priority = 2 }}), &video_ram);
@@ -834,7 +838,7 @@ test "an object-window object makes its reads and marks its pixels without drawi
     try expectEqual(.{ inObjectWindow(.none), inObjectWindow(.none), Pixel.none }, .{ window.shown(0, 0), window.shown(0, 7), window.shown(0, 8) });
 
     const semi_transparent = evaluate(0, &objectAttributesWith(&.{.{ .mode = .semi_transparent }}), &video_ram);
-    try expectEqual(pixel(1, 0), semi_transparent.shown(0, 0));
+    try expectEqual(Pixel{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true }, semi_transparent.shown(0, 0));
 }
 
 const tiles_of_one_colour = videoRamWith(&.{
@@ -875,6 +879,16 @@ test "an object's pixel is drawn where every object before it was transparent, w
     const object_attributes = objectAttributesWith(&.{ .{ .tile = 0, .priority = 0 }, .{ .tile = 2, .priority = 3 } });
 
     try expectEqual(pixel(2, 3), evaluate(0, &object_attributes, &tiles_of_one_colour).shown(0, 0));
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+test "a pixel is semi-transparent when the object whose colour it shows is" {
+    const covered = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mode = .semi_transparent }, .{ .tile = 2, .priority = 0 } });
+    try expectEqual(pixel(2, 0), evaluate(0, &covered, &tiles_of_one_colour).shown(0, 0));
+
+    const under_a_transparent_pixel = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mode = .semi_transparent }, .{ .tile = 0, .priority = 0 } });
+    const semi_transparent: Pixel = .{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true };
+    try expectEqual(semi_transparent, evaluate(0, &under_a_transparent_pixel, &tiles_of_one_colour).shown(0, 0));
 }
 
 test "a transparent pixel of a lower priority value takes the priority and leaves the colour" {

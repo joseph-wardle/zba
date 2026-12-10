@@ -523,7 +523,8 @@ fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles
 }
 
 const waiting_at_each_bitmap_fetch = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 34, 243);
-const waiting_at_each_palette_read = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 46, 240);
+const waiting_at_each_front_colour_read = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 46, 240);
+const waiting_at_each_read_of_the_colour_behind = waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 48, 240);
 const never_waiting: [ram_access_timing_cycles]u8 = @splat(0);
 
 // NanoBoyAdvance hw-docs, "ppu/background": a map entry and its tile in the cycle after, every four cycles, and nothing from cycle 1006. No expected result is published for the Mode 2 entries.
@@ -558,11 +559,54 @@ test "nba ppu ram-access-timing, Mode 5" {
 }
 
 test "nba ppu ram-access-timing, PRAM (OFF)" {
-    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 0 }));
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 0 }));
 }
 
 test "nba ppu ram-access-timing, PRAM Mode 3" {
     try std.testing.expectEqual(never_waiting, try accessWaits(&.{ 5, 9 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (INC 0 0)" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 1 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (INC BG0 0)" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 2 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA 0 0)" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 3 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 0)" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 4 }));
+}
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing", whose source expects a second read where background 0 is opaque: the line measured is pixel row 1 of the menu's "(OFF)" in the console font, on backgrounds 0 and 1 alike, and these are its opaque columns.
+const waiting_again_where_the_menu_text_mixes = waits: {
+    var waits = waiting_at_each_front_colour_read;
+    for ([_]usize{ 19, 20, 26, 27, 30, 31, 34, 35, 42, 43, 51, 52 }) |x| waits[ram_access_timing_byte_of_cycle_0 + 48 + 4 * x] = 1;
+    break :waits waits;
+};
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BD)" {
+    try std.testing.expectEqual(waiting_again_where_the_menu_text_mixes, try accessWaits(&.{ 5, 5 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=1 BG1=0" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 6 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=1 BG1=1" {
+    try std.testing.expectEqual(waiting_again_where_the_menu_text_mixes, try accessWaits(&.{ 5, 7 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=0 BG1=1" {
+    try std.testing.expectEqual(waiting_at_each_front_colour_read, try accessWaits(&.{ 5, 8 }));
+}
+
+test "nba ppu ram-access-timing, PRAM Mode 3 + BD blend" {
+    try std.testing.expectEqual(waiting_at_each_read_of_the_colour_behind, try accessWaits(&.{ 5, 10 }));
 }
 
 const EvenCycles = struct { first: usize, last: usize };
