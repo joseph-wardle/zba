@@ -565,6 +565,49 @@ test "nba ppu ram-access-timing, PRAM Mode 3" {
     try std.testing.expectEqual(never_waiting, try accessWaits(&.{ 5, 9 }));
 }
 
+test "nba ppu ram-access-timing, PRAM (INC 0 0)" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 1 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (INC BG0 0)" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 2 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA 0 0)" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 3 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 0)" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 4 }));
+}
+
+// NanoBoyAdvance hw-test, "ppu/ram-access-timing": the line measured is the second row of the menu's "(OFF)", and these are its columns that are not transparent.
+fn waitingAtEachPaletteReadAndAgainUnderTheMenuText() [ram_access_timing_cycles]u8 {
+    var waits = waiting_at_each_palette_read;
+    for ([_]usize{ 19, 20, 26, 27, 30, 31, 34, 35, 42, 43, 51, 52 }) |x| waits[ram_access_timing_byte_of_cycle_0 + 48 + 4 * x] = 1;
+    return waits;
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BD)" {
+    try std.testing.expectEqual(waitingAtEachPaletteReadAndAgainUnderTheMenuText(), try accessWaits(&.{ 5, 5 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=1 BG1=0" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 6 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=1 BG1=1" {
+    try std.testing.expectEqual(waitingAtEachPaletteReadAndAgainUnderTheMenuText(), try accessWaits(&.{ 5, 7 }));
+}
+
+test "nba ppu ram-access-timing, PRAM (ALPHA BG0 BG1) BG0=0 BG1=1" {
+    try std.testing.expectEqual(waiting_at_each_palette_read, try accessWaits(&.{ 5, 8 }));
+}
+
+test "nba ppu ram-access-timing, PRAM Mode 3 + BD blend" {
+    try std.testing.expectEqual(waitingEveryFourthCycle(ram_access_timing_byte_of_cycle_0 + 48, 240), try accessWaits(&.{ 5, 10 }));
+}
+
 const EvenCycles = struct { first: usize, last: usize };
 
 // NanoBoyAdvance hw-test, "ppu/ram-access-timing": the byte of cycle 1,092 is the one the ROM does not save.

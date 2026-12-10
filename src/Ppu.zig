@@ -1,8 +1,10 @@
 const std = @import("std");
 const AffineFetch = @import("Ppu/AffineFetch.zig");
+const ColourEffects = @import("Ppu/ColourEffects.zig");
 const Objects = @import("Ppu/Objects.zig");
 const TextFetch = @import("Ppu/TextFetch.zig");
 const Windows = @import("Ppu/Windows.zig");
+const Layer = ColourEffects.Layer;
 const Ppu = @This();
 
 display_control: DisplayControl,
@@ -17,6 +19,8 @@ affine_fetches: [2]AffineFetch,
 background_lines: [4][width]BackgroundPixel,
 objects: Objects,
 windows: Windows,
+colour_effects: ColourEffects,
+pending: ?Pending,
 used: Used,
 frame: [height][width]Colour,
 palette: [0x400]u8,
@@ -87,6 +91,9 @@ pub const Register = enum(u10) {
     window_1_vertical = 0x46,
     layers_inside_windows = 0x48,
     layers_outside_windows = 0x4A,
+    colour_effects_control = 0x50,
+    colour_mix_weights = 0x52,
+    brightness_coefficient = 0x54,
     _,
 
     pub fn at(aligned: u32) ?Register {
@@ -137,6 +144,24 @@ pub const BackgroundPixel = union(enum) {
     colour: Colour,
 };
 
+const Source = union(enum) { palette_index: u9, colour: Colour };
+
+const Visible = struct {
+    layer: Layer,
+    source: Source,
+    is_semi_transparent: bool,
+
+    const backdrop: Visible = .{ .layer = .backdrop, .source = .{ .palette_index = 0 }, .is_semi_transparent = false };
+};
+
+const Pending = struct {
+    front: Layer,
+    front_colour: Colour,
+    front_is_semi_transparent: bool,
+    behind: Layer,
+    behind_source: Source,
+};
+
 const Used = struct {
     palette: bool = false,
     background_video_ram: bool = false,
@@ -178,6 +203,8 @@ pub fn powerOn() Ppu {
         .background_lines = @splat(@splat(.transparent)),
         .objects = .powerOn(),
         .windows = .powerOn(),
+        .colour_effects = .powerOn(),
+        .pending = null,
         .used = .{},
         .frame = @splat(@splat(.black)),
         .palette = @splat(0),
@@ -196,10 +223,19 @@ pub fn tick(ppu: *Ppu) Events {
         ppu.fetchAffine(ending_cycle);
     }
     const first_pixel_cycle = 46;
-    if (ending_cycle >= first_pixel_cycle and (ending_cycle - first_pixel_cycle) % 4 == 0) {
+    if (ending_cycle >= first_pixel_cycle) {
         const x = (ending_cycle - first_pixel_cycle) / 4;
-        ppu.windows.columnBegins(x);
-        if (x < width and ppu.line < height) ppu.frame[ppu.line][x] = ppu.composite(x);
+        const is_drawn = x < width and ppu.line < height;
+        switch ((ending_cycle - first_pixel_cycle) % 4) {
+            0 => {
+                ppu.windows.columnBegins(x);
+                if (is_drawn) ppu.pending = ppu.pickLayers(x);
+            },
+            2 => if (is_drawn) {
+                ppu.frame[ppu.line][x] = ppu.finishPixel(x);
+            },
+            else => {},
+        }
     }
 
     const status = &ppu.display_status;
@@ -332,32 +368,71 @@ fn fetchAffine(ppu: *Ppu, cycle: u11) void {
     }
 }
 
-fn composite(ppu: *Ppu, x: usize) Colour {
-    return if (ppu.isBlanked()) .white else ppu.frontColour(x);
+// NanoBoyAdvance hw-docs, "ppu/composite": the front colour is read as cycle 46 + 4x ends, and the colour behind as cycle 48 + 4x ends and only to mix.
+fn pickLayers(ppu: *Ppu, x: usize) ?Pending {
+    if (ppu.isBlanked()) return null;
+    const front, const behind = ppu.topTwoLayers(x);
+    return .{
+        .front = front.layer,
+        .front_colour = ppu.colourFrom(front.source),
+        .front_is_semi_transparent = front.is_semi_transparent,
+        .behind = behind.layer,
+        .behind_source = behind.source,
+    };
+}
+
+fn finishPixel(ppu: *Ppu, x: usize) Colour {
+    const pending = ppu.pending orelse return .white;
+    const front = pending.front_colour;
+    return switch (ppu.colour_effects.effectOn(pending.front, pending.front_is_semi_transparent, pending.behind, ppu.windowLayers(x).colour_effects)) {
+        .none => front,
+        .mix => |weights| ColourEffects.mixed(front, ppu.colourFrom(pending.behind_source), weights),
+        .brighten => |coefficient| ColourEffects.brightened(front, coefficient),
+        .darken => |coefficient| ColourEffects.darkened(front, coefficient),
+    };
+}
+
+fn windowLayers(ppu: *const Ppu, x: usize) Windows.Layers {
+    var windows_enabled = ppu.display_control.windows_enabled;
+    windows_enabled.object_window = windows_enabled.object_window and ppu.objectsEnabled();
+    return ppu.windows.layersHere(windows_enabled, ppu.objects.displayed(ppu.line, x).is_in_object_window);
 }
 
 // GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
-fn frontColour(ppu: *Ppu, x: usize) Colour {
+fn topTwoLayers(ppu: *const Ppu, x: usize) [2]Visible {
+    var top: [2]Visible = @splat(.backdrop);
+    var found: usize = 0;
     const object = ppu.objects.displayed(ppu.line, x);
-    const objects_enabled = ppu.objectsEnabled();
-    var windows_enabled = ppu.display_control.windows_enabled;
-    windows_enabled.object_window = windows_enabled.object_window and objects_enabled;
-    const layers = ppu.windows.layersHere(windows_enabled, object.is_in_object_window);
+    const layers = ppu.windowLayers(x);
     for (0..4) |priority| {
-        if (objects_enabled and layers.objects and object.priority == priority) {
-            if (object.palette_index) |index| return ppu.paletteEntry(object_palette_start + @as(u9, index));
+        if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
+            if (object.palette_index) |index| {
+                top[found] = .{ .layer = .objects, .source = .{ .palette_index = object_palette_start + @as(u9, index) }, .is_semi_transparent = object.is_semi_transparent };
+                found += 1;
+                if (found == top.len) return top;
+            }
         }
         for (0..4) |background| {
             const is_shown = ppu.backgroundEnabled(background) and layers.backgrounds >> @intCast(background) & 1 != 0;
             if (!is_shown or ppu.backgrounds[background].control.priority != priority) continue;
-            switch (ppu.background_lines[background][x]) {
-                .transparent => {},
-                .palette_index => |index| return ppu.paletteEntry(index),
-                .colour => |colour| return colour,
-            }
+            const source: Source = switch (ppu.background_lines[background][x]) {
+                .transparent => continue,
+                .palette_index => |index| .{ .palette_index = index },
+                .colour => |colour| .{ .colour = colour },
+            };
+            top[found] = .{ .layer = @fromBackingInt(@intCast(background)), .source = source, .is_semi_transparent = false };
+            found += 1;
+            if (found == top.len) return top;
         }
     }
-    return ppu.paletteEntry(0);
+    return top;
+}
+
+fn colourFrom(ppu: *Ppu, source: Source) Colour {
+    return switch (source) {
+        .palette_index => |index| ppu.paletteEntry(index),
+        .colour => |colour| colour,
+    };
 }
 
 fn objectsEnabled(ppu: *const Ppu) bool {
@@ -393,6 +468,8 @@ pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
         .background_3_control => @backingInt(ppu.backgrounds[3].control),
         .layers_inside_windows => @backingInt(ppu.windows.layers_inside),
         .layers_outside_windows => @backingInt(ppu.windows.layers_outside),
+        .colour_effects_control => @backingInt(ppu.colour_effects.control),
+        .colour_mix_weights => @backingInt(ppu.colour_effects.mix_weights),
         else => null,
     };
 }
@@ -437,6 +514,9 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
         .window_1_vertical => ppu.windows.vertical[1].write(value, mask),
         .layers_inside_windows => ppu.windows.writeLayersInside(value, mask),
         .layers_outside_windows => ppu.windows.writeLayersOutside(value, mask),
+        .colour_effects_control => ppu.colour_effects.writeControl(value, mask),
+        .colour_mix_weights => ppu.colour_effects.writeMixWeights(value, mask),
+        .brightness_coefficient => ppu.colour_effects.writeBrightnessCoefficient(value, mask),
         else => {},
     }
 }
@@ -971,7 +1051,7 @@ test "power-on leaves the frame black and neither memory used" {
     try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
 }
 
-test "only the display control, the display status, the vertical count, the four background controls and the two window layer registers read back" {
+test "only the display control, the display status, the vertical count, the four background controls, the two window layer registers, the colour effects' control and the mix weights read back" {
     var ppu: Ppu = .powerOn();
 
     for (0..0x400) |offset| {
@@ -981,6 +1061,7 @@ test "only the display control, the display status, the vertical count, the four
             .display_control, .display_status, .vertical_count => true,
             .background_0_control, .background_1_control, .background_2_control, .background_3_control => true,
             .layers_inside_windows, .layers_outside_windows => true,
+            .colour_effects_control, .colour_mix_weights => true,
             else => false,
         };
         try expectEqual(reads_back, ppu.readRegister(register) != null);
@@ -1128,17 +1209,19 @@ test "the background's video RAM is the part below the object tiles, through its
 }
 
 // NanoBoyAdvance hw-docs, "ppu/composite".
-test "pixel x of a line is drawn as cycle 46 + 4x ends, using the palette then unless it is a colour" {
+test "pixel x of a line uses the palette as cycle 46 + 4x ends, unless it is a colour, and is drawn as cycle 48 + 4x ends" {
     var ppu = showingBackground2Unscaled(4);
     ppu.writeVideoRam(u16, 240 * 5 + 10, 0x0101);
     ppu.writePalette(u16, 2, 0x1111);
     tickTimes(&ppu, 5 * 1232);
 
     for (0..1232) |cycle| {
-        if (cycle == 46 + 4 * 10) try expectEqual(Colour.black, ppu.frame[5][10]);
         _ = ppu.tick();
-        if (cycle == 46 + 4 * 10) try expectEqual(Colour.fromHalfword(0x1111), ppu.frame[5][10]);
-        if (cycle == 46 + 4 * 10) ppu.writePalette(u16, 2, 0x2222);
+        if (cycle == 46 + 4 * 10) {
+            try expectEqual(Colour.black, ppu.frame[5][10]);
+            ppu.writePalette(u16, 2, 0x2222);
+        }
+        if (cycle == 48 + 4 * 10) try expectEqual(Colour.fromHalfword(0x1111), ppu.frame[5][10]);
         const draws = cycle >= 46 and cycle <= 1002 and (cycle - 46) % 4 == 0;
         try expectEqual(draws, ppu.usedPalette());
     }
@@ -2172,4 +2255,171 @@ test "a window enabled or disabled within a line acts from the next pixel drawn"
     const inside = colourOfPlainBackground(1);
     const outside = colourOfPlainBackground(0);
     try expectEqual(.{ outside, inside, inside, outside }, .{ ppu.frame[3][99], ppu.frame[3][100], ppu.frame[3][199], ppu.frame[3][200] });
+}
+
+const mix = 0x0040;
+const brighten = 0x0080;
+const darken = 0x00C0;
+const first_targets = [4]u16{ 0x0001, 0x0002, 0x0004, 0x0008 };
+const objects_first_target = 0x0010;
+const backdrop_first_target = 0x0020;
+const second_targets = [4]u16{ 0x0100, 0x0200, 0x0400, 0x0800 };
+const backdrop_second_target = 0x2000;
+const semi_transparent_object = 0x0400;
+const mix_weights: ColourEffects.Weights = @fromBackingInt(0x080C);
+const vivid_colours = [4]Colour{ .fromHalfword(0x001F), .fromHalfword(0x03E0), .fromHalfword(0x7C00), .fromHalfword(0x0C63) };
+
+fn showingFourVividBackgrounds(effects_control: u16) Ppu {
+    var ppu = showingFourPlainBackgrounds();
+    for (vivid_colours, 1..) |colour, entry| ppu.writePalette(u16, @intCast(2 * entry), @as(u15, @backingInt(colour)));
+    ppu.writeRegister(.colour_effects_control, effects_control, 0xFFFF);
+    ppu.writeRegister(.colour_mix_weights, @backingInt(mix_weights), 0xFFFF);
+    ppu.writeRegister(.brightness_coefficient, 8, 0xFFFF);
+    return ppu;
+}
+
+// mGBA suite, I/O read test, for the bits that read back.
+test "the colour effects' control reads back 14 bits and the mix weights five bits a byte, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+
+    ppu.writeRegister(.colour_effects_control, 0xFFFF, 0xFFFF);
+    ppu.writeRegister(.colour_mix_weights, 0xFFFF, 0xFFFF);
+    try expectEqual(.{ 0x3FFF, 0x1F1F }, .{ ppu.readRegister(.colour_effects_control).?, ppu.readRegister(.colour_mix_weights).? });
+
+    ppu.writeRegister(.colour_effects_control, 0x0000, 0x00FF);
+    ppu.writeRegister(.colour_mix_weights, 0x0000, 0xFF00);
+    try expectEqual(.{ 0x3F00, 0x001F }, .{ ppu.readRegister(.colour_effects_control).?, ppu.readRegister(.colour_mix_weights).? });
+}
+
+// GBATEK, "LCD I/O Color Special Effects".
+test "the layer in front mixes with the one next behind it, and with no other" {
+    const front_over_next = ColourEffects.mixed(vivid_colours[0], vivid_colours[1], mix_weights);
+    for ([_]struct { u16, Colour }{
+        .{ first_targets[0] | second_targets[1], front_over_next },
+        .{ first_targets[0] | second_targets[2] | second_targets[3] | backdrop_second_target, vivid_colours[0] },
+        .{ first_targets[1] | second_targets[2], vivid_colours[0] },
+        .{ first_targets[1] | second_targets[0], vivid_colours[0] },
+    }) |case| {
+        const targets, const colour = case;
+        var ppu = showingFourVividBackgrounds(mix | targets);
+
+        tickTimes(&ppu, 228 * 1232);
+
+        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+    }
+}
+
+test "a layer with nothing behind it mixes with the backdrop, and the backdrop in front does not mix" {
+    var ppu = showingFourVividBackgrounds(mix | first_targets[0] | backdrop_first_target | backdrop_second_target);
+    ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
+
+    tickTimes(&ppu, 228 * 1232);
+    try expectEqual(@as([height][width]Colour, @splat(@splat(ColourEffects.mixed(vivid_colours[0], .white, mix_weights)))), ppu.frame);
+
+    ppu.writeRegister(.display_control, 0, all_backgrounds);
+    tickTimes(&ppu, 228 * 1232);
+    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+}
+
+test "a first target in front is brightened or darkened, the backdrop too" {
+    for ([_]struct { u16, u16, Colour }{
+        .{ brighten | first_targets[0], all_backgrounds, ColourEffects.brightened(vivid_colours[0], 8) },
+        .{ darken | first_targets[0], all_backgrounds, ColourEffects.darkened(vivid_colours[0], 8) },
+        .{ darken | first_targets[1], all_backgrounds, vivid_colours[0] },
+        .{ darken | backdrop_first_target, 0, ColourEffects.darkened(.white, 8) },
+    }) |case| {
+        const effects_control, const enables, const colour = case;
+        var ppu = showingFourVividBackgrounds(effects_control);
+        ppu.writeRegister(.display_control, enables, all_backgrounds);
+
+        tickTimes(&ppu, 228 * 1232);
+
+        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+    }
+}
+
+// GBATEK, "LCD OBJ - OAM Attributes".
+test "a semi-transparent object mixes with a second target behind it with the effect off, and another object only as a first target that mixes" {
+    for ([_]struct { u16, u16, Colour }{
+        .{ semi_transparent_object, second_targets[0], ColourEffects.mixed(object_colour, vivid_colours[0], mix_weights) },
+        .{ semi_transparent_object, second_targets[1], object_colour },
+        .{ 0, second_targets[0], object_colour },
+        .{ 0, mix | objects_first_target | second_targets[0], ColourEffects.mixed(object_colour, vivid_colours[0], mix_weights) },
+    }) |case| {
+        const attribute_0, const effects_control, const colour = case;
+        var ppu = showingFourVividBackgrounds(effects_control);
+        giveOneColourToEveryObjectTile(&ppu);
+        ppu.writeRegister(.display_control, all_backgrounds | objects_enable, 0xFFFF);
+        ppu.earlier_display_controls = @splat(ppu.display_control);
+        placeObject(&ppu, 0, .{ .attribute_0 = attribute_0 });
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        try expectEqual(.{ colour, vivid_colours[0] }, .{ ppu.frame[0][7], ppu.frame[0][8] });
+    }
+}
+
+// GBATEK, "LCD I/O Window Feature".
+test "the effects are applied only where the region's colour effects bit is set" {
+    var ppu = showingFourVividBackgrounds(darken | first_targets[0]);
+    ppu.writeRegister(.display_control, window_enables[0], window_enables[0]);
+    ppu.writeRegister(.window_0_horizontal, 0x0A14, 0xFFFF);
+    ppu.writeRegister(.window_0_vertical, 0x0508, 0xFFFF);
+    ppu.writeRegister(.layers_inside_windows, 0x001F, 0xFFFF);
+    ppu.writeRegister(.layers_outside_windows, 0x003F, 0xFFFF);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    var expected: [height][width]Colour = @splat(@splat(ColourEffects.darkened(vivid_colours[0], 8)));
+    for (expected[5..8]) |*line| line[10..20].* = @splat(vivid_colours[0]);
+    try expectEqual(expected, ppu.frame);
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/merge.cc".
+test "the effect registers act on pixel x if written before cycle 48 + 4x ends" {
+    var ppu = showingFourVividBackgrounds(0);
+
+    tickUntil(&ppu, 1, 48 + 4 * 100);
+    ppu.writeRegister(.colour_effects_control, brighten | first_targets[0], 0xFFFF);
+    tickUntil(&ppu, 1, 48 + 4 * 200);
+    ppu.writeRegister(.brightness_coefficient, 16, 0xFFFF);
+    tickUntil(&ppu, 2, 0);
+
+    const brightened = ColourEffects.brightened(vivid_colours[0], 8);
+    try expectEqual(.{ vivid_colours[0], brightened, brightened, Colour.white }, .{ ppu.frame[1][99], ppu.frame[1][100], ppu.frame[1][199], ppu.frame[1][200] });
+}
+
+// NanoBoyAdvance hw-docs, "ppu/composite".
+test "a pixel that mixes uses the palette again as cycle 48 + 4x ends, for the colour behind as it is then" {
+    var ppu = showingFourVividBackgrounds(mix | first_targets[0] | second_targets[1]);
+
+    tickUntil(&ppu, 1, 0);
+    for (0..1232) |cycle| {
+        _ = ppu.tick();
+        if (cycle == 46 + 4 * 10) ppu.writePalette(u16, 2 * 2, 0x7FFF);
+        const uses = cycle >= 46 and cycle <= 1004 and cycle % 2 == 0;
+        try expectEqual(uses, ppu.usedPalette());
+    }
+
+    const before = ColourEffects.mixed(vivid_colours[0], vivid_colours[1], mix_weights);
+    const after = ColourEffects.mixed(vivid_colours[0], .white, mix_weights);
+    try expectEqual(.{ before, after }, .{ ppu.frame[1][9], ppu.frame[1][10] });
+}
+
+test "a colour behind a mixing pixel is not a use of the palette" {
+    var ppu = showingBackground2Unscaled(3 | objects_enable);
+    giveOneColourToEveryObjectTile(&ppu);
+    placeObject(&ppu, 0, .{ .attribute_0 = semi_transparent_object, .attribute_1 = 10, .attribute_2 = 512 });
+    ppu.writeVideoRam(u16, 2 * (width + 10), 0x7FFF);
+    ppu.writeRegister(.colour_effects_control, second_targets[2], 0xFFFF);
+    ppu.writeRegister(.colour_mix_weights, @backingInt(mix_weights), 0xFFFF);
+
+    tickUntil(&ppu, 1, 0);
+    for (0..1232) |cycle| {
+        _ = ppu.tick();
+        const draws_the_object = cycle >= 46 + 4 * 10 and cycle < 46 + 4 * 18 and (cycle - 46) % 4 == 0;
+        try expectEqual(draws_the_object, ppu.usedPalette());
+    }
+
+    try expectEqual(ColourEffects.mixed(object_colour, .white, mix_weights), ppu.frame[1][10]);
 }
