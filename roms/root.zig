@@ -5,11 +5,9 @@ const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const game_entry = 0x0800_0000;
 const cycle_deadline = 110_000_000;
 
-fn boot(rom: []const u8, save_chip: zba.Machine.SaveChip) !zba.Machine {
-    var machine: zba.Machine = undefined;
+fn boot(machine: *zba.Machine, rom: []const u8, save_chip: zba.Machine.SaveChip) !void {
     machine.powerOn(emibios, rom, save_chip);
-    try runTo(&machine, game_entry, cycle_deadline);
-    return machine;
+    try runTo(machine, game_entry, cycle_deadline);
 }
 
 fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
@@ -21,19 +19,22 @@ fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return counters(&machine, counters_address);
 }
@@ -55,7 +56,8 @@ test "jsmolka memory" {
 }
 
 test "jsmolka save sram" {
-    var machine = try boot(@embedFile("jsmolka/sram.gba"), .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("jsmolka/sram.gba"), .static_ram);
     try runTo(&machine, 0x0800_02F8, cycle_deadline);
     try std.testing.expectEqual(0, machine.cpu.registers.read(12));
 }
@@ -482,7 +484,8 @@ fn chooseMenuEntry(machine: *zba.Machine, entry: usize, key_poll_address: u32) !
 }
 
 fn statusIrqDmaCounters(entry: usize, finish_address: u32) ![2]u32 {
-    var machine = try boot(status_irq_dma, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, status_irq_dma, .none);
     try chooseMenuEntry(&machine, entry, status_irq_dma_key_poll_address);
     try runTo(&machine, finish_address, menu_cycle_deadline);
     return counters(&machine, status_irq_dma_counters_address);
@@ -511,7 +514,8 @@ const ram_access_timing_byte_of_cycle_0 = 139;
 
 // NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM delays its access by each of 1 to 1,231 cycles and saves a byte for each, 1 where it waited.
 fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
-    var machine = try boot(ram_access_timing, .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, ram_access_timing, .static_ram);
     for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
     return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
@@ -681,7 +685,8 @@ fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_acc
         .four_bits => background,
         .eight_bits => 4 + background,
     };
-    var machine = try boot(ram_access_timing, .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, ram_access_timing, .static_ram);
     try chooseMenuEntry(&machine, 0, ram_access_timing_key_poll_address);
     try chooseMenuEntry(&machine, backgrounds_entry, ram_access_timing_key_poll_address);
     for (0..scroll) |_| try press(&machine, .{ .right = true }, ram_access_timing_key_poll_address);
@@ -798,7 +803,8 @@ test "nba ppu ram-access-timing, Mode 0, background 0 at 8 bits, scroll 5" {
 
 // A game starts part of the way down a frame, so its first frame run finishes a picture it did not begin.
 fn frameAfter(rom: []const u8, frame_runs: usize) !zba.Machine.Frame {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     for (0..frame_runs) |_| machine.runFrame();
     return machine.frame().*;
 }
@@ -891,7 +897,8 @@ test "destoer window_midframe, two frames running" {
         };
     }
 
-    var machine = try boot(@embedFile("destoer/window_midframe.gba"), .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("destoer/window_midframe.gba"), .none);
     for (0..frame_runs_the_rom_fills_video_ram_in) |_| machine.runFrame();
     for (0..2) |_| {
         machine.runFrame();

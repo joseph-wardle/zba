@@ -12,7 +12,7 @@ board: Board,
 pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
-pub const Frame = [Ppu.height][Ppu.width]Colour;
+pub const Frame = Ppu.Frame;
 pub const SaveChip = SaveMemory.Kind;
 
 // A machine is half a megabyte, and returning one takes over twice that in stack.
@@ -172,14 +172,16 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     try expectEqual(mov_r5_1_address + 4, machine.cpu.registers.read(14));
 }
 
+const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
+const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
+const reading_the_keys_into_r0_then_r4 = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
+const steps_to_the_first_key_read = 1 + 2;
+
 test "a key held between two steps is seen by the next read of the key input register" {
-    const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
-    const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
-    const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
-    const bios = biosRunning(&program);
+    const bios = biosRunning(&reading_the_keys_into_r0_then_r4);
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
-    for (0..program.len) |_| machine.step();
+    for (0..steps_to_the_first_key_read + 1) |_| machine.step();
 
     machine.holdKeys(.{ .a = true });
     machine.step();
@@ -188,13 +190,10 @@ test "a key held between two steps is seen by the next read of the key input reg
 }
 
 test "holding keys releases the keys held before" {
-    const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
-    const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
-    const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
-    const bios = biosRunning(&program);
+    const bios = biosRunning(&reading_the_keys_into_r0_then_r4);
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
-    for (0..program.len - 1) |_| machine.step();
+    for (0..steps_to_the_first_key_read) |_| machine.step();
 
     machine.holdKeys(.{ .a = true });
     machine.step();
@@ -221,6 +220,7 @@ test "a frame run returns at the first instruction boundary after vertical blank
 }
 
 test "a frame run begun in vertical blank returns in the next one" {
+    comptime std.debug.assert(cycles_per_frame % b_to_itself_cycles == 0);
     const bios = biosRunning(&.{b_to_itself});
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
