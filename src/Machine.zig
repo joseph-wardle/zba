@@ -12,16 +12,30 @@ board: Board,
 pub const bios_size = Board.bios_size;
 pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
+pub const Frame = Ppu.Frame;
 pub const SaveChip = SaveMemory.Kind;
 
-pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveChip) Machine {
-    var board: Board = .powerOn(bios, rom, save_chip);
-    const cpu: Cpu = .powerOn(&board);
-    return .{ .cpu = cpu, .board = board };
+// A machine is half a megabyte, and returning one takes over twice that in stack.
+pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveChip) void {
+    machine.board = .powerOn(bios, rom, save_chip);
+    machine.cpu = .powerOn(&machine.board);
 }
 
 pub fn step(machine: *Machine) void {
     if (machine.board.halted) machine.board.stepHalted() else machine.cpu.step(&machine.board);
+}
+
+pub fn runFrame(machine: *Machine) void {
+    const finished = machine.board.ppu.frames_finished;
+    while (machine.board.ppu.frames_finished == finished) machine.step();
+}
+
+pub fn frame(machine: *const Machine) *const Frame {
+    return &machine.board.ppu.frame;
+}
+
+pub fn holdKeys(machine: *Machine, keys: Keys) void {
+    machine.board.keypad.held = keys;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -75,7 +89,8 @@ fn stepUntilRunning(machine: *Machine) !void {
 
 test "power-on runs the CPU's power-on cycles on the machine's own board" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    const machine: Machine = .powerOn(&bios, &.{}, .none);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
 
     try expectEqual(4, machine.board.cycles);
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
@@ -83,14 +98,16 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
 
 test "power-on gives the board the save chip it is told the cartridge has" {
     const bios = biosRunning(&.{});
-    const machine: Machine = .powerOn(&bios, &.{}, .static_ram);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .static_ram);
 
     try expectEqual(.static_ram, std.meta.activeTag(machine.board.save_memory.chip));
 }
 
 test "the instruction writing the halt register runs last, and each halted step takes one cycle" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    var machine: Machine = .powerOn(&bios, &.{}, .none);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
 
     for (0..steps_to_halt) |_| machine.step();
     try expectEqual(true, machine.board.halted);
@@ -104,7 +121,8 @@ test "the instruction writing the halt register runs last, and each halted step 
 // alyosha-tas, "irq/halt_pc".
 test "a CPU woken by an interrupt runs one instruction, then takes the interrupt" {
     const bios = biosHaltingWithTimer0Running(mov_r0_1);
-    var machine: Machine = .powerOn(&bios, &.{}, .none);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
     for (0..steps_to_halt) |_| machine.step();
     try stepUntilRunning(&machine);
 
@@ -119,7 +137,8 @@ test "a CPU woken by an interrupt runs one instruction, then takes the interrupt
 // NanoBoyAdvance hw-test, "haltcnt".
 test "a CPU woken with the master enable clear carries on without an interrupt" {
     const bios = biosHaltingWithTimer0Running(mov_r0_0);
-    var machine: Machine = .powerOn(&bios, &.{}, .none);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
     for (0..steps_to_halt) |_| machine.step();
     try stepUntilRunning(&machine);
 
@@ -141,7 +160,8 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     };
     const mov_r5_1_address = program_address + 4 * (program.len - 1);
     const bios = biosRunning(&program);
-    var machine: Machine = .powerOn(&bios, &.{}, .none);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
     try expectEqual(.{ true, true }, .{ machine.board.halted, machine.board.interruptRequested() });
     try stepUntilRunning(&machine);
@@ -152,16 +172,75 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     try expectEqual(mov_r5_1_address + 4, machine.cpu.registers.read(14));
 }
 
-test "a key held between two steps is seen by the next read of the key input register" {
-    const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
-    const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
-    const program = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
-    const bios = biosRunning(&program);
-    var machine: Machine = .powerOn(&bios, &.{}, .none);
-    for (0..program.len) |_| machine.step();
+const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
+const ldrh_r4_at_r1_plus_0x30: u32 = 0xE1D1_43B0;
+const reading_the_keys_into_r0_then_r4 = [_]u32{ mov_r1_0x04000000, add_r1_r1_0x100, ldrh_r0_at_r1_plus_0x30, ldrh_r4_at_r1_plus_0x30 };
+const steps_to_the_first_key_read = 1 + 2;
 
-    machine.board.keypad.held = .{ .a = true };
+test "a key held between two steps is seen by the next read of the key input register" {
+    const bios = biosRunning(&reading_the_keys_into_r0_then_r4);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..steps_to_the_first_key_read + 1) |_| machine.step();
+
+    machine.holdKeys(.{ .a = true });
     machine.step();
 
     try expectEqual(.{ 0x03FF, 0x03FE }, .{ machine.cpu.registers.read(0), machine.cpu.registers.read(4) });
+}
+
+test "holding keys releases the keys held before" {
+    const bios = biosRunning(&reading_the_keys_into_r0_then_r4);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..steps_to_the_first_key_read) |_| machine.step();
+
+    machine.holdKeys(.{ .a = true });
+    machine.step();
+    machine.holdKeys(.{ .b = true });
+    machine.step();
+
+    try expectEqual(.{ 0x03FE, 0x03FD }, .{ machine.cpu.registers.read(0), machine.cpu.registers.read(4) });
+}
+
+const b_to_itself: u32 = 0xEAFF_FFFE;
+const b_to_itself_cycles = 3;
+const vertical_blank_begins = 160 * 1232;
+const cycles_per_frame = 228 * 1232;
+
+test "a frame run returns at the first instruction boundary after vertical blank begins" {
+    const bios = biosRunning(&.{b_to_itself});
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    const cycles = machine.board.cycles;
+    try expectEqual(true, cycles >= vertical_blank_begins and cycles < vertical_blank_begins + b_to_itself_cycles);
+}
+
+test "a frame run begun in vertical blank returns in the next one" {
+    comptime std.debug.assert(cycles_per_frame % b_to_itself_cycles == 0);
+    const bios = biosRunning(&.{b_to_itself});
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
+    const first_return = machine.board.cycles;
+
+    machine.runFrame();
+
+    try expectEqual(first_return + cycles_per_frame, machine.board.cycles);
+}
+
+test "a frame run leaves the whole picture drawn" {
+    const mov_r1_0x05000000: u32 = 0xE3A0_1405;
+    const mov_r0_0x1F: u32 = 0xE3A0_001F;
+    const strh_r0_at_r1: u32 = 0xE1C1_00B0;
+    const bios = biosRunning(&.{ mov_r1_0x05000000, mov_r0_0x1F, strh_r0_at_r1, b_to_itself });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    try expectEqual(@as(Frame, @splat(@splat(.fromHalfword(0x001F)))), machine.frame().*);
 }

@@ -5,10 +5,9 @@ const emibios: *const [zba.Machine.bios_size]u8 = @embedFile("emibios.bin");
 const game_entry = 0x0800_0000;
 const cycle_deadline = 110_000_000;
 
-fn boot(rom: []const u8, save_chip: zba.Machine.SaveChip) !zba.Machine {
-    var machine = zba.Machine.powerOn(emibios, rom, save_chip);
-    try runTo(&machine, game_entry, cycle_deadline);
-    return machine;
+fn boot(machine: *zba.Machine, rom: []const u8, save_chip: zba.Machine.SaveChip) !void {
+    machine.powerOn(emibios, rom, save_chip);
+    try runTo(machine, game_entry, cycle_deadline);
 }
 
 fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
@@ -20,19 +19,22 @@ fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
 }
 
 fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u4) !u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return machine.cpu.registers.read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
-    var machine = try boot(rom, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
     return counters(&machine, counters_address);
 }
@@ -54,7 +56,8 @@ test "jsmolka memory" {
 }
 
 test "jsmolka save sram" {
-    var machine = try boot(@embedFile("jsmolka/sram.gba"), .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("jsmolka/sram.gba"), .static_ram);
     try runTo(&machine, 0x0800_02F8, cycle_deadline);
     try std.testing.expectEqual(0, machine.cpu.registers.read(12));
 }
@@ -464,9 +467,9 @@ const menu_cycle_deadline = 1_200_000_000;
 
 // NanoBoyAdvance hw-test, "lib/source/ui.c": the menu acts on a key's release, which takes two polls to see.
 fn press(machine: *zba.Machine, keys: zba.Machine.Keys, key_poll_address: u32) !void {
-    machine.board.keypad.held = keys;
+    machine.holdKeys(keys);
     try runPast(machine, key_poll_address);
-    machine.board.keypad.held = .{};
+    machine.holdKeys(.{});
     try runPast(machine, key_poll_address);
 }
 
@@ -481,7 +484,8 @@ fn chooseMenuEntry(machine: *zba.Machine, entry: usize, key_poll_address: u32) !
 }
 
 fn statusIrqDmaCounters(entry: usize, finish_address: u32) ![2]u32 {
-    var machine = try boot(status_irq_dma, .none);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, status_irq_dma, .none);
     try chooseMenuEntry(&machine, entry, status_irq_dma_key_poll_address);
     try runTo(&machine, finish_address, menu_cycle_deadline);
     return counters(&machine, status_irq_dma_counters_address);
@@ -510,7 +514,8 @@ const ram_access_timing_byte_of_cycle_0 = 139;
 
 // NanoBoyAdvance hw-test, "ppu/ram-access-timing": the ROM delays its access by each of 1 to 1,231 cycles and saves a byte for each, 1 where it waited.
 fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
-    var machine = try boot(ram_access_timing, .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, ram_access_timing, .static_ram);
     for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
     return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
@@ -680,7 +685,8 @@ fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_acc
         .four_bits => background,
         .eight_bits => 4 + background,
     };
-    var machine = try boot(ram_access_timing, .static_ram);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, ram_access_timing, .static_ram);
     try chooseMenuEntry(&machine, 0, ram_access_timing_key_poll_address);
     try chooseMenuEntry(&machine, backgrounds_entry, ram_access_timing_key_poll_address);
     for (0..scroll) |_| try press(&machine, .{ .right = true }, ram_access_timing_key_poll_address);
@@ -795,51 +801,40 @@ test "nba ppu ram-access-timing, Mode 0, background 0 at 8 bits, scroll 5" {
     try expectTextFetchWaits(0, .eight_bits, 5);
 }
 
-fn runToLine(machine: *zba.Machine, line: u8) !void {
-    while (machine.board.cycles < cycle_deadline) {
-        if (machine.board.ppu.line == line) return;
-        machine.step();
-    }
-    return error.DidNotFinish;
-}
-
-fn runToVerticalBlank(machine: *zba.Machine) !void {
-    try runToLine(machine, 0);
-    try runToLine(machine, 160);
-}
-
-fn frameAtVerticalBlank(rom: []const u8, number: usize) ![160][240]zba.Machine.Colour {
-    var machine = try boot(rom, .none);
-    for (0..number) |_| try runToVerticalBlank(&machine);
-    return machine.board.ppu.frame;
+// A game starts part of the way down a frame, so its first frame run finishes a picture it did not begin.
+fn frameAfter(rom: []const u8, frame_runs: usize) !zba.Machine.Frame {
+    var machine: zba.Machine = undefined;
+    try boot(&machine, rom, .none);
+    for (0..frame_runs) |_| machine.runFrame();
+    return machine.frame().*;
 }
 
 // The ROM's expected.png has the line at column 129, not 130; the picture's origin is unknown and a hardware run would settle it.
 test "nba ppu bgx" {
     const green: zba.Machine.Colour = .fromHalfword(0x0668);
-    var expected: [160][240]zba.Machine.Colour = @splat(@splat(green));
+    var expected: zba.Machine.Frame = @splat(@splat(green));
     expected[0][0] = .white;
     for (1..160) |line| expected[line][130] = .white;
 
-    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("nba/bgx.gba"), 9));
+    try std.testing.expectEqual(expected, try frameAfter(@embedFile("nba/bgx.gba"), 10));
 }
 
 test "jsmolka ppu stripes" {
-    var expected: [160][240]zba.Machine.Colour = undefined;
+    var expected: zba.Machine.Frame = undefined;
     for (&expected) |*row| {
         for (row, 0..) |*colour, x| colour.* = .fromHalfword(if (x / 8 % 2 == 0) 0x560B else 0x6290);
     }
 
-    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/stripes.gba"), 1));
+    try std.testing.expectEqual(expected, try frameAfter(@embedFile("jsmolka/stripes.gba"), 2));
 }
 
 test "jsmolka ppu shades" {
-    var expected: [160][240]zba.Machine.Colour = undefined;
+    var expected: zba.Machine.Frame = undefined;
     for (&expected) |*row| {
         for (row, 0..) |*colour, x| colour.* = .fromHalfword(@intCast((x / 16) << 11));
     }
 
-    try std.testing.expectEqual(expected, try frameAtVerticalBlank(@embedFile("jsmolka/shades.gba"), 1));
+    try std.testing.expectEqual(expected, try frameAfter(@embedFile("jsmolka/shades.gba"), 2));
 }
 
 // The ROM's expected.png is scaled by 2.5, so each of the first 64 lines is checked by what it is made of, past the 8 columns that show objects, lines 32 to 39 and 48 to 55 being inside a window with no layers; the objects are checked pixel by pixel in the first 16 columns: the 127 entries the ROM never writes, 8 by 8 at the origin, and its one object, 16 by 16 at line 64, turned on in the horizontal blank of line 71.
@@ -847,7 +842,7 @@ test "nba ppu dispcnt-latch" {
     const Colour = zba.Machine.Colour;
     const Content = enum { backdrop, white, text };
     const backdrop: Colour = .fromHalfword(0x51A7);
-    const frame = try frameAtVerticalBlank(@embedFile("nba/dispcnt-latch.gba"), 10);
+    const frame = try frameAfter(@embedFile("nba/dispcnt-latch.gba"), 11);
 
     var expected: [64]Content = undefined;
     var drawn: [64]Content = undefined;
@@ -892,9 +887,9 @@ test "nba ppu dispcnt-latch" {
 
 // The picture is built from the ROM's "window.s"; its expected.png agrees on the lines and is a few levels off in colour. A core that misses a vertical count match shows the picture on every other frame.
 test "destoer window_midframe, two frames running" {
-    const frames_the_rom_fills_video_ram_in = 13;
+    const frame_runs_the_rom_fills_video_ram_in = 14;
     const backdrop: zba.Machine.Colour = .black;
-    var expected: [160][240]zba.Machine.Colour = undefined;
+    var expected: zba.Machine.Frame = undefined;
     for (&expected, 0..) |*row, y| {
         for (row, 0..) |*colour, x| colour.* = switch (y) {
             0...4, 10...40, 101...140 => backdrop,
@@ -902,10 +897,11 @@ test "destoer window_midframe, two frames running" {
         };
     }
 
-    var machine = try boot(@embedFile("destoer/window_midframe.gba"), .none);
-    for (0..frames_the_rom_fills_video_ram_in) |_| try runToVerticalBlank(&machine);
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("destoer/window_midframe.gba"), .none);
+    for (0..frame_runs_the_rom_fills_video_ram_in) |_| machine.runFrame();
     for (0..2) |_| {
-        try runToVerticalBlank(&machine);
-        try std.testing.expectEqual(expected, machine.board.ppu.frame);
+        machine.runFrame();
+        try std.testing.expectEqual(expected, machine.frame().*);
     }
 }

@@ -22,7 +22,8 @@ windows: Windows,
 colour_effects: ColourEffects,
 pending: ?Pending,
 used: Used,
-frame: [height][width]Colour,
+frame: Frame,
+frames_finished: u64,
 palette: [0x400]u8,
 video_ram: [0x1_8000]u8,
 object_attributes: [0x400]u8,
@@ -185,6 +186,7 @@ pub const Events = struct {
 // GBATEK, "LCD Dimensions and Timings".
 pub const width = 240;
 pub const height = 160;
+pub const Frame = [height][width]Colour;
 const cycles_per_line = 1232;
 const lines_per_frame = 228;
 const object_palette_start = 0x100;
@@ -207,6 +209,7 @@ pub fn powerOn() Ppu {
         .pending = null,
         .used = .{},
         .frame = @splat(@splat(.black)),
+        .frames_finished = 0,
         .palette = @splat(0),
         .video_ram = @splat(0),
         .object_attributes = @splat(0),
@@ -254,6 +257,7 @@ pub fn tick(ppu: *Ppu) Events {
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             ppu.windows.lineBegins(ppu.line);
+            if (ppu.line == height) ppu.frames_finished += 1;
             if (ppu.line < height) {
                 for (&ppu.affine_fetches) |*fetch| fetch.lineBegins(ppu.line == 0);
                 for (&ppu.text_fetches) |*fetch| fetch.lineBegins();
@@ -682,6 +686,19 @@ test "the vertical blank flag is set from the start of line 160 and clear from l
     try expectEqual(.{ 0, 0 }, .{ ppu.readRegister(.vertical_count).?, ppu.readRegister(.display_status).? & vertical_blank_flag });
 }
 
+test "a frame is finished each time line 160 begins" {
+    var ppu = atStartOfLine(159);
+
+    tickTimes(&ppu, 1231);
+    try expectEqual(0, ppu.frames_finished);
+    tickTimes(&ppu, 1);
+    try expectEqual(1, ppu.frames_finished);
+    tickTimes(&ppu, 228 * 1232 - 1);
+    try expectEqual(1, ppu.frames_finished);
+    tickTimes(&ppu, 1);
+    try expectEqual(2, ppu.frames_finished);
+}
+
 // NanoBoyAdvance hw-test, "ppu/status-irq-dma".
 test "the vertical count match flag changes one cycle after the vertical count" {
     var ppu: Ppu = .powerOn();
@@ -1048,7 +1065,7 @@ fn usedWhileTicking(ppu: *Ppu, count: usize) MemoriesUsed {
 test "power-on leaves the frame black and neither memory used" {
     const ppu: Ppu = .powerOn();
 
-    try expectEqual(@as([height][width]Colour, @splat(@splat(.black))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(.black))), ppu.frame);
     try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
 }
 
@@ -1081,7 +1098,7 @@ test "a colour is the low 15 bits of its halfword, red lowest" {
 test "mode 3 draws background 2's bitmap of colours over the whole frame and never uses the palette" {
     var ppu = showingBackground2Unscaled(3);
     ppu.writePalette(u16, 0, 0x7FFF);
-    var expected: [height][width]Colour = @splat(@splat(.black));
+    var expected: Frame = @splat(@splat(.black));
     for ([_]struct { usize, usize, u16 }{ .{ 0, 0, 0x0001 }, .{ 0, 239, 0x0002 }, .{ 77, 123, 0x0003 }, .{ 159, 0, 0x0004 }, .{ 159, 239, 0x0005 } }) |pixel| {
         const line, const x, const halfword = pixel;
         ppu.writeVideoRam(u16, @intCast(2 * (width * line + x)), halfword);
@@ -1101,7 +1118,7 @@ test "mode 4 draws the palette entry of each index in the frame selected, and en
     ppu.writePalette(u16, 2 * 7, 0x03E0);
     ppu.writePalette(u16, 2 * 255, 0x7C00);
     ppu.writeVideoRam(u8, 240 * 77 + 123, 0xFF);
-    var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+    var expected: Frame = @splat(@splat(.fromHalfword(0x001F)));
     for ([_]struct { usize, usize, u8, u16 }{ .{ 0, 0, 7, 0x03E0 }, .{ 77, 122, 255, 0x7C00 }, .{ 159, 238, 7, 0x03E0 } }) |pixel| {
         const line, const x, const index, const halfword = pixel;
         ppu.writeVideoRam(u16, @intCast(0xA000 + width * line + x), index);
@@ -1118,7 +1135,7 @@ test "mode 5 draws a 160 by 128 bitmap of colours in the frame selected, with pa
     var ppu = showingBackground2Unscaled(5 | second_bitmap_frame);
     ppu.writePalette(u16, 0, 0x001F);
     ppu.writeVideoRam(u16, 0, 0x7FFF);
-    var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+    var expected: Frame = @splat(@splat(.fromHalfword(0x001F)));
     for (0..128) |line| expected[line][0..160].* = @splat(.black);
     for ([_]struct { usize, usize, u16 }{ .{ 0, 0, 0x0001 }, .{ 0, 159, 0x0002 }, .{ 127, 0, 0x0003 }, .{ 127, 159, 0x0004 } }) |pixel| {
         const line, const x, const halfword = pixel;
@@ -1139,7 +1156,7 @@ test "with every background off, or on in a mode that does not draw it, the fram
 
         const used = usedWhileTicking(&ppu, 228 * 1232);
 
-        try expectEqual(@as([height][width]Colour, @splat(@splat(.fromHalfword(0x001F)))), ppu.frame);
+        try expectEqual(@as(Frame, @splat(@splat(.fromHalfword(0x001F)))), ppu.frame);
         try expectEqual(MemoriesUsed{ .palette = 160 * 240, .video_ram = 0 }, used);
     }
 }
@@ -1151,7 +1168,7 @@ test "forced blank draws white and uses neither memory" {
 
         const used = usedWhileTicking(&ppu, 228 * 1232);
 
-        try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+        try expectEqual(@as(Frame, @splat(@splat(.white))), ppu.frame);
         try expectEqual(MemoriesUsed{}, used);
     }
 }
@@ -1359,7 +1376,7 @@ test "mode 1 draws background 2's tiles and mode 2 backgrounds 2 and 3's where t
         ppu.writePalette(u16, 2 * 1, 0x7FFF);
         ppu.video_ram[map_block_1_start + 16 * 3 + 5] = 1;
         ppu.video_ram[64 + 8 * 2 + 6] = 1;
-        var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+        var expected: Frame = @splat(@splat(.fromHalfword(0x001F)));
         expected[3 * 8 + 2][5 * 8 + 6] = .white;
 
         tickUntil(&ppu, 160, 0);
@@ -1547,7 +1564,7 @@ test "modes 0 and 1 draw a text background's tiles where its map and its scroll 
         ppu.writePalette(u16, 2 * 1, 0x7FFF);
         ppu.writeVideoRam(u16, map_block_1_start + 2 * (32 * 3 + 5), 1);
         ppu.writeVideoRam(u16, tile_size + 4 * 2 + 2, 0x0100);
-        var expected: [height][width]Colour = @splat(@splat(.fromHalfword(0x001F)));
+        var expected: Frame = @splat(@splat(.fromHalfword(0x001F)));
         expected[3 * 8 + 2][5 * 8 + 6] = .white;
 
         tickTimes(&ppu, 228 * 1232);
@@ -1678,7 +1695,7 @@ test "the background in front has the lowest priority value, then the lowest num
         tickTimes(&ppu, 228 * 1232);
 
         const colour: Colour = if (in_front) |background| colourOfPlainBackground(background) else .white;
-        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+        try expectEqual(@as(Frame, @splat(@splat(colour))), ppu.frame);
     }
 }
 
@@ -1689,12 +1706,12 @@ test "a transparent pixel shows the background behind it, and palette entry 0 be
     ppu.writeRegister(.background_0_control, empty_map_block, 0xFFFF);
     ppu.writeRegister(.background_1_control, empty_map_block, 0xFFFF);
     tickTimes(&ppu, 228 * 1232);
-    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(2)))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(colourOfPlainBackground(2)))), ppu.frame);
 
     ppu.writeRegister(.background_2_control, empty_map_block, 0xFFFF);
     ppu.writeRegister(.background_3_control, empty_map_block, 0xFFFF);
     tickTimes(&ppu, 228 * 1232);
-    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(.white))), ppu.frame);
 }
 
 test "a priority written within a line orders the backgrounds from the next pixel drawn" {
@@ -1711,7 +1728,7 @@ const WriteAndFirstLine = struct { u8, u11, usize };
 const delayed_writes = [_]WriteAndFirstLine{ .{ 5, 0, 7 }, .{ 5, 39, 7 }, .{ 5, 40, 8 }, .{ 5, 1231, 8 }, .{ 200, 0, 0 }, .{ 227, 40, 2 } };
 
 fn expectFrameChangesAtLine(ppu: *const Ppu, first_line: usize, before: Colour, from: Colour) !void {
-    var expected: [height][width]Colour = @splat(@splat(before));
+    var expected: Frame = @splat(@splat(before));
     for (expected[first_line..]) |*line| line.* = @splat(from);
     try expectEqual(expected, ppu.frame);
 }
@@ -1853,7 +1870,7 @@ test "an object is shown on the lines and columns its attributes give, in a colo
 
     tickTimes(&ppu, 2 * 228 * 1232);
 
-    var expected: [height][width]Colour = @splat(@splat(.black));
+    var expected: Frame = @splat(@splat(.black));
     for (expected[0..8]) |*line| line[10..18].* = @splat(object_colour);
     for (expected[152..160]) |*line| line[232..240].* = @splat(object_colour);
     try expectEqual(expected, ppu.frame);
@@ -2085,7 +2102,7 @@ test "forced blank draws white over objects" {
 
     tickTimes(&ppu, 2 * 228 * 1232);
 
-    try expectEqual(@as([height][width]Colour, @splat(@splat(.white))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(.white))), ppu.frame);
 }
 
 const window_enables = [2]u16{ 0x2000, 0x4000 };
@@ -2131,7 +2148,7 @@ test "inside a window and outside it a background is shown only where the region
             tickTimes(&ppu, 2 * 228 * 1232);
 
             const colour_outside: Colour = if (outside) |background| colourOfPlainBackground(background) else .white;
-            var expected: [height][width]Colour = @splat(@splat(colour_outside));
+            var expected: Frame = @splat(@splat(colour_outside));
             for (expected[5..8]) |*line| line[10..20].* = @splat(if (inside) |background| colourOfPlainBackground(background) else .white);
             try expectEqual(expected, ppu.frame);
         }
@@ -2148,13 +2165,13 @@ test "inside the object window its layers show and outside it the outside layers
     ppu.writeRegister(.layers_outside_windows, 0x0204, 0xFFFF);
 
     tickTimes(&ppu, 2 * 228 * 1232);
-    var expected: [height][width]Colour = @splat(@splat(colourOfPlainBackground(2)));
+    var expected: Frame = @splat(@splat(colourOfPlainBackground(2)));
     for (expected[0..8]) |*line| line[0..8].* = @splat(colourOfPlainBackground(1));
     try expectEqual(expected, ppu.frame);
 
     ppu.writeRegister(.display_control, 0, objects_enable);
     tickTimes(&ppu, 228 * 1232);
-    try expectEqual(@as([height][width]Colour, @splat(@splat(colourOfPlainBackground(0)))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(colourOfPlainBackground(0)))), ppu.frame);
 }
 
 test "the object window begins on the line that objects turned on are first shown on" {
@@ -2307,7 +2324,7 @@ test "the layer in front mixes with the one next behind it, and with no other" {
 
         tickTimes(&ppu, 228 * 1232);
 
-        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+        try expectEqual(@as(Frame, @splat(@splat(colour))), ppu.frame);
     }
 }
 
@@ -2318,11 +2335,11 @@ test "a layer with nothing behind it mixes with the backdrop, and the backdrop i
     ppu.writeRegister(.display_control, background_enables[0], all_backgrounds);
 
     tickTimes(&ppu, 228 * 1232);
-    try expectEqual(@as([height][width]Colour, @splat(@splat(ColourEffects.mixed(vivid_colours[0], backdrop, mix_weights)))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(ColourEffects.mixed(vivid_colours[0], backdrop, mix_weights)))), ppu.frame);
 
     ppu.writeRegister(.display_control, 0, all_backgrounds);
     tickTimes(&ppu, 228 * 1232);
-    try expectEqual(@as([height][width]Colour, @splat(@splat(backdrop))), ppu.frame);
+    try expectEqual(@as(Frame, @splat(@splat(backdrop))), ppu.frame);
 }
 
 test "a first target in front is brightened or darkened, the backdrop too" {
@@ -2338,7 +2355,7 @@ test "a first target in front is brightened or darkened, the backdrop too" {
 
         tickTimes(&ppu, 228 * 1232);
 
-        try expectEqual(@as([height][width]Colour, @splat(@splat(colour))), ppu.frame);
+        try expectEqual(@as(Frame, @splat(@splat(colour))), ppu.frame);
     }
 }
 
@@ -2386,7 +2403,7 @@ test "the effects are applied only where the region's colour effects bit is set"
 
     tickTimes(&ppu, 2 * 228 * 1232);
 
-    var expected: [height][width]Colour = @splat(@splat(ColourEffects.darkened(vivid_colours[0], 8)));
+    var expected: Frame = @splat(@splat(ColourEffects.darkened(vivid_colours[0], 8)));
     for (expected[5..8]) |*line| line[10..20].* = @splat(vivid_colours[0]);
     try expectEqual(expected, ppu.frame);
 }
