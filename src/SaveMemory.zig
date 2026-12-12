@@ -18,26 +18,40 @@ pub fn powerOn(kind: Kind) SaveMemory {
     } };
 }
 
+pub fn bytes(save_memory: *SaveMemory) []u8 {
+    return switch (save_memory.chip) {
+        .none => &.{},
+        .static_ram => |*static_ram| static_ram,
+    };
+}
+
 pub fn read(save_memory: *const SaveMemory, address: u32) u8 {
     return switch (save_memory.chip) {
         .none => 0xFF,
-        .static_ram => |*bytes| bytes[address % bytes.len],
+        .static_ram => |*static_ram| static_ram[address % static_ram.len],
     };
 }
 
 pub fn write(save_memory: *SaveMemory, address: u32, value: u8) void {
     switch (save_memory.chip) {
         .none => {},
-        .static_ram => |*bytes| bytes[address % bytes.len] = value,
+        .static_ram => |*static_ram| static_ram[address % static_ram.len] = value,
     }
 }
 
 const expectEqual = std.testing.expectEqual;
 
 test "static RAM holds 0xFF in every byte at power-on" {
-    const save_memory: SaveMemory = .powerOn(.static_ram);
+    var save_memory: SaveMemory = .powerOn(.static_ram);
 
-    try expectEqual(@as([32 * 1024]u8, @splat(0xFF)), save_memory.chip.static_ram);
+    try expectEqual(true, std.mem.allEqual(u8, save_memory.bytes(), 0xFF));
+}
+
+test "static RAM lends its 32 KB, and a cartridge with no save chip lends nothing" {
+    var static_ram: SaveMemory = .powerOn(.static_ram);
+    var none: SaveMemory = .powerOn(.none);
+
+    try expectEqual(.{ 32 * 1024, 0 }, .{ static_ram.bytes().len, none.bytes().len });
 }
 
 test "a byte written to static RAM reads back, and its neighbours keep theirs" {
@@ -56,7 +70,7 @@ test "static RAM repeats every 32 KB, through both halves of the save region" {
     save_memory.write(0x0F00_8000, 0x22);
 
     try expectEqual(.{ 0x11, 0x11, 0x11 }, .{ save_memory.read(0x0E00_FFFF), save_memory.read(0x0E01_7FFF), save_memory.read(0x0F00_7FFF) });
-    try expectEqual(.{ 0x22, 0x11 }, .{ save_memory.chip.static_ram[0], save_memory.chip.static_ram[0x7FFF] });
+    try expectEqual(.{ 0x22, 0x11 }, .{ save_memory.bytes()[0], save_memory.bytes()[0x7FFF] });
 }
 
 // jsmolka gba-tests, "save/none".

@@ -34,6 +34,10 @@ pub fn frame(machine: *const Machine) *const Frame {
     return &machine.board.ppu.frame;
 }
 
+pub fn save(machine: *Machine) []u8 {
+    return machine.board.save_memory.bytes();
+}
+
 pub fn holdKeys(machine: *Machine, keys: Keys) void {
     machine.board.keypad.held = keys;
 }
@@ -96,12 +100,40 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
 }
 
-test "power-on gives the board the save chip it is told the cartridge has" {
+test "a machine lends the bytes of the save chip its cartridge has, and nothing without one" {
     const bios = biosRunning(&.{});
+    var with_static_ram: Machine = undefined;
+    with_static_ram.powerOn(&bios, &.{}, .static_ram);
+    var without_a_chip: Machine = undefined;
+    without_a_chip.powerOn(&bios, &.{}, .none);
+
+    try expectEqual(.{ 32 * 1024, 0 }, .{ with_static_ram.save().len, without_a_chip.save().len });
+}
+
+const mov_r1_0x0E000000: u32 = 0xE3A0_140E;
+
+test "a save handed in before the first step is what the program reads" {
+    const ldrb_r0_at_r1: u32 = 0xE5D1_0000;
+    const bios = biosRunning(&.{ mov_r1_0x0E000000, ldrb_r0_at_r1 });
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .static_ram);
 
-    try expectEqual(.static_ram, std.meta.activeTag(machine.board.save_memory.chip));
+    machine.save()[0] = 0x5A;
+    for (0..1 + 2) |_| machine.step();
+
+    try expectEqual(0x5A, machine.cpu.registers.read(0));
+}
+
+test "a byte the program saves is in the save taken back" {
+    const mov_r0_0x5A: u32 = 0xE3A0_005A;
+    const strb_r0_at_r1: u32 = 0xE5C1_0000;
+    const bios = biosRunning(&.{ mov_r1_0x0E000000, mov_r0_0x5A, strb_r0_at_r1 });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .static_ram);
+
+    for (0..1 + 3) |_| machine.step();
+
+    try expectEqual(.{ 0x5A, 0xFF }, .{ machine.save()[0], machine.save()[1] });
 }
 
 test "the instruction writing the halt register runs last, and each halted step takes one cycle" {

@@ -518,7 +518,7 @@ fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
     try boot(&machine, ram_access_timing, .static_ram);
     for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
-    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+    return machine.save()[0..ram_access_timing_cycles].*;
 }
 
 fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles]u8 {
@@ -692,7 +692,7 @@ fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_acc
     for (0..scroll) |_| try press(&machine, .{ .right = true }, ram_access_timing_key_poll_address);
     try press(&machine, .{ .a = true }, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
-    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+    return machine.save()[0..ram_access_timing_cycles].*;
 }
 
 // NanoBoyAdvance hw-docs, "ppu/background": a map entry every 32 cycles, then its tile's halfwords. NanoBoyAdvance's source, unconfirmed on hardware: an entry read in cycles 1003 to 1005 is dropped, and none is read later.

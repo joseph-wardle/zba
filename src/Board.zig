@@ -804,7 +804,7 @@ test "a wide write to save memory stores one byte, the one its address selects, 
     board.write(u32, 0x0E00_0042, .nonsequential, 0xAABB_CCDD);
     board.write(u32, 0x0F00_0064, .nonsequential, 0xAABB_CCDD);
 
-    const bytes = &board.save_memory.chip.static_ram;
+    const bytes = board.save_memory.bytes();
     try expectEqual(.{ 0xFF, 0xAA, 0xFF }, .{ bytes[0x20], bytes[0x21], bytes[0x22] });
     try expectEqual(.{ 0xFF, 0xBB, 0xFF }, .{ bytes[0x41], bytes[0x42], bytes[0x43] });
     try expectEqual(.{ 0xFF, 0xDD, 0xFF }, .{ bytes[0x63], bytes[0x64], bytes[0x65] });
@@ -1493,7 +1493,7 @@ test "a transfer reads save memory as a byte on every lane of its unit and store
     board.store(u16, 0x0300_0200, 0xAABB);
     startTransfer(&board, 3, 0x0300_0200, 0x0E00_0040, 1, 0);
     for (0..100) |_| board.internal();
-    try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.chip.static_ram[0x40], board.save_memory.chip.static_ram[0x41] });
+    try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.bytes()[0x40], board.save_memory.bytes()[0x41] });
 }
 
 test "each DMA channel takes its addresses, count and control whole when written bytewise" {
