@@ -62,6 +62,14 @@ test "jsmolka save sram" {
     try std.testing.expectEqual(0, machine.cpu.registers.read(12));
 }
 
+// TASVideos forum post 533899: on an SST 39VF512 this ROM fails its test 2, which reads a byte back before the chip has programmed it.
+test "jsmolka save flash64" {
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("jsmolka/flash64.gba"), .{ .flash = .sst_39vf512 });
+    try runTo(&machine, 0x0800_0AC8, cycle_deadline);
+    try std.testing.expectEqual(2, machine.cpu.registers.read(12));
+}
+
 test "jsmolka save none" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("jsmolka/none.gba"), 0x0800_0130, 12));
 }
