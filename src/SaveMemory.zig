@@ -25,7 +25,7 @@ pub fn bytes(save_memory: *SaveMemory) []u8 {
     return switch (save_memory.chip) {
         .none => &.{},
         .static_ram => |*static_ram| static_ram,
-        .flash => |*flash| &flash.bytes,
+        .flash => |*flash| flash.bytes(),
     };
 }
 
@@ -67,12 +67,13 @@ test "static RAM holds 0xFF in every byte at power-on" {
     try expectEqual(true, std.mem.allEqual(u8, save_memory.bytes(), 0xFF));
 }
 
-test "static RAM lends its 32 KB, the 64 KB flash chip its 64 KB, and a cartridge with no save chip nothing" {
+test "static RAM lends its 32 KB, a flash chip all of its bytes, and a cartridge with no save chip nothing" {
     var static_ram: SaveMemory = .powerOn(.static_ram);
-    var flash: SaveMemory = .powerOn(.{ .flash = .sst_39vf512 });
+    var small_flash: SaveMemory = .powerOn(.{ .flash = .sst_39vf512 });
+    var large_flash: SaveMemory = .powerOn(.{ .flash = .macronix_mx29l010 });
     var none: SaveMemory = .powerOn(.none);
 
-    try expectEqual(.{ 32 * 1024, 64 * 1024, 0 }, .{ static_ram.bytes().len, flash.bytes().len, none.bytes().len });
+    try expectEqual(.{ 32 * 1024, 64 * 1024, 128 * 1024, 0 }, .{ static_ram.bytes().len, small_flash.bytes().len, large_flash.bytes().len, none.bytes().len });
 }
 
 test "a byte written to static RAM reads back, and its neighbours keep theirs" {
