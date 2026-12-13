@@ -18,9 +18,7 @@ const Awaiting = enum { first_unlock, second_unlock, command, erase_first_unlock
 
 const Description = struct { manufacturer: u8, device: u8, bank_count: u2, byte_program_cycles: u32, sector_erase_cycles: u32, chip_erase_cycles: u32 };
 
-// The SST part: Silicon Storage Technology, S71150-14-000, "Product Identification" and the typical times under "Features".
-// The Macronix part has no public datasheet. Its identity is from Nintendo's flash library (pret/pokeemerald, "agb_flash_mx.c"); its times are
-// those CasualPokePlayer's gba-flash-speed-test measured on one, and its chip erase, which nobody has measured, is given its sector erase's.
+// SST S71150-14-000. The Macronix part has no datasheet: pret/pokeemerald, "agb_flash_mx.c", and gba-flash-speed-test.
 fn description(part: Part) Description {
     return switch (part) {
         .sst_39vf512 => .{
@@ -62,14 +60,12 @@ pub fn tick(flash: *Flash) void {
 const complement_of_bit_7_written = 0x80;
 const toggle = 0x40;
 
-// S71150-14-000, "Toggle Bit (DQ6)".
 pub fn read(flash: *Flash, address: u32) u8 {
     const value = flash.load(address);
     if (flash.cycles_until_ready != 0) flash.status_while_busy ^= toggle;
     return value;
 }
 
-// S71150-14-000, "Data# Polling (DQ7)" and "Product Identification".
 pub fn load(flash: *const Flash, address: u32) u8 {
     const offset: u16 = @truncate(address);
     if (flash.cycles_until_ready != 0) return flash.status_while_busy;
@@ -78,8 +74,6 @@ pub fn load(flash: *const Flash, address: u32) u8 {
     return flash.banks[flash.bank][offset];
 }
 
-// S71150-14-000, table 4, "Software Command Sequence": a command address is compared on its low 15 bits.
-// The bank command is from Nintendo's flash library (pret/pokeemerald, "agb_flash.c", SwitchFlashBank).
 pub fn write(flash: *Flash, address: u32, value: u8) void {
     if (flash.cycles_until_ready != 0) return;
     const offset: u16 = @truncate(address);
@@ -191,12 +185,12 @@ test "a programmed byte reads back once the program has finished, and its neighb
 }
 
 // jsmolka gba-tests, "save/flash64".
-test "the chip repeats every 64 KB, through both halves of the save region" {
+test "the chip repeats every 64 KB and no sooner, through both halves of the save region" {
     var flash: Flash = .powerOn(.sst_39vf512);
 
-    program(&flash, 0x0E00_0021, 0x5A);
+    program(&flash, 0x0E00_8021, 0x5A);
 
-    try expectEqual(.{ 0x5A, 0x5A }, .{ flash.load(0x0E01_0021), flash.load(0x0F00_0021) });
+    try expectEqual(.{ 0xFF, 0x5A, 0x5A }, .{ flash.load(0x0E00_0021), flash.load(0x0E01_8021), flash.load(0x0F00_8021) });
 }
 
 test "programming clears bits and sets none" {
@@ -210,6 +204,7 @@ test "programming clears bits and sets none" {
 
 test "a write that is not the next of its sequence starts no operation, and the sequence starts again" {
     const wrong_steps = [_][2]struct { u32, u8 }{
+        .{ .{ 0x0E00_5554, 0xAA }, .{ 0x0E00_2AAA, 0x55 } },
         .{ .{ 0x0E00_5555, 0xAB }, .{ 0x0E00_2AAA, 0x55 } },
         .{ .{ 0x0E00_5555, 0xAA }, .{ 0x0E00_2AAB, 0x55 } },
         .{ .{ 0x0E00_5555, 0xAA }, .{ 0x0E00_2AAA, 0x54 } },
@@ -269,17 +264,20 @@ test "a chip erase fills every byte with 0xFF" {
 }
 
 test "an erase needs both of its unlocks, and a chip erase the command address" {
-    var without_the_second_unlock = filledWith(.sst_39vf512, 0x00);
-    sendCommand(&without_the_second_unlock, 0x80);
-    without_the_second_unlock.write(0x0E00_0000, 0x30);
+    const wrong_ends = [_][3]struct { u32, u8 }{
+        .{ .{ 0x0E00_5555, 0xAB }, .{ 0x0E00_2AAA, 0x55 }, .{ 0x0E00_0000, 0x30 } },
+        .{ .{ 0x0E00_5555, 0xAA }, .{ 0x0E00_2AAA, 0x54 }, .{ 0x0E00_0000, 0x30 } },
+        .{ .{ 0x0E00_5555, 0xAA }, .{ 0x0E00_2AAA, 0x55 }, .{ 0x0E00_0000, 0x10 } },
+    };
+    for (wrong_ends) |writes| {
+        var flash = filledWith(.sst_39vf512, 0x00);
 
-    var chip_erase_at_another_address = filledWith(.sst_39vf512, 0x00);
-    sendCommand(&chip_erase_at_another_address, 0x80);
-    chip_erase_at_another_address.write(0x0E00_5555, 0xAA);
-    chip_erase_at_another_address.write(0x0E00_2AAA, 0x55);
-    chip_erase_at_another_address.write(0x0E00_0000, 0x10);
+        sendCommand(&flash, 0x80);
+        for (writes) |write_made| flash.write(write_made[0], write_made[1]);
+        waitUntilReady(&flash);
 
-    try expectEqual(.{ 0x00, 0x00 }, .{ without_the_second_unlock.load(0x0E00_0000), chip_erase_at_another_address.load(0x0E00_0000) });
+        try expectEqual(0x00, flash.load(0x0E00_0000));
+    }
 }
 
 test "the SST part programs a byte in 14 µs, erases a sector in 18 ms and the chip in 70 ms, and the Macronix part in 7 µs, 112 ms and 112 ms" {
@@ -332,6 +330,17 @@ test "during an erase bit 7 reads 0, bit 6 alternates and the rest read 0" {
 
     try expectEqual(.{ 0x00, 0x40, 0x00 }, .{ sector_erase.read(0x0E00_0000), sector_erase.read(0x0E00_0000), sector_erase.read(0x0E00_0000) });
     try expectEqual(.{ 0x00, 0x40, 0x00 }, .{ chip_erase.read(0x0E00_0000), chip_erase.read(0x0E00_0000), chip_erase.read(0x0E00_0000) });
+}
+
+test "an erase's status owes nothing to the operation before it" {
+    var flash: Flash = .powerOn(.sst_39vf512);
+    startProgram(&flash, 0x0E00_0000, 0x7F);
+    _ = flash.read(0x0E00_0000);
+    waitUntilReady(&flash);
+
+    startSectorErase(&flash, 0x0E00_0000);
+
+    try expectEqual(0x00, flash.read(0x0E00_0000));
 }
 
 test "the status reads at every address while the chip is busy" {

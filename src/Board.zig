@@ -801,7 +801,6 @@ test "a wide read of save memory repeats the byte at the address as given" {
     try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0020, .nonsequential));
 }
 
-// jsmolka gba-tests, "save/sram".
 fn startFlashProgram(board: *Board, address: u32, value: u8) void {
     board.write(u8, 0x0E00_5555, .nonsequential, 0xAA);
     board.write(u8, 0x0E00_2AAA, .nonsequential, 0x55);
@@ -829,6 +828,7 @@ test "a flash operation finishes as the board's cycles pass" {
     try expectEqual(0x7F, board.read(u8, 0x0E00_0000, .nonsequential));
 }
 
+// jsmolka gba-tests, "save/sram".
 test "a wide write to save memory stores one byte, the one its address selects, at the address as given" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
 
