@@ -226,8 +226,8 @@ fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, addr
 }
 
 fn completeRead(board: *Board, comptime Data: type, aligned: u32) Data {
+    if (Region.of(aligned) == .rom) return board.completeRomRead(Data, board.cartridge_bus.answeredFrom(Data));
     const data = switch (Region.of(aligned)) {
-        .rom => board.romData(Data, board.cartridge_bus.answeredFrom(Data)),
         .save_memory => @as(Data, @truncate(onEveryLane(u8, board.save_memory.read(aligned)))),
         else => board.load(Data, aligned),
     };
@@ -235,6 +235,22 @@ fn completeRead(board: *Board, comptime Data: type, aligned: u32) Data {
     if (Region.of(aligned) == .on_chip_ram) board.on_chip_ram_latch = withLanesRead(board.on_chip_ram_latch, Data, aligned, data);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
     return data;
+}
+
+fn completeRomRead(board: *Board, comptime Data: type, address: u32) Data {
+    const low = board.readRomHalfword(alignedFor(u16, address));
+    if (Data != u32) {
+        board.bus_latch = onEveryLane(u16, low);
+        return @truncate(low >> @intCast(8 * (address & 1)));
+    }
+    board.bus_latch = @as(u32, board.readRomHalfword(address + 2)) << 16 | low;
+    return board.bus_latch;
+}
+
+fn readRomHalfword(board: *Board, address: u32) u16 {
+    const halfword = board.romData(u16, address);
+    if (board.reachesSerialChip(address)) _ = board.save_memory.readBit();
+    return halfword;
 }
 
 fn completeWrite(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
@@ -278,16 +294,31 @@ fn romData(board: *const Board, comptime Data: type, address: u32) Data {
 }
 
 fn romByte(board: *const Board, offset: usize) u8 {
-    if (offset < board.rom.len) return board.rom[offset];
+    const serial_bit = if (board.reachesSerialChip(offset)) board.save_memory.loadBit() else null;
+    if (offset < board.rom.len and serial_bit == null) return board.rom[offset];
     const address_lines: u16 = @truncate(offset / 2);
-    return @truncate(address_lines >> @intCast(8 * (offset & 1)));
+    const halfword = if (serial_bit) |bit| address_lines & 0xFFFE | bit else address_lines;
+    return @truncate(halfword >> @intCast(8 * (offset & 1)));
+}
+
+// GBATEK, "GBA Cart Backup EEPROM".
+fn reachesSerialChip(board: *const Board, address: usize) bool {
+    const half = CartridgeBus.rom_range_size / 2;
+    const start: usize = if (board.rom.len > half) CartridgeBus.rom_range_size - 256 else half;
+    return address % CartridgeBus.rom_range_size >= start;
+}
+
+fn writeSerialChip(board: *Board, comptime Data: type, address: u32, value: Data) void {
+    if (!board.reachesSerialChip(address)) return;
+    board.save_memory.writeBit(@truncate(value));
+    if (Data == u32) board.save_memory.writeBit(@truncate(value >> 16));
 }
 
 // GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM, and Bus/DMA_OAM_Bus, for object attribute memory.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
         .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
-        .rom => if (Data == u32) data else onEveryLane(u16, board.romData(u16, alignedFor(u16, board.cartridge_bus.answeredFrom(Data)))),
+        .rom => unreachable,
         .on_chip_ram => board.on_chip_ram_latch,
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
         .object_attributes => board.load(u32, alignedFor(u32, aligned)),
@@ -330,7 +361,8 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
         .video_ram => board.ppu.writeVideoRam(Data, aligned, value),
         .object_attributes => board.ppu.writeObjectAttributes(Data, aligned, value),
         .save_memory => board.save_memory.write(aligned, @truncate(value)),
-        .bios, .rom, .unused => {},
+        .rom => board.writeSerialChip(Data, aligned, value),
+        .bios, .unused => {},
     }
 }
 
@@ -862,6 +894,124 @@ test "a cartridge with no save chip reads 0xFF at every width" {
     try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0000, .nonsequential));
     try expectEqual(0xFFFF, board.read(u16, 0x0E00_0002, .nonsequential));
     try expectEqual(0xFF, board.read(u8, 0x0F00_0001, .nonsequential));
+}
+
+fn sendToSerialChip(board: *Board, address: u32, comptime Bits: type, bits: Bits) void {
+    for (0..@bitSizeOf(Bits)) |sent| board.write(u16, address, .nonsequential, @truncate(bits >> @intCast(@bitSizeOf(Bits) - 1 - sent)));
+}
+
+const read_block_0 = 0b11_000000_0;
+
+// GBATEK, "GBA Cart Backup EEPROM".
+test "an EEPROM answers in the upper half of each ROM range, its bit in bit 0 over the halfword address" {
+    for ([_]u32{ 0x0900_0000, 0x0B00_0000, 0x0D00_0000 }) |range| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+        const idle = board.read(u16, range + 0x2468, .nonsequential);
+
+        sendToSerialChip(&board, range, u9, read_block_0);
+
+        try expectEqual(.{ 0x1235, 0x1234 }, .{ idle, board.read(u16, range + 0x2468, .nonsequential) });
+    }
+}
+
+test "the lower half of each ROM range does not reach an EEPROM" {
+    for ([_]u32{ 0x0800_0000, 0x0A00_0000, 0x0C00_0000 }) |range| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+        const idle = board.read(u16, range + 0x00FF_FFFC, .nonsequential);
+
+        sendToSerialChip(&board, range + 0x00FF_FFFC, u9, read_block_0);
+        const after_a_request_there = board.read(u16, 0x0D00_0000, .nonsequential);
+        sendToSerialChip(&board, 0x0D00_0000, u9, read_block_0);
+        _ = board.read(u16, range + 0x00FF_FFFC, .nonsequential);
+
+        try expectEqual(.{ 0xFFFE, 1, 0 }, .{ idle, after_a_request_there, board.read(u16, 0x0D00_0000, .nonsequential) });
+    }
+}
+
+test "a ROM image of exactly 16 MB leaves the upper half of each ROM range to an EEPROM" {
+    const rom_of_16_mb = struct {
+        var image: [CartridgeBus.rom_range_size / 2]u8 = @splat(0);
+    };
+    var board: Board = .powerOn(&zeroed_bios, &rom_of_16_mb.image, .{ .eeprom = .rohm_9853 });
+
+    try expectEqual(0x1235, board.read(u16, 0x0900_2468, .nonsequential));
+}
+
+test "a cartridge with no EEPROM reads the upper half of each ROM range as ROM" {
+    const rom_over_16_mb = struct {
+        var image: [CartridgeBus.rom_range_size / 2 + 2]u8 = @splat(0);
+    };
+    rom_over_16_mb.image[rom_over_16_mb.image.len - 2] = 0x5A;
+    var with_an_image: Board = .powerOn(&zeroed_bios, &rom_over_16_mb.image, .static_ram);
+    var without_one: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+
+    try expectEqual(.{ 0x005A, 0x1234 }, .{ with_an_image.read(u16, 0x0900_0000, .nonsequential), without_one.read(u16, 0x0900_2468, .nonsequential) });
+}
+
+test "under a ROM image over 16 MB an EEPROM answers only in the last 256 bytes of each ROM range, in the image's place" {
+    const rom_of_32_mb = struct {
+        var image: [CartridgeBus.rom_range_size]u8 = @splat(0);
+    };
+    @memset(rom_of_32_mb.image[rom_of_32_mb.image.len - 258 ..], 0x5A);
+    var board: Board = .powerOn(&zeroed_bios, &rom_of_32_mb.image, .{ .eeprom = .rohm_9853 });
+
+    try expectEqual(.{ 0x0000, 0x5A5A, 0xFF81 }, .{ board.read(u16, 0x0900_0000, .nonsequential), board.read(u16, 0x09FF_FEFE, .nonsequential), board.read(u16, 0x09FF_FF00, .nonsequential) });
+
+    sendToSerialChip(&board, 0x0900_0000, u9, read_block_0);
+    const still_idle = board.read(u16, 0x0DFF_FFFE, .nonsequential);
+    sendToSerialChip(&board, 0x0DFF_FF00, u9, read_block_0);
+
+    try expectEqual(.{ 0xFFFF, 0xFFFE }, .{ still_idle, board.read(u16, 0x0DFF_FFFE, .nonsequential) });
+}
+
+test "a 32-bit access moves two bits through an EEPROM, its low halfword's first" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+    const start_then_write: u32 = 0x0000_0001;
+    const one_then_zero: u32 = 0x0000_0001;
+
+    board.write(u32, 0x0D00_0000, .nonsequential, start_then_write);
+    for (0..3) |_| board.write(u32, 0x0D00_0000, .nonsequential, 0);
+    for (0..32) |_| board.write(u32, 0x0D00_0000, .nonsequential, one_then_zero);
+    board.write(u16, 0x0D00_0000, .nonsequential, 0);
+    try expectEqual(0xAA, board.save_memory.bytes()[0]);
+
+    for (0..108_368) |_| board.internal();
+    sendToSerialChip(&board, 0x0D00_0000, u9, read_block_0);
+    const before_the_block = .{ board.read(u32, 0x0D00_0000, .nonsequential), board.read(u32, 0x0D00_0000, .nonsequential) };
+
+    try expectEqual(.{ .{ 0x0001_0000, 0x0001_0001 }, 0x0000_0001 }, .{ before_the_block, board.read(u32, 0x0D00_0000, .nonsequential) });
+}
+
+test "a byte written to an EEPROM carries its bit 0, and a byte read is its own half of the halfword" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+
+    for ([_]u8{ 1, 1, 0, 0, 0, 0, 0, 0, 0 }) |bit| board.write(u8, 0x0D00_2469, .nonsequential, bit);
+
+    try expectEqual(.{ 0x34, 0x12, 0x35 }, .{ board.read(u8, 0x0D00_2468, .nonsequential), board.read(u8, 0x0D00_2469, .nonsequential), board.read(u8, 0x0D00_2468, .nonsequential) });
+}
+
+test "a read of an EEPROM leaves the halfwords it read on the bus, and a load leaves the chip's bits where they were" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+    sendToSerialChip(&board, 0x0D00_0000, u9, read_block_0);
+
+    const loaded = .{ board.load(u16, 0x0D00_2468), board.load(u32, 0x0D00_2468) };
+    _ = board.read(u16, 0x0D00_2468, .nonsequential);
+    const after_a_halfword = board.bus_latch;
+    _ = board.read(u32, 0x0D00_2468, .nonsequential);
+
+    try expectEqual(.{ .{ 0x1234, 0x1234_1234 }, 0x1234_1234, 0x1235_1235 }, .{ loaded, after_a_halfword, board.bus_latch });
+}
+
+test "an EEPROM write finishes as the board's cycles pass" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .eeprom = .rohm_9853 });
+    sendToSerialChip(&board, 0x0D00_0000, u73, 0b10_000000 << 65);
+    const started = board.cycles;
+
+    while (board.cycles < started + 108_368 - 1) board.internal();
+    const before = board.load(u16, 0x0D00_0000);
+    board.internal();
+
+    try expectEqual(.{ 0, 1 }, .{ before, board.load(u16, 0x0D00_0000) });
 }
 
 test "the CPU loads its own prefetched opcode from an unused address" {
@@ -1526,6 +1676,40 @@ test "a transfer reads save memory as a byte on every lane of its unit and store
     startTransfer(&board, 3, 0x0300_0200, 0x0E00_0040, 1, 0);
     for (0..100) |_| board.internal();
     try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.bytes()[0x40], board.save_memory.bytes()[0x41] });
+}
+
+fn runTransferOnChannel3(board: *Board, source: u32, destination: u32, count: u16) void {
+    startTransfer(board, 3, source, destination, count, 0);
+    while (board.dma.control(3) & dma_enabled != 0) board.internal();
+}
+
+fn transferToSerialChip(board: *Board, comptime Bits: type, bits: Bits) void {
+    for (0..@bitSizeOf(Bits)) |sent| board.store(u16, @intCast(0x0300_0100 + 2 * sent), @as(u1, @truncate(bits >> @intCast(@bitSizeOf(Bits) - 1 - sent))));
+    runTransferOnChannel3(board, 0x0300_0100, 0x0D00_0000, @bitSizeOf(Bits));
+}
+
+// zeldaret/tmc, "src/eeprom.c".
+test "transfers on channel 3 write a block to an EEPROM and read it back, a halfword for each bit" {
+    for ([_]SaveMemory.Kind{ .{ .eeprom = .rohm_9853 }, .{ .eeprom = .rohm_9854 } }) |kind| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, kind);
+        const block = 0x0123_4567_89AB_CDEF;
+
+        switch (kind.eeprom) {
+            .rohm_9853 => transferToSerialChip(&board, u73, 0b10 << 71 | 5 << 65 | block << 1),
+            .rohm_9854 => transferToSerialChip(&board, u81, 0b10 << 79 | 5 << 65 | block << 1),
+        }
+        for (0..108_368) |_| board.internal();
+        switch (kind.eeprom) {
+            .rohm_9853 => transferToSerialChip(&board, u9, 0b11 << 7 | 5 << 1),
+            .rohm_9854 => transferToSerialChip(&board, u17, 0b11 << 15 | 5 << 1),
+        }
+        runTransferOnChannel3(&board, 0x0D00_0000, 0x0300_0100, 68);
+
+        var received: u68 = 0;
+        for (0..68) |index| received = received << 1 | (board.load(u16, @intCast(0x0300_0100 + 2 * index)) & 1);
+        try expectEqual(0x7_0123_4567_89AB_CDEF, received);
+        try std.testing.expectEqualSlices(u8, &.{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF }, board.save_memory.bytes()[40..48]);
+    }
 }
 
 test "each DMA channel takes its addresses, count and control whole when written bytewise" {
