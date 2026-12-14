@@ -149,6 +149,7 @@ fn tick(board: *Board) void {
         .dma = dma_interrupts,
     });
     board.cartridge_bus.tick();
+    board.save_memory.tick();
     board.cycles += 1;
 }
 
@@ -225,7 +226,11 @@ fn beginAccess(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, addr
 }
 
 fn completeRead(board: *Board, comptime Data: type, aligned: u32) Data {
-    const data = if (Region.of(aligned) == .rom) board.romData(Data, board.cartridge_bus.answeredFrom(Data)) else board.load(Data, aligned);
+    const data = switch (Region.of(aligned)) {
+        .rom => board.romData(Data, board.cartridge_bus.answeredFrom(Data)),
+        .save_memory => @as(Data, @truncate(onEveryLane(u8, board.save_memory.read(aligned)))),
+        else => board.load(Data, aligned),
+    };
     if (Region.of(aligned) == .bios) board.bios_latch = board.biosOutput(aligned);
     if (Region.of(aligned) == .on_chip_ram) board.on_chip_ram_latch = withLanesRead(board.on_chip_ram_latch, Data, aligned, data);
     board.bus_latch = board.busAfterRead(Data, aligned, data);
@@ -254,7 +259,7 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
         .palette_ram => board.ppu.readPalette(Data, aligned),
         .video_ram => board.ppu.readVideoRam(Data, aligned),
         .object_attributes => board.ppu.readObjectAttributes(Data, aligned),
-        .save_memory => @truncate(onEveryLane(u8, board.save_memory.read(aligned))),
+        .save_memory => @truncate(onEveryLane(u8, board.save_memory.load(aligned))),
         .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
@@ -287,7 +292,7 @@ fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Da
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
         .object_attributes => board.load(u32, alignedFor(u32, aligned)),
         .bios => board.biosOutput(aligned),
-        .save_memory => onEveryLane(u8, board.save_memory.read(aligned)),
+        .save_memory => onEveryLane(u8, @truncate(data)),
         .unused => board.bus_latch,
     };
 }
@@ -796,6 +801,33 @@ test "a wide read of save memory repeats the byte at the address as given" {
     try expectEqual(0xFFFF_FFFF, board.read(u32, 0x0E00_0020, .nonsequential));
 }
 
+fn startFlashProgram(board: *Board, address: u32, value: u8) void {
+    board.write(u8, 0x0E00_5555, .nonsequential, 0xAA);
+    board.write(u8, 0x0E00_2AAA, .nonsequential, 0x55);
+    board.write(u8, 0x0E00_5555, .nonsequential, 0xA0);
+    board.write(u8, address, .nonsequential, value);
+}
+
+test "a read of a busy flash chip alternates its bit 6 once, and a load leaves it alone" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .flash = .sst_39vf512 });
+    startFlashProgram(&board, 0x0E00_0000, 0x7F);
+
+    const loaded = board.load(u8, 0x0E00_0000);
+    const read_bytes = .{ board.read(u8, 0x0E00_0000, .nonsequential), board.read(u8, 0x0E00_0000, .nonsequential), board.read(u8, 0x0E00_0000, .nonsequential) };
+
+    try expectEqual(.{ 0x80, .{ 0x80, 0xC0, 0x80 } }, .{ loaded, read_bytes });
+}
+
+test "a flash operation finishes as the board's cycles pass" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .{ .flash = .sst_39vf512 });
+    startFlashProgram(&board, 0x0E00_0000, 0x7F);
+    const started = board.cycles;
+
+    while (board.cycles < started + 234) _ = board.read(u8, 0x0300_0000, .nonsequential);
+
+    try expectEqual(0x7F, board.read(u8, 0x0E00_0000, .nonsequential));
+}
+
 // jsmolka gba-tests, "save/sram".
 test "a wide write to save memory stores one byte, the one its address selects, at the address as given" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
@@ -804,7 +836,7 @@ test "a wide write to save memory stores one byte, the one its address selects, 
     board.write(u32, 0x0E00_0042, .nonsequential, 0xAABB_CCDD);
     board.write(u32, 0x0F00_0064, .nonsequential, 0xAABB_CCDD);
 
-    const bytes = &board.save_memory.chip.static_ram;
+    const bytes = board.save_memory.bytes();
     try expectEqual(.{ 0xFF, 0xAA, 0xFF }, .{ bytes[0x20], bytes[0x21], bytes[0x22] });
     try expectEqual(.{ 0xFF, 0xBB, 0xFF }, .{ bytes[0x41], bytes[0x42], bytes[0x43] });
     try expectEqual(.{ 0xFF, 0xDD, 0xFF }, .{ bytes[0x63], bytes[0x64], bytes[0x65] });
@@ -1493,7 +1525,7 @@ test "a transfer reads save memory as a byte on every lane of its unit and store
     board.store(u16, 0x0300_0200, 0xAABB);
     startTransfer(&board, 3, 0x0300_0200, 0x0E00_0040, 1, 0);
     for (0..100) |_| board.internal();
-    try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.chip.static_ram[0x40], board.save_memory.chip.static_ram[0x41] });
+    try expectEqual(.{ 0xBB, 0xFF }, .{ board.save_memory.bytes()[0x40], board.save_memory.bytes()[0x41] });
 }
 
 test "each DMA channel takes its addresses, count and control whole when written bytewise" {

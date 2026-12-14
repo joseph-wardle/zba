@@ -62,6 +62,13 @@ test "jsmolka save sram" {
     try std.testing.expectEqual(0, machine.cpu.registers.read(12));
 }
 
+test "jsmolka save flash64" {
+    var machine: zba.Machine = undefined;
+    try boot(&machine, @embedFile("jsmolka/flash64.gba"), .{ .flash = .sst_39vf512 });
+    try runTo(&machine, 0x0800_0AC8, cycle_deadline);
+    try std.testing.expectEqual(2, machine.cpu.registers.read(12));
+}
+
 test "jsmolka save none" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("jsmolka/none.gba"), 0x0800_0130, 12));
 }
@@ -518,7 +525,7 @@ fn accessWaits(menu_path: []const usize) ![ram_access_timing_cycles]u8 {
     try boot(&machine, ram_access_timing, .static_ram);
     for (menu_path) |entry| try chooseMenuEntry(&machine, entry, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
-    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+    return machine.save()[0..ram_access_timing_cycles].*;
 }
 
 fn waitingEveryFourthCycle(first: usize, count: usize) [ram_access_timing_cycles]u8 {
@@ -692,7 +699,7 @@ fn textAccessWaits(background: usize, depth: TileDepth, scroll: usize) ![ram_acc
     for (0..scroll) |_| try press(&machine, .{ .right = true }, ram_access_timing_key_poll_address);
     try press(&machine, .{ .a = true }, ram_access_timing_key_poll_address);
     try runTo(&machine, ram_access_timing_key_poll_address, menu_cycle_deadline);
-    return machine.board.save_memory.chip.static_ram[0..ram_access_timing_cycles].*;
+    return machine.save()[0..ram_access_timing_cycles].*;
 }
 
 // NanoBoyAdvance hw-docs, "ppu/background": a map entry every 32 cycles, then its tile's halfwords. NanoBoyAdvance's source, unconfirmed on hardware: an entry read in cycles 1003 to 1005 is dropped, and none is read later.

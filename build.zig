@@ -40,6 +40,7 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("jsmolka/memory.gba", .{ .root_source_file = jsmolka.path(b, "memory/memory.gba") });
     roms.addAnonymousImport("jsmolka/sram.gba", .{ .root_source_file = jsmolka.path(b, "save/sram.gba") });
     roms.addAnonymousImport("jsmolka/none.gba", .{ .root_source_file = jsmolka.path(b, "save/none.gba") });
+    roms.addAnonymousImport("jsmolka/flash64.gba", .{ .root_source_file = jsmolka.path(b, "save/flash64.gba") });
     roms.addAnonymousImport("jsmolka/stripes.gba", .{ .root_source_file = jsmolka.path(b, "ppu/stripes.gba") });
     roms.addAnonymousImport("jsmolka/shades.gba", .{ .root_source_file = jsmolka.path(b, "ppu/shades.gba") });
 
