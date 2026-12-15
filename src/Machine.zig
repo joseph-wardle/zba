@@ -347,12 +347,14 @@ test "a copy of a machine is a capture, and a machine copied from it runs on ide
     defer std.testing.allocator.free(machines);
     const machine, const capture, const restored = .{ &machines[0], &machines[1], &machines[2] };
     machine.powerOn(&bios, &.{}, .none);
-    for (0..steps_to_halt / 2) |_| machine.step();
+    const steps_into_the_program = steps_to_halt / 2;
+    const steps_past_the_halt_and_the_interrupt = 2000;
+    for (0..steps_into_the_program) |_| machine.step();
 
     capture.* = machine.*;
-    for (0..2000) |_| machine.step();
+    for (0..steps_past_the_halt_and_the_interrupt) |_| machine.step();
     restored.* = capture.*;
-    for (0..2000) |_| restored.step();
+    for (0..steps_past_the_halt_and_the_interrupt) |_| restored.step();
 
     try expectEqual(.{ false, true }, .{ std.meta.eql(capture.*, machine.*), std.meta.eql(restored.*, machine.*) });
 }
