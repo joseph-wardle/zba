@@ -317,11 +317,11 @@ fn writeSerialChip(board: *Board, comptime Data: type, address: u32, value: Data
 // GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM, and Bus/DMA_OAM_Bus, for object attribute memory.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
-        .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, aligned)),
         .rom => unreachable,
         .on_chip_ram => board.on_chip_ram_latch,
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
-        .object_attributes => board.load(u32, alignedFor(u32, aligned)),
+        .object_attributes => board.load(u32, aligned),
         .bios => board.biosOutput(aligned),
         .save_memory => onEveryLane(u8, @truncate(data)),
         .unused => board.bus_latch,

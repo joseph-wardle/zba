@@ -143,7 +143,7 @@ test "the decoded address is that of the instruction the next step runs" {
     try expectEqual(.{ 0, program_address, program_address + 4 }, .{ at_power_on, after_the_branch, machine.decodedAddress() });
 }
 
-test "a load answers with what a read at the address would see, at each width" {
+test "a load answers at each width with the bytes from its address up" {
     const bios = biosRunning(&.{mov_r13_0x100});
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
