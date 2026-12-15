@@ -259,8 +259,8 @@ fn completeWrite(board: *Board, comptime Data: type, aligned: u32, value: Data) 
     if (Region.of(aligned) == .on_chip_ram) board.on_chip_ram_latch = board.bus_latch;
 }
 
-pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
-    std.debug.assert(aligned == alignedFor(Data, aligned));
+pub fn load(board: *const Board, comptime Data: type, address: u32) Data {
+    const aligned = alignedFor(Data, address);
     return switch (Region.of(aligned)) {
         .on_board_ram => std.mem.readInt(Data, board.on_board_ram[aligned % board.on_board_ram.len ..][0..@sizeOf(Data)], .little),
         .on_chip_ram => std.mem.readInt(Data, board.on_chip_ram[aligned % board.on_chip_ram.len ..][0..@sizeOf(Data)], .little),
@@ -275,7 +275,7 @@ pub fn load(board: *const Board, comptime Data: type, aligned: u32) Data {
         .palette_ram => board.ppu.readPalette(Data, aligned),
         .video_ram => board.ppu.readVideoRam(Data, aligned),
         .object_attributes => board.ppu.readObjectAttributes(Data, aligned),
-        .save_memory => @truncate(onEveryLane(u8, board.save_memory.load(aligned))),
+        .save_memory => @truncate(onEveryLane(u8, board.save_memory.load(address))),
         .unused => @truncate(board.bus_latch >> laneShift(aligned)),
     };
 }
@@ -317,11 +317,11 @@ fn writeSerialChip(board: *Board, comptime Data: type, address: u32, value: Data
 // GBATEK, "GBA Unpredictable Things", reading from unused memory; alyosha-tas gba-tests, Bus/DMA_IWRAM_Bus, for on-chip RAM, and Bus/DMA_OAM_Bus, for object attribute memory.
 fn busAfterRead(board: *const Board, comptime Data: type, aligned: u32, data: Data) u32 {
     return switch (Region.of(aligned)) {
-        .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, alignedFor(u16, aligned))),
+        .on_board_ram, .palette_ram, .video_ram => if (Data == u32) data else onEveryLane(u16, board.load(u16, aligned)),
         .rom => unreachable,
         .on_chip_ram => board.on_chip_ram_latch,
         .io => withLanesRead(board.bus_latch, Data, aligned, data),
-        .object_attributes => board.load(u32, alignedFor(u32, aligned)),
+        .object_attributes => board.load(u32, aligned),
         .bios => board.biosOutput(aligned),
         .save_memory => onEveryLane(u8, @truncate(data)),
         .unused => board.bus_latch,
@@ -883,6 +883,26 @@ test "a wide write to save memory leaves its whole value on the bus, and a read 
     board.write(u32, 0x0300_0000, .nonsequential, 0);
     _ = board.read(u8, 0x0E00_0001, .nonsequential);
     try expectEqual(0x2222_2222, openBus(&board));
+}
+
+test "a load at an unaligned address answers from the aligned one, as a read does" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u32, 0x0300_0000, .nonsequential, 0x4433_2211);
+
+    const loaded = .{ board.load(u16, 0x0300_0003), board.load(u32, 0x0300_0003) };
+
+    try expectEqual(.{ 0x4433, 0x4433_2211 }, loaded);
+    try expectEqual(loaded, .{ board.read(u16, 0x0300_0003, .nonsequential), board.read(u32, 0x0300_0003, .nonsequential) });
+}
+
+test "a wide load of save memory answers with the byte at the address as given on every lane, as a read does" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .static_ram);
+    @memcpy(board.save_memory.bytes()[0..4], &[_]u8{ 0x11, 0x22, 0x33, 0x44 });
+
+    const loaded = .{ board.load(u16, 0x0E00_0001), board.load(u32, 0x0E00_0003) };
+
+    try expectEqual(.{ 0x2222, 0x4444_4444 }, loaded);
+    try expectEqual(loaded, .{ board.read(u16, 0x0E00_0001, .nonsequential), board.read(u32, 0x0E00_0003, .nonsequential) });
 }
 
 // jsmolka gba-tests, "save/none".

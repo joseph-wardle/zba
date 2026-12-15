@@ -11,8 +11,8 @@ fn boot(machine: *zba.Machine, rom: []const u8, save_chip: zba.Machine.SaveChip)
 }
 
 fn runTo(machine: *zba.Machine, address: u32, deadline: u64) !void {
-    while (machine.board.cycles < deadline) {
-        if (machine.cpu.decodedAddress() == address) return;
+    while (machine.cycles() < deadline) {
+        if (machine.decodedAddress() == address) return;
         machine.step();
     }
     return error.DidNotFinish;
@@ -22,14 +22,14 @@ fn firstFailedTest(rom: []const u8, finish_address: u32, failed_test_register: u
     var machine: zba.Machine = undefined;
     try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
-    return machine.cpu.registers.read(failed_test_register);
+    return machine.registers().read(failed_test_register);
 }
 
 fn firstFailedTestAndHandlerReturn(rom: []const u8, finish_address: u32) ![2]u32 {
     var machine: zba.Machine = undefined;
     try boot(&machine, rom, .none);
     try runTo(&machine, finish_address, cycle_deadline);
-    return .{ machine.cpu.registers.read(12), machine.cpu.registers.read(5) };
+    return .{ machine.registers().read(12), machine.registers().read(5) };
 }
 
 fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32) ![2]u32 {
@@ -40,7 +40,7 @@ fn testsRunAndPassed(rom: []const u8, finish_address: u32, counters_address: u32
 }
 
 fn counters(machine: *const zba.Machine, counters_address: u32) [2]u32 {
-    return .{ machine.board.load(u32, counters_address), machine.board.load(u32, counters_address + 4) };
+    return .{ machine.load(u32, counters_address), machine.load(u32, counters_address + 4) };
 }
 
 test "jsmolka arm" {
@@ -59,14 +59,14 @@ test "jsmolka save sram" {
     var machine: zba.Machine = undefined;
     try boot(&machine, @embedFile("jsmolka/sram.gba"), .static_ram);
     try runTo(&machine, 0x0800_02F8, cycle_deadline);
-    try std.testing.expectEqual(0, machine.cpu.registers.read(12));
+    try std.testing.expectEqual(0, machine.registers().read(12));
 }
 
 test "jsmolka save flash64" {
     var machine: zba.Machine = undefined;
     try boot(&machine, @embedFile("jsmolka/flash64.gba"), .{ .flash = .sst_39vf512 });
     try runTo(&machine, 0x0800_0AC8, cycle_deadline);
-    try std.testing.expectEqual(2, machine.cpu.registers.read(12));
+    try std.testing.expectEqual(2, machine.registers().read(12));
 }
 
 test "jsmolka save none" {

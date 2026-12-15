@@ -1,6 +1,6 @@
 const std = @import("std");
 const Cpu = @This();
-const Registers = @import("Cpu/Registers.zig");
+pub const Registers = @import("Cpu/Registers.zig");
 const arm = @import("Cpu/arm.zig");
 const thumb = @import("Cpu/thumb.zig");
 

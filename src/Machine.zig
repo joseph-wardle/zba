@@ -42,6 +42,22 @@ pub fn holdKeys(machine: *Machine, keys: Keys) void {
     machine.board.keypad.held = keys;
 }
 
+pub fn registers(machine: *const Machine) *const Cpu.Registers {
+    return &machine.cpu.registers;
+}
+
+pub fn decodedAddress(machine: *const Machine) u32 {
+    return machine.cpu.decodedAddress();
+}
+
+pub fn load(machine: *const Machine, comptime Data: type, address: u32) Data {
+    return machine.board.load(Data, address);
+}
+
+pub fn cycles(machine: *const Machine) u64 {
+    return machine.board.cycles;
+}
+
 const expectEqual = std.testing.expectEqual;
 
 const program_address = 0x40;
@@ -98,6 +114,54 @@ test "power-on runs the CPU's power-on cycles on the machine's own board" {
 
     try expectEqual(4, machine.board.cycles);
     try expectEqual(b_0x40_from_0, machine.cpu.decoded);
+}
+
+const mov_r13_0x100: u32 = 0xE3A0_DC01;
+const msr_cpsr_c_irq_mode: u32 = 0xE321_F012;
+
+test "the registers lent are the CPU's, every mode's bank among them" {
+    const bios = biosRunning(&.{ mov_r13_0x100, msr_cpsr_c_irq_mode });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    for (0..1 + 2) |_| machine.step();
+
+    const registers_lent = machine.registers();
+    try expectEqual(.{ .irq, 0, 0x100 }, .{ registers_lent.cpsr.mode, registers_lent.read(13), registers_lent.readIn(.supervisor, 13) });
+}
+
+test "the decoded address is that of the instruction the next step runs" {
+    const bios = biosRunning(&.{ mov_r13_0x100, msr_cpsr_c_irq_mode });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    const at_power_on = machine.decodedAddress();
+
+    machine.step();
+    const after_the_branch = machine.decodedAddress();
+    machine.step();
+
+    try expectEqual(.{ 0, program_address, program_address + 4 }, .{ at_power_on, after_the_branch, machine.decodedAddress() });
+}
+
+test "a load answers at each width with the bytes from its address up" {
+    const bios = biosRunning(&.{mov_r13_0x100});
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    try expectEqual(.{ 0xE3A0_DC01, 0xE3A0, 0xA0 }, .{ machine.load(u32, program_address), machine.load(u16, program_address + 2), machine.load(u8, program_address + 2) });
+}
+
+test "the cycle count begins after the power-on cycles, and a halted step adds one" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    const at_power_on = machine.cycles();
+    for (0..steps_to_halt) |_| machine.step();
+    const halted_at = machine.cycles();
+
+    machine.step();
+
+    try expectEqual(.{ 4, 1 }, .{ at_power_on, machine.cycles() - halted_at });
 }
 
 test "a machine lends the bytes of the save chip its cartridge has, and nothing without one" {
@@ -247,8 +311,8 @@ test "a frame run returns at the first instruction boundary after vertical blank
 
     machine.runFrame();
 
-    const cycles = machine.board.cycles;
-    try expectEqual(true, cycles >= vertical_blank_begins and cycles < vertical_blank_begins + b_to_itself_cycles);
+    const returned_at = machine.cycles();
+    try expectEqual(true, returned_at >= vertical_blank_begins and returned_at < vertical_blank_begins + b_to_itself_cycles);
 }
 
 test "a frame run begun in vertical blank returns in the next one" {
