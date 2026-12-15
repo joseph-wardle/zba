@@ -340,3 +340,21 @@ test "a frame run leaves the whole picture drawn" {
 
     try expectEqual(@as(Frame, @splat(@splat(.fromHalfword(0x001F)))), machine.frame().*);
 }
+
+test "a copy of a machine is a capture, and a machine copied from it runs on identically" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    const machines = try std.testing.allocator.alloc(Machine, 3);
+    defer std.testing.allocator.free(machines);
+    const machine, const capture, const restored = .{ &machines[0], &machines[1], &machines[2] };
+    machine.powerOn(&bios, &.{}, .none);
+    const steps_into_the_program = steps_to_halt / 2;
+    const steps_past_the_halt_and_the_interrupt = 2000;
+    for (0..steps_into_the_program) |_| machine.step();
+
+    capture.* = machine.*;
+    for (0..steps_past_the_halt_and_the_interrupt) |_| machine.step();
+    restored.* = capture.*;
+    for (0..steps_past_the_halt_and_the_interrupt) |_| restored.step();
+
+    try expectEqual(.{ false, true }, .{ std.meta.eql(capture.*, machine.*), std.meta.eql(restored.*, machine.*) });
+}
