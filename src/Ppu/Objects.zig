@@ -3,6 +3,7 @@ const Ppu = @import("../Ppu.zig");
 const Objects = @This();
 
 lines: [2][Ppu.width]Pixel,
+held: Pixel,
 next_entry: u8,
 reading: Reading,
 drawing: ?Drawing,
@@ -12,8 +13,9 @@ pub const Pixel = struct {
     priority: u2,
     is_in_object_window: bool,
     is_semi_transparent: bool,
+    is_mosaic: bool,
 
-    const none: Pixel = .{ .palette_index = null, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false };
+    const none: Pixel = .{ .palette_index = null, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false, .is_mosaic = false };
 };
 
 pub const Mapping = enum(u1) { two_dimensional, one_dimensional };
@@ -51,6 +53,17 @@ const Attributes0And1 = packed struct(u32) {
         return heights[attributes.shape][attributes.size];
     }
 
+    // NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+    fn isMosaic(attributes: Attributes0And1) bool {
+        return attributes.mosaic and attributes.mode != .window;
+    }
+
+    // ares, "ares/gba/ppu/object.cpp".
+    fn row(attributes: Attributes0And1, line: u8, mosaic_first_line: u8) u8 {
+        const own = line -% attributes.y;
+        return if (attributes.isMosaic()) own -| (line - mosaic_first_line) else own;
+    }
+
     fn isAffine(attributes: Attributes0And1) bool {
         return attributes.kind == .affine or attributes.kind == .affine_double_size;
     }
@@ -86,6 +99,7 @@ const Drawing = struct {
     attributes: Attributes0And1,
     attribute_2: Attribute2,
     matrix: ?[4]i16,
+    row: u8,
     slots_done: u9,
 
     // NanoBoyAdvance hw-docs, "ppu/sprite": an affine object's first slot reads no tile.
@@ -100,7 +114,7 @@ const tile_numbering_start = 0x1_0000;
 const tile_numbering_size = 0x8000;
 
 pub fn powerOn() Objects {
-    return .{ .lines = @splat(@splat(.none)), .next_entry = 0, .reading = .attributes_0_and_1, .drawing = null };
+    return .{ .lines = @splat(@splat(.none)), .held = .none, .next_entry = 0, .reading = .attributes_0_and_1, .drawing = null };
 }
 
 pub fn lineBegins(objects: *Objects, line: u8) void {
@@ -110,12 +124,19 @@ pub fn lineBegins(objects: *Objects, line: u8) void {
     objects.drawing = null;
 }
 
-pub fn displayed(objects: *const Objects, line: u8, x: usize) Pixel {
+pub fn drawn(objects: *const Objects, line: u8, x: usize) Pixel {
     return objects.lines[line % 2][x];
 }
 
+// mGBA issue 2933; ares, "ares/gba/ppu/object.cpp".
+pub fn columnBegins(objects: *Objects, line: u8, x: usize, mosaic_block_begins: bool) void {
+    const here = objects.drawn(line, x);
+    const held = objects.held;
+    if (mosaic_block_begins or !here.is_mosaic or !held.is_mosaic or here.priority < held.priority) objects.held = here;
+}
+
 // NanoBoyAdvance hw-docs, "ppu/sprite".
-pub fn fetchSlot(objects: *Objects, line: u8, mapping: Mapping, object_tiles_start: usize, object_attributes: *const [0x400]u8, video_ram: *const [0x1_8000]u8) Fetched {
+pub fn fetchSlot(objects: *Objects, line: u8, mosaic_first_line: u8, mapping: Mapping, object_tiles_start: usize, object_attributes: *const [0x400]u8, video_ram: *const [0x1_8000]u8) Fetched {
     var fetched: Fetched = .{};
     var attribute_stage_runs = true;
 
@@ -145,20 +166,20 @@ pub fn fetchSlot(objects: *Objects, line: u8, mapping: Mapping, object_tiles_sta
             const attribute_2: Attribute2 = @fromBackingInt(std.mem.readInt(u16, entry[4..6], .little));
             if (attributes.isAffine()) {
                 objects.reading = .{ .matrix = .{ .attributes = attributes, .attribute_2 = attribute_2, .parameters = @splat(0), .parameters_read = 0 } };
-            } else objects.beginDrawing(attributes, attribute_2, null);
+            } else objects.beginDrawing(attributes, attribute_2, null, attributes.row(line, mosaic_first_line));
         },
         .matrix => |*matrix| {
             fetched.read_object_attributes = true;
             const parameter = @as(usize, matrix.attributes.orientation.matrix) * 32 + 6 + @as(usize, matrix.parameters_read) * 8;
             matrix.parameters[matrix.parameters_read] = std.mem.readInt(i16, object_attributes[parameter..][0..2], .little);
-            if (matrix.parameters_read == 3) objects.beginDrawing(matrix.attributes, matrix.attribute_2, matrix.parameters) else matrix.parameters_read += 1;
+            if (matrix.parameters_read == 3) objects.beginDrawing(matrix.attributes, matrix.attribute_2, matrix.parameters, matrix.attributes.row(line, mosaic_first_line)) else matrix.parameters_read += 1;
         },
     }
     return fetched;
 }
 
-fn beginDrawing(objects: *Objects, attributes: Attributes0And1, attribute_2: Attribute2, matrix: ?[4]i16) void {
-    objects.drawing = .{ .attributes = attributes, .attribute_2 = attribute_2, .matrix = matrix, .slots_done = 0 };
+fn beginDrawing(objects: *Objects, attributes: Attributes0And1, attribute_2: Attribute2, matrix: ?[4]i16, row: u8) void {
+    objects.drawing = .{ .attributes = attributes, .attribute_2 = attribute_2, .matrix = matrix, .row = row, .slots_done = 0 };
     objects.reading = .attributes_0_and_1;
     objects.next_entry += 1;
 }
@@ -174,8 +195,7 @@ fn isDrawnOn(attributes: Attributes0And1, line: u8) bool {
 fn drawPair(objects: *Objects, drawing: Drawing, first_column: u9, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
     const attributes = drawing.attributes;
     const flips = attributes.orientation.flips;
-    const row = line -% attributes.y;
-    const texture_row = if (flips.vertically) attributes.height() - 1 - row else row;
+    const texture_row = if (flips.vertically) attributes.height() - 1 - drawing.row else drawing.row;
     var read_video_ram = false;
     for ([2]u9{ first_column, first_column + 1 }) |column| {
         const texture_column = if (flips.horizontally) attributes.width() - 1 - column else column;
@@ -190,7 +210,7 @@ fn drawPair(objects: *Objects, drawing: Drawing, first_column: u9, line: u8, map
 fn drawPixel(objects: *Objects, drawing: Drawing, matrix: [4]i16, column: u9, line: u8, mapping: Mapping, object_tiles_start: usize, video_ram: *const [0x1_8000]u8) bool {
     const attributes = drawing.attributes;
     const from_centre_x = @as(i32, column) - attributes.boxWidth() / 2;
-    const from_centre_y = @as(i32, line -% attributes.y) - attributes.boxHeight() / 2;
+    const from_centre_y = @as(i32, drawing.row) - attributes.boxHeight() / 2;
     const texture_column = ((matrix[0] * from_centre_x + matrix[1] * from_centre_y) >> 8) + attributes.width() / 2;
     const texture_row = ((matrix[2] * from_centre_x + matrix[3] * from_centre_y) >> 8) + attributes.height() / 2;
     if (texture_column < 0 or texture_column >= attributes.width() or texture_row < 0 or texture_row >= attributes.height()) return false;
@@ -229,6 +249,7 @@ fn show(objects: *Objects, drawing: Drawing, line: u8, column: u9, palette_index
             shown.is_semi_transparent = drawing.attributes.mode == .semi_transparent;
         }
         shown.priority = drawing.attribute_2.priority;
+        shown.is_mosaic = drawing.attributes.isMosaic();
     }
 }
 
@@ -270,6 +291,7 @@ const Object = struct {
     kind: Attributes0And1.Kind = .regular,
     matrix: u5 = 0,
     mode: Attributes0And1.Mode = .normal,
+    mosaic: bool = false,
     colours: Attributes0And1.Colours = .sixteen_palettes_of_16,
     flipped_horizontally: bool = false,
     flipped_vertically: bool = false,
@@ -286,7 +308,7 @@ fn objectAttributesWith(listed: []const Object) [0x400]u8 {
             .y = object.y,
             .kind = object.kind,
             .mode = object.mode,
-            .mosaic = false,
+            .mosaic = object.mosaic,
             .colours = object.colours,
             .shape = object.shape,
             .x = object.x,
@@ -325,7 +347,7 @@ fn tileAddress(number: usize) usize {
 }
 
 fn pixel(palette_index: usize, priority: u2) Pixel {
-    return .{ .palette_index = @intCast(palette_index), .priority = priority, .is_in_object_window = false, .is_semi_transparent = false };
+    return .{ .palette_index = @intCast(palette_index), .priority = priority, .is_in_object_window = false, .is_semi_transparent = false, .is_mosaic = false };
 }
 
 const Evaluated = struct {
@@ -334,7 +356,7 @@ const Evaluated = struct {
     slots: usize,
 
     fn shown(evaluated: Evaluated, line: u8, x: usize) Pixel {
-        return evaluated.objects.displayed(line, x);
+        return evaluated.objects.drawn(line, x);
     }
 };
 
@@ -346,7 +368,7 @@ fn evaluateWith(line: u8, mapping: Mapping, object_tiles_start: usize, object_at
     var evaluated: Evaluated = .{ .objects = .powerOn(), .tile_reads = 0, .slots = 0 };
     evaluated.objects.lineBegins(line);
     for (0..slots_in_a_line) |slot| {
-        const fetched = evaluated.objects.fetchSlot(line, mapping, object_tiles_start, object_attributes, video_ram);
+        const fetched = evaluated.objects.fetchSlot(line, line, mapping, object_tiles_start, object_attributes, video_ram);
         if (fetched.read_video_ram) evaluated.tile_reads += 1;
         if (fetched.read_object_attributes or evaluated.objects.drawing != null) evaluated.slots = slot + 1;
     }
@@ -357,7 +379,7 @@ test "power-on leaves both lines empty and no object in hand" {
     const objects: Objects = .powerOn();
 
     for (0..2) |line| {
-        for (0..Ppu.width) |x| try expectEqual(Pixel.none, objects.displayed(@intCast(line), x));
+        for (0..Ppu.width) |x| try expectEqual(Pixel.none, objects.drawn(@intCast(line), x));
     }
     try expectEqual(.{ 0, Reading.attributes_0_and_1, null }, .{ objects.next_entry, objects.reading, objects.drawing });
 }
@@ -370,7 +392,7 @@ test "an object on the line takes two attribute reads, then a tile read for ever
     objects.lineBegins(0);
 
     for (0..24) |slot| {
-        const fetched = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
+        const fetched = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
         const reads_attributes = switch (slot) {
             0, 1, 2, 5, 6, 9, 10, 13, 14, 17 => true,
             else => slot > 17,
@@ -386,7 +408,7 @@ test "an object not on the line takes one attribute read, and nothing is read af
     objects.lineBegins(0);
 
     for (0..slots_in_a_line) |slot| {
-        const fetched = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
+        const fetched = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
         try expectEqual(Fetched{ .read_object_attributes = slot < entries, .read_video_ram = false }, fetched);
     }
 }
@@ -399,9 +421,9 @@ test "attribute 2 is read in the slot after attributes 0 and 1" {
     var objects: Objects = .powerOn();
     objects.lineBegins(0);
 
-    _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &palette_1, &video_ram);
-    for (1..3) |_| _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &palette_2, &video_ram);
-    try expectEqual(pixel(0x27, 0), objects.displayed(0, 0));
+    _ = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &palette_1, &video_ram);
+    for (1..3) |_| _ = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &palette_2, &video_ram);
+    try expectEqual(pixel(0x27, 0), objects.drawn(0, 0));
 }
 
 // GBATEK, "LCD OBJ - OAM Attributes".
@@ -585,9 +607,9 @@ test "the mapping is the one given with each tile read" {
 
     for (0..10) |slot| {
         const mapping: Mapping = if (slot < 6) .one_dimensional else .two_dimensional;
-        _ = objects.fetchSlot(8, mapping, tile_numbering_start, &object_attributes, &video_ram);
+        _ = objects.fetchSlot(8, 8, mapping, tile_numbering_start, &object_attributes, &video_ram);
     }
-    try expectEqual(.{ pixel(1, 0), pixel(2, 0) }, .{ objects.displayed(8, 0), objects.displayed(8, 8) });
+    try expectEqual(.{ pixel(1, 0), pixel(2, 0) }, .{ objects.drawn(8, 0), objects.drawn(8, 8) });
 }
 
 test "an 8-bit tile numbered 1023 ends in the first tile" {
@@ -631,7 +653,7 @@ test "an affine object takes two attribute reads, four matrix reads and a slot w
     objects.lineBegins(0);
 
     for (0..28) |slot| {
-        const fetched = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
+        const fetched = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
         const reads_attributes = switch (slot) {
             0...6, 14...19, 27 => true,
             else => false,
@@ -677,9 +699,9 @@ test "the four matrix parameters are read one a slot, PA to PD, after attribute 
 
         for (0..15) |slot| {
             const read = if (slot == 2 + parameter) &with_identity else &with_wrong_parameter;
-            _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, read, &video_ram);
+            _ = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, read, &video_ram);
         }
-        try expectEqual(pixel(1, 0), objects.displayed(0, 0));
+        try expectEqual(pixel(1, 0), objects.drawn(0, 0));
     }
 }
 
@@ -706,7 +728,7 @@ test "PA steps the texture column for each pixel from the centre of the box, rou
 
         var inside: usize = 0;
         for (shown, 0..) |palette_index, x| {
-            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false }, evaluated.shown(0, x));
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false, .is_mosaic = false }, evaluated.shown(0, x));
             if (palette_index != null) inside += 1;
         }
         try expectEqual(inside, evaluated.tile_reads);
@@ -728,7 +750,7 @@ test "PD steps the texture row for each line from the centre of the box, roundin
         for (shown, 0..) |palette_index, line| {
             const evaluated = evaluate(@intCast(line), &object_attributes, &video_ram);
 
-            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false }, evaluated.shown(@intCast(line), 0));
+            try expectEqual(Pixel{ .palette_index = palette_index, .priority = 0, .is_in_object_window = false, .is_semi_transparent = false, .is_mosaic = false }, evaluated.shown(@intCast(line), 0));
             const tile_reads: usize = if (palette_index == null) 0 else 8;
             try expectEqual(tile_reads, evaluated.tile_reads);
         }
@@ -827,7 +849,7 @@ test "an affine object's pixel outside the object leaves the priority, and a tra
 }
 
 fn inObjectWindow(shown: Pixel) Pixel {
-    return .{ .palette_index = shown.palette_index, .priority = shown.priority, .is_in_object_window = true, .is_semi_transparent = false };
+    return .{ .palette_index = shown.palette_index, .priority = shown.priority, .is_in_object_window = true, .is_semi_transparent = false, .is_mosaic = false };
 }
 
 test "an object-window object makes its reads and marks its pixels without drawing them, and a semi-transparent one is drawn and marked so" {
@@ -838,7 +860,7 @@ test "an object-window object makes its reads and marks its pixels without drawi
     try expectEqual(.{ inObjectWindow(.none), inObjectWindow(.none), Pixel.none }, .{ window.shown(0, 0), window.shown(0, 7), window.shown(0, 8) });
 
     const semi_transparent = evaluate(0, &objectAttributesWith(&.{.{ .mode = .semi_transparent }}), &video_ram);
-    try expectEqual(Pixel{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true }, semi_transparent.shown(0, 0));
+    try expectEqual(Pixel{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true, .is_mosaic = false }, semi_transparent.shown(0, 0));
 }
 
 const tiles_of_one_colour = videoRamWith(&.{
@@ -887,7 +909,7 @@ test "a pixel is semi-transparent when the object whose colour it shows is" {
     try expectEqual(pixel(2, 0), evaluate(0, &covered, &tiles_of_one_colour).shown(0, 0));
 
     const under_a_transparent_pixel = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mode = .semi_transparent }, .{ .tile = 0, .priority = 0 } });
-    const semi_transparent: Pixel = .{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true };
+    const semi_transparent: Pixel = .{ .palette_index = 1, .priority = 0, .is_in_object_window = false, .is_semi_transparent = true, .is_mosaic = false };
     try expectEqual(semi_transparent, evaluate(0, &under_a_transparent_pixel, &tiles_of_one_colour).shown(0, 0));
 }
 
@@ -903,12 +925,114 @@ test "a transparent pixel of a lower priority value takes the priority and leave
     try expectEqual(pixel(1, 1), evaluate(0, &higher_value, &tiles_of_one_colour).shown(0, 0));
 }
 
+fn mosaic(shown: Pixel) Pixel {
+    var with_flag = shown;
+    with_flag.is_mosaic = true;
+    return with_flag;
+}
+
+fn tileWithNumberedRows() [0x1_8000]u8 {
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    for (0..8) |row| @memset(video_ram[tileAddress(0) + 4 * row ..][0..4], @intCast(0x11 * (row + 1)));
+    return video_ram;
+}
+
+fn evaluateInBlockFrom(mosaic_first_line: u8, line: u8, object_attributes: *const [0x400]u8, video_ram: *const [0x1_8000]u8) Objects {
+    var objects: Objects = .powerOn();
+    objects.lineBegins(line);
+    for (0..slots_in_a_line) |_| _ = objects.fetchSlot(line, mosaic_first_line, .one_dimensional, tile_numbering_start, object_attributes, video_ram);
+    return objects;
+}
+
+// ares, "ares/gba/ppu/object.cpp".
+test "a mosaic object is drawn with its row on the block's first line, or its first row where the block began above it, and any other with its own" {
+    const video_ram = tileWithNumberedRows();
+    for ([_]struct { bool, u8, u8, u8 }{
+        .{ true, 5, 5, 3 },
+        .{ true, 3, 5, 1 },
+        .{ true, 0, 5, 0 },
+        .{ false, 3, 5, 3 },
+    }) |case| {
+        const is_mosaic, const mosaic_first_line, const line, const row = case;
+        const objects = evaluateInBlockFrom(mosaic_first_line, line, &objectAttributesWith(&.{.{ .y = 2, .mosaic = is_mosaic }}), &video_ram);
+
+        try expectEqual(@as(?u8, row + 1), objects.drawn(line, 0).palette_index);
+    }
+}
+
+test "a mosaic affine object's matrix is given its row on the block's first line" {
+    const video_ram = tileWithNumberedRows();
+    const object_attributes = withMatrix(objectAttributesWith(&.{.{ .kind = .affine, .mosaic = true }}), 0, identity);
+
+    const objects = evaluateInBlockFrom(3, 5, &object_attributes, &video_ram);
+
+    try expectEqual(3 + 1, objects.drawn(5, 0).palette_index);
+}
+
+test "a mosaic object flipped vertically is flipped from its row on the block's first line" {
+    const video_ram = tileWithNumberedRows();
+    const object_attributes = objectAttributesWith(&.{.{ .flipped_vertically = true, .mosaic = true }});
+
+    const objects = evaluateInBlockFrom(3, 5, &object_attributes, &video_ram);
+
+    try expectEqual(4 + 1, objects.drawn(5, 0).palette_index);
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+test "an object-window object with the mosaic bit set marks the pixels of its own row and is not mosaic" {
+    var video_ram: [0x1_8000]u8 = @splat(0);
+    @memset(video_ram[tileAddress(0) + 4 ..][0..4], 0x11);
+    const object_attributes = objectAttributesWith(&.{ .{ .mode = .window, .mosaic = true }, .{ .x = 8, .mode = .window, .mosaic = true, .tile = 1 } });
+
+    const objects = evaluateInBlockFrom(0, 1, &object_attributes, &video_ram);
+
+    try expectEqual(.{ inObjectWindow(.none), Pixel.none }, .{ objects.drawn(1, 0), objects.drawn(1, 8) });
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
+test "a pixel is mosaic when the object that gave it its priority is, though that object is transparent there" {
+    for ([_]struct { bool, bool, Pixel }{
+        .{ true, false, mosaic(pixel(1, 0)) },
+        .{ false, true, pixel(1, 0) },
+        .{ true, true, mosaic(pixel(1, 0)) },
+    }) |case| {
+        const transparent_in_front_is_mosaic, const coloured_behind_is_mosaic, const shown = case;
+        const object_attributes = objectAttributesWith(&.{ .{ .tile = 1, .priority = 1, .mosaic = coloured_behind_is_mosaic }, .{ .tile = 0, .priority = 0, .mosaic = transparent_in_front_is_mosaic } });
+
+        try expectEqual(shown, evaluate(0, &object_attributes, &tiles_of_one_colour).shown(0, 0));
+    }
+}
+
+// mGBA issue 2933; ares, "ares/gba/ppu/object.cpp".
+test "the pixel held is kept while the block goes on, it and the one drawn are both mosaic and the one drawn is not in front" {
+    for ([_]struct { Pixel, bool, Pixel, enum { is_kept, is_the_one_drawn } }{
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 1)), .is_kept },
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 2)), .is_kept },
+        .{ mosaic(.none), false, mosaic(pixel(2, 1)), .is_kept },
+        .{ mosaic(pixel(1, 1)), true, mosaic(pixel(2, 1)), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, pixel(2, 1), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, .none, .is_the_one_drawn },
+        .{ pixel(1, 1), false, mosaic(pixel(2, 1)), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 0)), .is_the_one_drawn },
+    }) |case| {
+        const before, const mosaic_block_begins, const here, const expected = case;
+        var objects: Objects = .powerOn();
+        objects.lines[0][0] = before;
+        objects.lines[0][1] = here;
+
+        objects.columnBegins(0, 0, true);
+        objects.columnBegins(0, 1, mosaic_block_begins);
+
+        try expectEqual(if (expected == .is_kept) before else here, objects.held);
+    }
+}
+
 test "a line keeps its pixels while the next is evaluated and loses them as the one after begins" {
     const object_attributes = objectAttributesWith(&.{ .{ .y = 5, .tile = 1 }, .{ .y = 6, .tile = 2 } });
     var evaluated = evaluate(5, &object_attributes, &tiles_of_one_colour);
 
     evaluated.objects.lineBegins(6);
-    for (0..slots_in_a_line) |_| _ = evaluated.objects.fetchSlot(6, .one_dimensional, tile_numbering_start, &object_attributes, &tiles_of_one_colour);
+    for (0..slots_in_a_line) |_| _ = evaluated.objects.fetchSlot(6, 6, .one_dimensional, tile_numbering_start, &object_attributes, &tiles_of_one_colour);
     try expectEqual(.{ pixel(1, 0), pixel(2, 0) }, .{ evaluated.shown(5, 0), evaluated.shown(6, 0) });
 
     evaluated.objects.lineBegins(7);
@@ -920,9 +1044,9 @@ test "a line begins at the first object with none in hand" {
     const video_ram: [0x1_8000]u8 = @splat(0);
     var objects: Objects = .powerOn();
     objects.lineBegins(0);
-    for (0..3) |_| _ = objects.fetchSlot(0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
+    for (0..3) |_| _ = objects.fetchSlot(0, 0, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram);
 
     objects.lineBegins(1);
     try expectEqual(.{ 0, Reading.attributes_0_and_1, null }, .{ objects.next_entry, objects.reading, objects.drawing });
-    try expectEqual(Fetched{ .read_object_attributes = true, .read_video_ram = false }, objects.fetchSlot(1, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram));
+    try expectEqual(Fetched{ .read_object_attributes = true, .read_video_ram = false }, objects.fetchSlot(1, 1, .one_dimensional, tile_numbering_start, &object_attributes, &video_ram));
 }
