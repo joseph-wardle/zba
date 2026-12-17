@@ -76,9 +76,9 @@ pub fn lineBegins(fetch: *AffineFetch, first_of_frame: bool) void {
     fetch.y.lineBegins(first_of_frame);
 }
 
-pub fn lineEnds(fetch: *AffineFetch) void {
-    fetch.x.line_start +%= fetch.x.step_per_line;
-    fetch.y.line_start +%= fetch.y.step_per_line;
+pub fn lineEnds(fetch: *AffineFetch, lines: u5) void {
+    fetch.x.line_start +%= @as(i28, lines) * fetch.x.step_per_line;
+    fetch.y.line_start +%= @as(i28, lines) * fetch.y.step_per_line;
 }
 
 const MapPosition = struct { x: usize, y: usize, map_size: usize, is_in_map: bool };
@@ -296,7 +296,7 @@ test "a line begins where the last began, moved by the two steps per line if it 
     fetch.lineBegins(false);
     try expectEqual(colour(0x0001), fetch.fetchBitmap(.colours_240_by_160, 0, &video_ram));
 
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.lineBegins(false);
     try expectEqual(colour(0x0002), fetch.fetchBitmap(.colours_240_by_160, 0, &video_ram));
 }
@@ -305,21 +305,35 @@ test "a line begins where the last began, moved by the two steps per line if it 
 test "a reference point written during a line is taken when the next line begins, each coordinate by itself" {
     var fetch = at(20 * one, 10 * one);
     fetch.y.writeStepPerLine(one, 0xFFFF);
-    fetch.lineEnds();
+    fetch.lineEnds(1);
 
     fetch.x.writeReference(.low, 50 * one, 0xFFFF);
     try expectEqual(.{ 20 * one, 10 * one }, .{ fetch.x.position, fetch.y.position });
     fetch.lineBegins(false);
     try expectEqual(.{ 50 * one, 11 * one }, .{ fetch.x.position, fetch.y.position });
 
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.y.writeReference(.low, 70 * one, 0xFFFF);
     fetch.lineBegins(false);
     try expectEqual(.{ 50 * one, 70 * one }, .{ fetch.x.position, fetch.y.position });
 
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.lineBegins(false);
     try expectEqual(.{ 50 * one, 71 * one }, .{ fetch.x.position, fetch.y.position });
+}
+
+test "the line start moves by the step per line for each line ended, and by nothing for none" {
+    var fetch = at(20 * one, 10 * one);
+    fetch.x.writeStepPerLine(one, 0xFFFF);
+    fetch.y.writeStepPerLine(@bitCast(@as(i16, -one)), 0xFFFF);
+
+    fetch.lineEnds(0);
+    fetch.lineBegins(false);
+    try expectEqual(.{ 20 * one, 10 * one }, .{ fetch.x.position, fetch.y.position });
+
+    fetch.lineEnds(16);
+    fetch.lineBegins(false);
+    try expectEqual(.{ 36 * one, -6 * one }, .{ fetch.x.position, fetch.y.position });
 }
 
 // NanoBoyAdvance hw-test, "ppu/bgx".
@@ -327,11 +341,11 @@ test "the first line of a frame begins at the reference point, written or not" {
     var fetch = at(20 * one, 10 * one);
     fetch.x.writeStepPerLine(one, 0xFFFF);
     fetch.y.writeStepPerLine(one, 0xFFFF);
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.lineBegins(false);
     try expectEqual(.{ 21 * one, 11 * one }, .{ fetch.x.position, fetch.y.position });
 
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.lineBegins(true);
     try expectEqual(.{ 20 * one, 10 * one }, .{ fetch.x.position, fetch.y.position });
 }
@@ -375,7 +389,7 @@ test "a position wraps at 28 bits" {
 
     _ = fetch.fetchBitmap(.colours_240_by_160, 0, &video_ram);
     try expectEqual(std.math.minInt(i28), fetch.x.position);
-    fetch.lineEnds();
+    fetch.lineEnds(1);
     fetch.lineBegins(false);
     try expectEqual(std.math.maxInt(i28), fetch.y.position);
 }
