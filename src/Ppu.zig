@@ -237,7 +237,10 @@ pub fn tick(ppu: *Ppu) Events {
             0 => {
                 ppu.windows.columnBegins(x);
                 ppu.mosaic.columnBegins(x);
-                if (is_drawn) ppu.pending = ppu.pickLayers(x);
+                if (is_drawn) {
+                    ppu.objects.columnBegins(ppu.line, x, ppu.mosaic.objects.across);
+                    ppu.pending = ppu.pickLayers(x);
+                }
             },
             2 => if (is_drawn) {
                 ppu.frame[ppu.line][x] = ppu.finishPixel(x);
@@ -264,7 +267,7 @@ pub fn tick(ppu: *Ppu) Events {
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
             ppu.line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
             ppu.windows.lineBegins(ppu.line);
-            ppu.mosaic.lineBegins(ppu.line);
+            ppu.mosaic.backgroundLineBegins(ppu.line);
             if (ppu.line == height) ppu.frames_finished += 1;
             if (ppu.line < height) {
                 for (&ppu.affine_fetches) |*fetch| fetch.lineBegins(ppu.line == 0);
@@ -300,12 +303,15 @@ fn fetchObjects(ppu: *Ppu, cycle: u11) void {
     const following_line = if (ppu.line == lines_per_frame - 1) 0 else ppu.line + 1;
     const evaluated_line = if (cycle >= first_cycle) following_line else ppu.line;
     if (evaluated_line >= height) return;
-    if (cycle == first_cycle) ppu.objects.lineBegins(evaluated_line);
+    if (cycle == first_cycle) {
+        ppu.objects.lineBegins(evaluated_line);
+        ppu.mosaic.objectLineBegins(evaluated_line);
+    }
 
     const control = ppu.display_control;
     const in_budget = !control.objects_free_in_horizontal_blank or (cycle >= first_cycle and cycle <= last_cycle_when_horizontal_blank_is_free);
     if (!control.objects_enabled or cycle % 2 != 0 or !in_budget) return;
-    const fetched = ppu.objects.fetchSlot(evaluated_line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
+    const fetched = ppu.objects.fetchSlot(evaluated_line, ppu.mosaic.objects.first_line, control.object_mapping, ppu.objectTilesStart(), &ppu.object_attributes, &ppu.video_ram);
     ppu.used.object_attributes = fetched.read_object_attributes;
     ppu.used.object_video_ram = fetched.read_video_ram;
 }
@@ -408,14 +414,14 @@ fn finishPixel(ppu: *Ppu, x: usize) Colour {
 fn windowLayers(ppu: *const Ppu, x: usize) Windows.Layers {
     var windows_enabled = ppu.display_control.windows_enabled;
     windows_enabled.object_window = windows_enabled.object_window and ppu.objectsEnabled();
-    return ppu.windows.layersHere(windows_enabled, ppu.objects.displayed(ppu.line, x).is_in_object_window);
+    return ppu.windows.layersHere(windows_enabled, ppu.objects.drawn(ppu.line, x).is_in_object_window);
 }
 
 // GBATEK, "LCD I/O BG Control": "in case of same priority, BG0 is in front"; "LCD OBJ - OAM Attributes", for an object in front of a background of its priority.
 fn topTwoLayers(ppu: *const Ppu, x: usize) [2]Visible {
     var top: [2]Visible = @splat(.backdrop);
     var found: usize = 0;
-    const object = ppu.objects.displayed(ppu.line, x);
+    const object = ppu.objects.displayed;
     const layers = ppu.windowLayers(x);
     for (0..4) |priority| {
         if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
@@ -2368,6 +2374,62 @@ test "a background's mosaic bit cleared within a block lets its line start step 
     tickUntil(&ppu, 160, 0);
 
     for ([_]u16{ 4, 4, 5, 6 }, 4..) |row, line| try expectRowOnLine(&ppu, row, line);
+}
+
+const mosaic_object = 0x1000;
+
+fn colourOfObjectTexel(column_or_row: u16) Colour {
+    return .fromHalfword(column_or_row + 1);
+}
+
+fn showingObjectsOfNumberedTexels(across_a_row: u32, down_by_a_row: u32) Ppu {
+    var ppu = showingObjects(0);
+    for (0..8) |index| ppu.writePalette(u16, @intCast(2 * (object_palette_start + index + 1)), @intCast(index + 1));
+    for (0..8) |row| ppu.writeVideoRam(u32, @intCast(object_tiles + 4 * row), across_a_row + down_by_a_row * @as(u32, @intCast(row)));
+    return ppu;
+}
+
+// NanoBoyAdvance hw-test, "ppu/sprite-hmosaic".
+test "a mosaic object shows every column of a block as the block's first that it is on, and one without the bit set its own" {
+    for ([_]struct { u16, [8]u16 }{ .{ mosaic_object, .{ 0, 0, 2, 2, 2, 5, 5, 5 } }, .{ 0, .{ 0, 1, 2, 3, 4, 5, 6, 7 } } }) |case| {
+        const attribute_0, const texels_shown = case;
+        var ppu = showingObjectsOfNumberedTexels(0x8765_4321, 0);
+        placeObject(&ppu, 0, .{ .attribute_0 = attribute_0, .attribute_1 = 1 });
+        ppu.writeRegister(.mosaic, 0x0200, 0xFFFF);
+
+        tickTimes(&ppu, 2 * 228 * 1232);
+
+        for (texels_shown, 1..) |texel, x| try expectEqual(colourOfObjectTexel(texel), ppu.frame[0][x]);
+        try expectEqual(.{ Colour.black, Colour.black }, .{ ppu.frame[0][0], ppu.frame[0][9] });
+    }
+}
+
+// SkyEmu issue 316, "sprite-vmosaic".
+test "a mosaic object shows every line of a block as the block's first, or as its own first where the block began above it" {
+    var ppu = showingObjectsOfNumberedTexels(0x1111_1111, 0x1111_1111);
+    placeObject(&ppu, 0, .{ .attribute_0 = mosaic_object | 1 });
+    ppu.writeRegister(.mosaic, 0x2000, 0xFFFF);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    try expectEqual(Colour.black, ppu.frame[0][0]);
+    for ([_]u16{ 0, 0, 2, 2, 2, 5, 5, 5 }, 1..) |texel, line| try expectEqual(colourOfObjectTexel(texel), ppu.frame[line][0]);
+}
+
+// NanoBoyAdvance, "src/nba/src/hw/ppu/merge.cc".
+test "the object window is where its object is drawn, under a mosaic object too" {
+    var ppu = showingFourPlainBackgrounds();
+    giveOneColourToEveryObjectTile(&ppu);
+    ppu.writeRegister(.display_control, objects_enable | object_window_enable, objects_enable | object_window_enable);
+    ppu.earlier_display_controls = @splat(ppu.display_control);
+    placeObject(&ppu, 0, .{ .attribute_0 = mosaic_object });
+    placeObject(&ppu, 1, .{ .attribute_0 = object_window_mode, .attribute_1 = 2 });
+    ppu.writeRegister(.layers_outside_windows, 0x0102, 0xFFFF);
+    ppu.writeRegister(.mosaic, 0x0300, 0xFFFF);
+
+    tickTimes(&ppu, 2 * 228 * 1232);
+
+    try expectEqual([4]Colour{ colourOfPlainBackground(1), colourOfPlainBackground(1), colourOfPlainBackground(0), colourOfPlainBackground(0) }, ppu.frame[0][0..4].*);
 }
 
 const mix = 0x0040;

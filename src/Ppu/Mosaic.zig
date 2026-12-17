@@ -3,6 +3,7 @@ const Mosaic = @This();
 
 sizes: Sizes,
 backgrounds: Block,
+objects: Block,
 
 // GBATEK, "LCD I/O Mosaic Function".
 const Sizes = packed struct(u16) {
@@ -16,28 +17,41 @@ pub const Block = struct {
     across: u4,
     down: u4,
     first_line: u8,
+
+    const power_on: Block = .{ .across = 0, .down = 0, .first_line = 0 };
+
+    // NanoBoyAdvance, commit 44896b2, for a count past a lowered size running on; ares, "ares/gba/ppu/object.cpp", for it passing 15 without a new block.
+    fn lineBegins(block: *Block, size: Size, line: u8) void {
+        if (line == 0 or block.down == size.height_less_one) {
+            block.down = 0;
+            block.first_line = line;
+        } else block.down +%= 1;
+    }
+
+    fn columnBegins(block: *Block, size: Size, x: usize) void {
+        block.across = if (x == 0 or block.across == size.width_less_one) 0 else block.across +% 1;
+    }
 };
 
 pub fn powerOn() Mosaic {
-    return .{ .sizes = @fromBackingInt(0), .backgrounds = .{ .across = 0, .down = 0, .first_line = 0 } };
+    return .{ .sizes = @fromBackingInt(0), .backgrounds = .power_on, .objects = .power_on };
 }
 
 pub fn write(mosaic: *Mosaic, value: u16, mask: u16) void {
     mosaic.sizes = @fromBackingInt((@backingInt(mosaic.sizes) & ~mask) | (value & mask));
 }
 
-// NanoBoyAdvance, commit 44896b2, for a count past a lowered size running on; ares, "ares/gba/ppu/object.cpp", for it passing 15 without a new block.
-pub fn lineBegins(mosaic: *Mosaic, line: u8) void {
-    const block = &mosaic.backgrounds;
-    if (line == 0 or block.down == mosaic.sizes.backgrounds.height_less_one) {
-        block.down = 0;
-        block.first_line = line;
-    } else block.down +%= 1;
+pub fn backgroundLineBegins(mosaic: *Mosaic, line: u8) void {
+    mosaic.backgrounds.lineBegins(mosaic.sizes.backgrounds, line);
+}
+
+pub fn objectLineBegins(mosaic: *Mosaic, line: u8) void {
+    mosaic.objects.lineBegins(mosaic.sizes.objects, line);
 }
 
 pub fn columnBegins(mosaic: *Mosaic, x: usize) void {
-    const block = &mosaic.backgrounds;
-    block.across = if (x == 0 or block.across == mosaic.sizes.backgrounds.width_less_one) 0 else block.across +% 1;
+    mosaic.backgrounds.columnBegins(mosaic.sizes.backgrounds, x);
+    mosaic.objects.columnBegins(mosaic.sizes.objects, x);
 }
 
 pub fn backgroundLinesEnding(mosaic: *const Mosaic) u5 {
@@ -56,7 +70,7 @@ fn withSizes(sizes: u16) Mosaic {
 fn firstLinesFrom(mosaic: *Mosaic, comptime count: usize, first: u8) [count]u8 {
     var first_lines: [count]u8 = undefined;
     for (&first_lines, first..) |*first_line, line| {
-        mosaic.lineBegins(@intCast(line));
+        mosaic.backgroundLineBegins(@intCast(line));
         first_line.* = mosaic.backgrounds.first_line;
     }
     return first_lines;
@@ -101,11 +115,29 @@ test "the lines of background ending are a block's height on its last line and n
     var ending: [4]u5 = undefined;
 
     for (&ending, 0..) |*lines, line| {
-        mosaic.lineBegins(@intCast(line));
+        mosaic.backgroundLineBegins(@intCast(line));
         lines.* = mosaic.backgroundLinesEnding();
     }
 
     try expectEqual([4]u5{ 0, 0, 3, 0 }, ending);
+}
+
+test "the objects' block has its width in bits 8 to 11 and its height in bits 12 to 15, and its own counts" {
+    var mosaic = withSizes(0x2100);
+    var first_lines: [6]u8 = undefined;
+    var across: [4]u4 = undefined;
+
+    for (&first_lines, 0..) |*first_line, line| {
+        mosaic.objectLineBegins(@intCast(line));
+        first_line.* = mosaic.objects.first_line;
+    }
+    for (&across, 0..) |*count, x| {
+        mosaic.columnBegins(x);
+        count.* = mosaic.objects.across;
+    }
+
+    try expectEqual(.{ [6]u8{ 0, 0, 0, 3, 3, 3 }, [4]u4{ 0, 1, 0, 1 } }, .{ first_lines, across });
+    try expectEqual(Block.power_on, mosaic.backgrounds);
 }
 
 test "a write changes only the lanes in the mask" {
