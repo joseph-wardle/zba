@@ -238,7 +238,7 @@ pub fn tick(ppu: *Ppu) Events {
                 ppu.windows.columnBegins(x);
                 ppu.mosaic.columnBegins(x);
                 if (is_drawn) {
-                    ppu.objects.columnBegins(ppu.line, x, ppu.mosaic.objects.across);
+                    ppu.objects.columnBegins(ppu.line, x, ppu.mosaic.objects.first_column == x);
                     ppu.pending = ppu.pickLayers(x);
                 }
             },
@@ -260,8 +260,8 @@ pub fn tick(ppu: *Ppu) Events {
         0 => {
             for (affine_backgrounds) |background| {
                 if (ppu.line >= height or !ppu.backgroundEnabled(background) or ppu.affineSource(background) == null) continue;
-                const lines_ended = if (ppu.backgrounds[background].control.mosaic) ppu.mosaic.backgroundLinesEnding() else 1;
-                ppu.affine_fetches[background - 2].lineEnds(lines_ended);
+                const steps = if (ppu.backgrounds[background].control.mosaic) ppu.mosaic.backgroundStepsDue() else 1;
+                ppu.affine_fetches[background - 2].lineEnds(steps);
             }
             ppu.earlier_display_controls[0] = ppu.earlier_display_controls[1];
             ppu.earlier_display_controls[1] = ppu.earlier_display_controls[2];
@@ -421,7 +421,7 @@ fn windowLayers(ppu: *const Ppu, x: usize) Windows.Layers {
 fn topTwoLayers(ppu: *const Ppu, x: usize) [2]Visible {
     var top: [2]Visible = @splat(.backdrop);
     var found: usize = 0;
-    const object = ppu.objects.displayed;
+    const object = ppu.objects.held;
     const layers = ppu.windowLayers(x);
     for (0..4) |priority| {
         if (ppu.objectsEnabled() and layers.objects and object.priority == priority) {
@@ -435,7 +435,7 @@ fn topTwoLayers(ppu: *const Ppu, x: usize) [2]Visible {
         for (0..4) |background| {
             const is_shown = ppu.backgroundEnabled(background) and layers.backgrounds >> @intCast(background) & 1 != 0;
             if (!is_shown or ppu.backgrounds[background].control.priority != priority) continue;
-            const column = if (ppu.backgrounds[background].control.mosaic) x - ppu.mosaic.backgrounds.across else x;
+            const column = if (ppu.backgrounds[background].control.mosaic) ppu.mosaic.backgrounds.first_column else x;
             const source: Source = switch (ppu.background_lines[background][column]) {
                 .transparent => continue,
                 .palette_index => |index| .{ .palette_index = index },
@@ -2364,7 +2364,7 @@ test "a mosaic affine background's line start holds within a block and moves by 
     for ([_]u16{ 0, 0, 0, 6, 6, 6, 12 }, 0..) |row, line| try expectRowOnLine(&ppu, row, line);
 }
 
-test "a background's mosaic bit cleared within a block lets its line start step every line again" {
+test "a background's mosaic bit cleared within a block lets its line start step every line again, from where it was held" {
     var ppu = showingNumberedRows();
     ppu.writeRegister(.background_2_control, mosaic_background, 0xFFFF);
     ppu.writeRegister(.mosaic, 0x0030, 0xFFFF);
@@ -2390,7 +2390,7 @@ fn showingObjectsOfNumberedTexels(across_a_row: u32, down_by_a_row: u32) Ppu {
 }
 
 // NanoBoyAdvance hw-test, "ppu/sprite-hmosaic".
-test "a mosaic object shows every column of a block as the block's first that it is on, and one without the bit set its own" {
+test "a mosaic object shows every column of a block as the block's first, or as its own first where the block began to its left, and one without the bit set its own" {
     for ([_]struct { u16, [8]u16 }{ .{ mosaic_object, .{ 0, 0, 2, 2, 2, 5, 5, 5 } }, .{ 0, .{ 0, 1, 2, 3, 4, 5, 6, 7 } } }) |case| {
         const attribute_0, const texels_shown = case;
         var ppu = showingObjectsOfNumberedTexels(0x8765_4321, 0);
@@ -2417,7 +2417,7 @@ test "a mosaic object shows every line of a block as the block's first, or as it
 }
 
 // NanoBoyAdvance, "src/nba/src/hw/ppu/merge.cc".
-test "the object window is where its object is drawn, under a mosaic object too" {
+test "the object window is where its object is drawn at a column, not where a mosaic block holds another column's pixel" {
     var ppu = showingFourPlainBackgrounds();
     giveOneColourToEveryObjectTile(&ppu);
     ppu.writeRegister(.display_control, objects_enable | object_window_enable, objects_enable | object_window_enable);

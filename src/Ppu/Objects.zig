@@ -3,7 +3,7 @@ const Ppu = @import("../Ppu.zig");
 const Objects = @This();
 
 lines: [2][Ppu.width]Pixel,
-displayed: Pixel,
+held: Pixel,
 next_entry: u8,
 reading: Reading,
 drawing: ?Drawing,
@@ -114,7 +114,7 @@ const tile_numbering_start = 0x1_0000;
 const tile_numbering_size = 0x8000;
 
 pub fn powerOn() Objects {
-    return .{ .lines = @splat(@splat(.none)), .displayed = .none, .next_entry = 0, .reading = .attributes_0_and_1, .drawing = null };
+    return .{ .lines = @splat(@splat(.none)), .held = .none, .next_entry = 0, .reading = .attributes_0_and_1, .drawing = null };
 }
 
 pub fn lineBegins(objects: *Objects, line: u8) void {
@@ -129,10 +129,10 @@ pub fn drawn(objects: *const Objects, line: u8, x: usize) Pixel {
 }
 
 // mGBA issue 2933; ares, "ares/gba/ppu/object.cpp".
-pub fn columnBegins(objects: *Objects, line: u8, x: usize, mosaic_across: u4) void {
+pub fn columnBegins(objects: *Objects, line: u8, x: usize, mosaic_block_begins: bool) void {
     const here = objects.drawn(line, x);
-    const held = objects.displayed;
-    if (mosaic_across == 0 or !here.is_mosaic or !held.is_mosaic or here.priority < held.priority) objects.displayed = here;
+    const held = objects.held;
+    if (mosaic_block_begins or !here.is_mosaic or !held.is_mosaic or here.priority < held.priority) objects.held = here;
 }
 
 // NanoBoyAdvance hw-docs, "ppu/sprite".
@@ -969,6 +969,15 @@ test "a mosaic affine object's matrix is given its row on the block's first line
     try expectEqual(3 + 1, objects.drawn(5, 0).palette_index);
 }
 
+test "a mosaic object flipped vertically is flipped from its row on the block's first line" {
+    const video_ram = tileWithNumberedRows();
+    const object_attributes = objectAttributesWith(&.{.{ .flipped_vertically = true, .mosaic = true }});
+
+    const objects = evaluateInBlockFrom(3, 5, &object_attributes, &video_ram);
+
+    try expectEqual(4 + 1, objects.drawn(5, 0).palette_index);
+}
+
 // NanoBoyAdvance, "src/nba/src/hw/ppu/sprite.cc".
 test "an object-window object with the mosaic bit set marks the pixels of its own row and is not mosaic" {
     var video_ram: [0x1_8000]u8 = @splat(0);
@@ -995,25 +1004,26 @@ test "a pixel is mosaic when the object that gave it its priority is, though tha
 }
 
 // mGBA issue 2933; ares, "ares/gba/ppu/object.cpp".
-test "the pixel displayed stays the one a column before while the block goes on, both are mosaic and the one drawn is not in front" {
-    for ([_]struct { Pixel, u4, Pixel, enum { stays, is_the_one_drawn } }{
-        .{ mosaic(pixel(1, 1)), 1, mosaic(pixel(2, 1)), .stays },
-        .{ mosaic(pixel(1, 1)), 1, mosaic(pixel(2, 2)), .stays },
-        .{ mosaic(pixel(1, 1)), 0, mosaic(pixel(2, 1)), .is_the_one_drawn },
-        .{ mosaic(pixel(1, 1)), 1, pixel(2, 1), .is_the_one_drawn },
-        .{ mosaic(pixel(1, 1)), 1, .none, .is_the_one_drawn },
-        .{ pixel(1, 1), 1, mosaic(pixel(2, 1)), .is_the_one_drawn },
-        .{ mosaic(pixel(1, 1)), 1, mosaic(pixel(2, 0)), .is_the_one_drawn },
+test "the pixel held is kept while the block goes on, it and the one drawn are both mosaic and the one drawn is not in front" {
+    for ([_]struct { Pixel, bool, Pixel, enum { is_kept, is_the_one_drawn } }{
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 1)), .is_kept },
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 2)), .is_kept },
+        .{ mosaic(.none), false, mosaic(pixel(2, 1)), .is_kept },
+        .{ mosaic(pixel(1, 1)), true, mosaic(pixel(2, 1)), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, pixel(2, 1), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, .none, .is_the_one_drawn },
+        .{ pixel(1, 1), false, mosaic(pixel(2, 1)), .is_the_one_drawn },
+        .{ mosaic(pixel(1, 1)), false, mosaic(pixel(2, 0)), .is_the_one_drawn },
     }) |case| {
-        const before, const mosaic_across, const here, const expected = case;
+        const before, const mosaic_block_begins, const here, const expected = case;
         var objects: Objects = .powerOn();
         objects.lines[0][0] = before;
         objects.lines[0][1] = here;
 
-        objects.columnBegins(0, 0, 0);
-        objects.columnBegins(0, 1, mosaic_across);
+        objects.columnBegins(0, 0, true);
+        objects.columnBegins(0, 1, mosaic_block_begins);
 
-        try expectEqual(if (expected == .stays) before else here, objects.displayed);
+        try expectEqual(if (expected == .is_kept) before else here, objects.held);
     }
 }
 

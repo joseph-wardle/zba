@@ -76,9 +76,9 @@ pub fn lineBegins(fetch: *AffineFetch, first_of_frame: bool) void {
     fetch.y.lineBegins(first_of_frame);
 }
 
-pub fn lineEnds(fetch: *AffineFetch, lines: u5) void {
-    fetch.x.line_start +%= @as(i28, lines) * fetch.x.step_per_line;
-    fetch.y.line_start +%= @as(i28, lines) * fetch.y.step_per_line;
+pub fn lineEnds(fetch: *AffineFetch, steps: u5) void {
+    fetch.x.line_start +%= @as(i28, steps) * fetch.x.step_per_line;
+    fetch.y.line_start +%= @as(i28, steps) * fetch.y.step_per_line;
 }
 
 const MapPosition = struct { x: usize, y: usize, map_size: usize, is_in_map: bool };
@@ -322,7 +322,7 @@ test "a reference point written during a line is taken when the next line begins
     try expectEqual(.{ 50 * one, 71 * one }, .{ fetch.x.position, fetch.y.position });
 }
 
-test "the line start moves by the step per line for each line ended, and by nothing for none" {
+test "a line's end moves the line start by the step per line as many times as it is given steps, and not at all for none" {
     var fetch = at(20 * one, 10 * one);
     fetch.x.writeStepPerLine(one, 0xFFFF);
     fetch.y.writeStepPerLine(@bitCast(@as(i16, -one)), 0xFFFF);
