@@ -1238,7 +1238,7 @@ test "green swap is read as cycle 48 + 4x ends for an odd x, whatever it was as 
         var ppu = showingBackground2Unscaled(3);
         ppu.writeVideoRam(u16, 2 * 10, red);
         ppu.writeVideoRam(u16, 2 * 11, green);
-        ppu.writeRegister(.green_swap, ~written, 0xFFFF);
+        ppu.writeRegister(.green_swap, written ^ 1, 0xFFFF);
 
         tickUntil(&ppu, 0, cycle);
         ppu.writeRegister(.green_swap, written, 0xFFFF);
