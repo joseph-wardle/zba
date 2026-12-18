@@ -826,7 +826,7 @@ test "nba ppu bgx" {
     try std.testing.expectEqual(expected, try frameAfter(@embedFile("nba/bgx.gba"), 10));
 }
 
-// The ROM clears green swap partway along each line. Its expected.png is a photo of a GBA SP: line 0 is lost in glare, and the dim column, black here, is a dim green in it.
+// The ROM's expected.png is a photo, with line 0 lost in glare and one column a dim green.
 test "nba ppu greenswap" {
     const Colour = zba.Machine.Colour;
     const plain = [3]u16{ 0x001F, 0x03E0, 0x7C00 };

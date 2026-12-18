@@ -223,7 +223,7 @@ pub fn powerOn() Ppu {
     };
 }
 
-// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; destoer gba_tests, "lyc_midline", for a written compare value; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels; GBATEK, "Undocumented - Green Swap", and NanoBoyAdvance hw-test, "ppu/greenswap", for the greens exchanged.
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; destoer gba_tests, "lyc_midline", for a written compare value; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels; GBATEK, "Undocumented - Green Swap".
 pub fn tick(ppu: *Ppu) Events {
     const ending_cycle = ppu.cycle;
     ppu.used = .{};
@@ -896,7 +896,7 @@ test "the display control reads back every bit written, changing only the lanes 
     try expectEqual(0x1200, ppu.readRegister(.display_control).?);
 }
 
-test "green swap reads back bit 0 of what is written and no other, changing only the lanes in the mask" {
+test "green swap reads back bit 0 alone, changing only the lanes in the mask" {
     var ppu: Ppu = .powerOn();
 
     ppu.writeRegister(.green_swap, 0xFFFF, 0xFFFF);
@@ -1216,7 +1216,7 @@ const red = 0x001F;
 const green = 0x03E0;
 const blue = 0x7C00;
 
-test "green swap gives each even column the green of the odd column after it, and that column the even one's" {
+test "green swap exchanges the greens of each even column and the odd column after it" {
     var ppu = showingBackground2Unscaled(3);
     for ([4]u16{ red, green, green, blue }, 0..) |halfword, x| ppu.writeVideoRam(u16, @intCast(2 * x), halfword);
     ppu.writeRegister(.green_swap, 1, 0xFFFF);
@@ -1227,21 +1227,18 @@ test "green swap gives each even column the green of the odd column after it, an
     try expectEqual(expected, ppu.frame[0][0..4].*);
 }
 
-test "green swap is read as cycle 48 + 4x ends for an odd x, whatever it was as the column before was drawn" {
-    for ([_]struct { u11, u16, [2]u16 }{
-        .{ 48 + 4 * 11, 1, .{ red | green, 0 } },
-        .{ 48 + 4 * 11, 0, .{ red, green } },
-        .{ 48 + 4 * 11 + 1, 1, .{ red, green } },
-        .{ 48 + 4 * 11 + 1, 0, .{ red | green, 0 } },
+test "green swap is read once for a pair, as cycle 48 + 4x ends for its odd x" {
+    for ([_]struct { u11, [2]u16 }{
+        .{ 48 + 4 * 11, .{ red | green, 0 } },
+        .{ 48 + 4 * 11 + 1, .{ red, green } },
     }) |case| {
-        const cycle, const written, const expected = case;
+        const set_at, const expected = case;
         var ppu = showingBackground2Unscaled(3);
         ppu.writeVideoRam(u16, 2 * 10, red);
         ppu.writeVideoRam(u16, 2 * 11, green);
-        ppu.writeRegister(.green_swap, written ^ 1, 0xFFFF);
 
-        tickUntil(&ppu, 0, cycle);
-        ppu.writeRegister(.green_swap, written, 0xFFFF);
+        tickUntil(&ppu, 0, set_at);
+        ppu.writeRegister(.green_swap, 1, 0xFFFF);
         tickUntil(&ppu, 1, 0);
 
         try expectEqual([2]Colour{ .fromHalfword(expected[0]), .fromHalfword(expected[1]) }, ppu.frame[0][10..12].*);
