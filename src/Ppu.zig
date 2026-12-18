@@ -10,6 +10,7 @@ const Ppu = @This();
 
 display_control: DisplayControl,
 earlier_display_controls: [3]DisplayControl,
+green_swap: bool,
 display_status: DisplayStatus,
 vertical_count_match_rose: bool,
 line: u8,
@@ -58,6 +59,7 @@ const DisplayStatus = packed struct(u16) {
 // GBATEK, "GBA I/O Map".
 pub const Register = enum(u10) {
     display_control = 0x00,
+    green_swap = 0x02,
     display_status = 0x04,
     vertical_count = 0x06,
     background_0_control = 0x08,
@@ -198,6 +200,7 @@ pub fn powerOn() Ppu {
     return .{
         .display_control = @fromBackingInt(0),
         .earlier_display_controls = @splat(@fromBackingInt(0)),
+        .green_swap = false,
         .display_status = @fromBackingInt(0),
         .vertical_count_match_rose = false,
         .line = 0,
@@ -220,7 +223,7 @@ pub fn powerOn() Ppu {
     };
 }
 
-// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; destoer gba_tests, "lyc_midline", for a written compare value; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels.
+// NanoBoyAdvance hw-test, "ppu/status-irq-dma", for the line's events; destoer gba_tests, "lyc_midline", for a written compare value; NanoBoyAdvance hw-docs, "ppu/background" and "ppu/composite", for the pixels; GBATEK, "Undocumented - Green Swap", and NanoBoyAdvance hw-test, "ppu/greenswap", for the greens exchanged.
 pub fn tick(ppu: *Ppu) Events {
     const ending_cycle = ppu.cycle;
     ppu.used = .{};
@@ -243,7 +246,13 @@ pub fn tick(ppu: *Ppu) Events {
                 }
             },
             2 => if (is_drawn) {
-                ppu.frame[ppu.line][x] = ppu.finishPixel(x);
+                const row = &ppu.frame[ppu.line];
+                row[x] = ppu.finishPixel(x);
+                if (x % 2 == 1 and ppu.green_swap) {
+                    const left_green = row[x - 1].green;
+                    row[x - 1].green = row[x].green;
+                    row[x].green = left_green;
+                }
             },
             else => {},
         }
@@ -481,6 +490,7 @@ pub fn usedObjectAttributes(ppu: *const Ppu) bool {
 pub fn readRegister(ppu: *const Ppu, register: Register) ?u16 {
     return switch (register) {
         .display_control => @backingInt(ppu.display_control),
+        .green_swap => @intFromBool(ppu.green_swap),
         .display_status => @backingInt(ppu.display_status),
         .vertical_count => ppu.line,
         .background_0_control => @backingInt(ppu.backgrounds[0].control),
@@ -500,6 +510,7 @@ pub fn writeRegister(ppu: *Ppu, register: Register, value: u16, mask: u16) void 
     const background_3 = &ppu.affine_fetches[1];
     switch (register) {
         .display_control => ppu.display_control = @fromBackingInt(merged(@backingInt(ppu.display_control), value, mask)),
+        .green_swap => ppu.green_swap = merged(@intFromBool(ppu.green_swap), value, mask) & 1 != 0,
         .display_status => ppu.display_status = @fromBackingInt(merged(@backingInt(ppu.display_status), value, mask & 0xFF38)),
         .background_0_control => ppu.writeBackgroundControl(0, value, mask),
         .background_1_control => ppu.writeBackgroundControl(1, value, mask),
@@ -885,6 +896,17 @@ test "the display control reads back every bit written, changing only the lanes 
     try expectEqual(0x1200, ppu.readRegister(.display_control).?);
 }
 
+test "green swap reads back bit 0 of what is written and no other, changing only the lanes in the mask" {
+    var ppu: Ppu = .powerOn();
+
+    ppu.writeRegister(.green_swap, 0xFFFF, 0xFFFF);
+    try expectEqual(0x0001, ppu.readRegister(.green_swap).?);
+    ppu.writeRegister(.green_swap, 0x0000, 0xFF00);
+    try expectEqual(0x0001, ppu.readRegister(.green_swap).?);
+    ppu.writeRegister(.green_swap, 0xFF00, 0x00FF);
+    try expectEqual(0x0000, ppu.readRegister(.green_swap).?);
+}
+
 test "the palette reads back at every width, low byte first" {
     var ppu: Ppu = .powerOn();
 
@@ -1086,14 +1108,14 @@ test "power-on leaves the frame black and neither memory used" {
     try expectEqual(.{ false, false }, .{ ppu.usedPalette(), ppu.usedVideoRam(0) });
 }
 
-test "only the display control, the display status, the vertical count, the four background controls, the two window layer registers, the colour effects' control and the mix weights read back" {
+test "only the display control, green swap, the display status, the vertical count, the four background controls, the two window layer registers, the colour effects' control and the mix weights read back" {
     var ppu: Ppu = .powerOn();
 
     for (0..0x400) |offset| {
         const register: Register = @fromBackingInt(@as(u10, @intCast(offset)));
         ppu.writeRegister(register, 0xFFFF, 0xFFFF);
         const reads_back = switch (register) {
-            .display_control, .display_status, .vertical_count => true,
+            .display_control, .green_swap, .display_status, .vertical_count => true,
             .background_0_control, .background_1_control, .background_2_control, .background_3_control => true,
             .layers_inside_windows, .layers_outside_windows => true,
             .colour_effects_control, .colour_mix_weights => true,
@@ -1187,6 +1209,42 @@ test "forced blank draws white and uses neither memory" {
 
         try expectEqual(@as(Frame, @splat(@splat(.white))), ppu.frame);
         try expectEqual(MemoriesUsed{}, used);
+    }
+}
+
+const red = 0x001F;
+const green = 0x03E0;
+const blue = 0x7C00;
+
+test "green swap gives each even column the green of the odd column after it, and that column the even one's" {
+    var ppu = showingBackground2Unscaled(3);
+    for ([4]u16{ red, green, green, blue }, 0..) |halfword, x| ppu.writeVideoRam(u16, @intCast(2 * x), halfword);
+    ppu.writeRegister(.green_swap, 1, 0xFFFF);
+
+    tickUntil(&ppu, 1, 0);
+
+    const expected = [4]Colour{ .fromHalfword(red | green), .black, .black, .fromHalfword(blue | green) };
+    try expectEqual(expected, ppu.frame[0][0..4].*);
+}
+
+test "green swap is read as cycle 48 + 4x ends for an odd x, whatever it was as the column before was drawn" {
+    for ([_]struct { u11, u16, [2]u16 }{
+        .{ 48 + 4 * 11, 1, .{ red | green, 0 } },
+        .{ 48 + 4 * 11, 0, .{ red, green } },
+        .{ 48 + 4 * 11 + 1, 1, .{ red, green } },
+        .{ 48 + 4 * 11 + 1, 0, .{ red | green, 0 } },
+    }) |case| {
+        const cycle, const written, const expected = case;
+        var ppu = showingBackground2Unscaled(3);
+        ppu.writeVideoRam(u16, 2 * 10, red);
+        ppu.writeVideoRam(u16, 2 * 11, green);
+        ppu.writeRegister(.green_swap, ~written, 0xFFFF);
+
+        tickUntil(&ppu, 0, cycle);
+        ppu.writeRegister(.green_swap, written, 0xFFFF);
+        tickUntil(&ppu, 1, 0);
+
+        try expectEqual([2]Colour{ .fromHalfword(expected[0]), .fromHalfword(expected[1]) }, ppu.frame[0][10..12].*);
     }
 }
 
