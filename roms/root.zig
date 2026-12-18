@@ -826,6 +826,23 @@ test "nba ppu bgx" {
     try std.testing.expectEqual(expected, try frameAfter(@embedFile("nba/bgx.gba"), 10));
 }
 
+// The ROM's expected.png is a photo, with line 0 lost in glare and one column a dim green.
+test "nba ppu greenswap" {
+    const Colour = zba.Machine.Colour;
+    const plain = [3]u16{ 0x001F, 0x03E0, 0x7C00 };
+    const swapped = [6]u16{ 0x03FF, 0x0000, 0x7C00, 0x001F, 0x0000, 0x7FE0 };
+    const dim_column = 85;
+    var expected: [240]Colour = undefined;
+    for (&expected, 0..) |*colour, x| colour.* = .fromHalfword(if (x < dim_column) swapped[x % 6] else plain[x % 3]);
+
+    const frame = try frameAfter(@embedFile("nba/greenswap.gba"), 11);
+
+    for (frame[1..]) |*line| {
+        try std.testing.expectEqualSlices(Colour, expected[0..dim_column], line[0..dim_column]);
+        try std.testing.expectEqualSlices(Colour, expected[dim_column + 1 ..], line[dim_column + 1 ..]);
+    }
+}
+
 test "jsmolka ppu stripes" {
     var expected: zba.Machine.Frame = undefined;
     for (&expected) |*row| {
