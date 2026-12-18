@@ -826,19 +826,20 @@ test "nba ppu bgx" {
     try std.testing.expectEqual(expected, try frameAfter(@embedFile("nba/bgx.gba"), 10));
 }
 
-// The ROM's expected.png is a photo of a GBA SP: its line 0 is lost in glare, and column 85, where the ROM's last write lands, is a dim green in it that no whole pixel shows.
+// The ROM clears green swap partway along each line. Its expected.png is a photo of a GBA SP: line 0 is lost in glare, and the dim column, black here, is a dim green in it.
 test "nba ppu greenswap" {
     const Colour = zba.Machine.Colour;
     const plain = [3]u16{ 0x001F, 0x03E0, 0x7C00 };
     const swapped = [6]u16{ 0x03FF, 0x0000, 0x7C00, 0x001F, 0x0000, 0x7FE0 };
+    const dim_column = 85;
     var expected: [240]Colour = undefined;
-    for (&expected, 0..) |*colour, x| colour.* = .fromHalfword(if (x < 85) swapped[x % 6] else plain[x % 3]);
+    for (&expected, 0..) |*colour, x| colour.* = .fromHalfword(if (x < dim_column) swapped[x % 6] else plain[x % 3]);
 
     const frame = try frameAfter(@embedFile("nba/greenswap.gba"), 11);
 
     for (frame[1..]) |*line| {
-        try std.testing.expectEqualSlices(Colour, expected[0..85], line[0..85]);
-        try std.testing.expectEqualSlices(Colour, expected[86..], line[86..]);
+        try std.testing.expectEqualSlices(Colour, expected[0..dim_column], line[0..dim_column]);
+        try std.testing.expectEqualSlices(Colour, expected[dim_column + 1 ..], line[dim_column + 1 ..]);
     }
 }
 
