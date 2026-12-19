@@ -3,8 +3,9 @@ const Keypad = @This();
 
 held: Keys,
 interrupt_control: InterruptControl,
-condition_met: bool,
+requesting: bool,
 
+// GBATEK, "GBA Keypad Input".
 pub const Keys = packed struct(u10) {
     a: bool = false,
     b: bool = false,
@@ -18,7 +19,6 @@ pub const Keys = packed struct(u10) {
     l: bool = false,
 };
 
-// GBATEK, "GBA Keypad Input".
 const InterruptControl = packed struct(u16) {
     selected: Keys,
     unused: u4,
@@ -27,7 +27,7 @@ const InterruptControl = packed struct(u16) {
 };
 
 pub fn powerOn() Keypad {
-    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .condition_met = false };
+    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .requesting = false };
 }
 
 pub fn input(keypad: *const Keypad) u16 {
@@ -43,19 +43,25 @@ pub fn writeControl(keypad: *Keypad, value: u16, mask: u16) void {
     keypad.interrupt_control.unused = 0;
 }
 
-// DenSinH/AGSTests, "interrupts": a write that makes the condition met raises the interrupt with no key changing.
 pub fn tick(keypad: *Keypad) bool {
-    const was_met = keypad.condition_met;
+    const was_requesting = keypad.requesting;
     const held = @backingInt(keypad.held);
     const selected = @backingInt(keypad.interrupt_control.selected);
-    keypad.condition_met = keypad.interrupt_control.enabled and switch (keypad.interrupt_control.condition) {
+    keypad.requesting = keypad.interrupt_control.enabled and switch (keypad.interrupt_control.condition) {
         .any_selected => held & selected != 0,
         .all_selected => held & selected == selected,
     };
-    return keypad.condition_met and !was_met;
+    return keypad.requesting and !was_requesting;
 }
 
 const expectEqual = std.testing.expectEqual;
+
+fn raisedWith(control_written: u16, held: Keys) bool {
+    var keypad: Keypad = .powerOn();
+    keypad.held = held;
+    keypad.writeControl(control_written, 0xFFFF);
+    return keypad.tick();
+}
 
 test "with no key held the input register reads 0x03FF" {
     const keypad: Keypad = .powerOn();
@@ -92,34 +98,39 @@ test "keys held together clear all their bits" {
     try expectEqual(0x01F6, keypad.input());
 }
 
-fn raisedWith(control_written: u16, held: Keys) bool {
+test "the control register reads back its unused bits as zero" {
     var keypad: Keypad = .powerOn();
-    keypad.held = held;
-    keypad.writeControl(control_written, 0xFFFF);
-    return keypad.tick();
+
+    keypad.writeControl(0xFFFF, 0xFFFF);
+
+    try expectEqual(0xC3FF, keypad.control());
 }
 
-test "the control register reads back all but bits 10 to 13, a write changing only the lanes in the mask" {
+test "a control write changes only the lanes in its mask" {
     var keypad: Keypad = .powerOn();
+    keypad.writeControl(0x4003, 0xFFFF);
 
     keypad.writeControl(0xFFFF, 0xFF00);
-    try expectEqual(0xC300, keypad.control());
-
-    keypad.writeControl(0xFFFF, 0x00FF);
-    try expectEqual(0xC3FF, keypad.control());
+    try expectEqual(0xC303, keypad.control());
+    keypad.writeControl(0x0080, 0x00FF);
+    try expectEqual(0xC380, keypad.control());
 }
 
 test "with bit 15 clear the interrupt is raised by any selected key held" {
     try expectEqual(true, raisedWith(0x4003, .{ .a = true }));
     try expectEqual(false, raisedWith(0x4003, .{ .select = true }));
-    try expectEqual(false, raisedWith(0x4000, .{ .a = true }));
 }
 
 test "with bit 15 set the interrupt is raised by every selected key held, whatever else is held" {
     try expectEqual(true, raisedWith(0xC003, .{ .a = true, .b = true }));
     try expectEqual(true, raisedWith(0xC003, .{ .a = true, .b = true, .up = true }));
     try expectEqual(false, raisedWith(0xC003, .{ .a = true }));
+}
+
+// DenSinH/AGSTests, "interrupts".
+test "with no key selected the interrupt is raised with bit 15 set and never with it clear" {
     try expectEqual(true, raisedWith(0xC000, .{}));
+    try expectEqual(false, raisedWith(0x4000, .{ .a = true }));
 }
 
 test "no interrupt is raised with bit 14 clear" {
@@ -128,14 +139,21 @@ test "no interrupt is raised with bit 14 clear" {
 }
 
 test "the interrupt is raised as its condition becomes met, and not again until the condition has lapsed" {
+    const cases = [_]struct { bool, bool }{
+        .{ false, false },
+        .{ true, true },
+        .{ true, false },
+        .{ false, false },
+        .{ true, true },
+        .{ true, false },
+    };
     var keypad: Keypad = .powerOn();
     keypad.writeControl(0x4001, 0xFFFF);
-    var raised: [6]bool = undefined;
 
-    for (&raised, [6]bool{ false, true, true, false, true, true }) |*raised_this_cycle, a_held| {
+    for (cases) |case| {
+        const a_held, const raised = case;
         keypad.held = .{ .a = a_held };
-        raised_this_cycle.* = keypad.tick();
-    }
 
-    try expectEqual([6]bool{ false, true, false, false, true, false }, raised);
+        try expectEqual(raised, keypad.tick());
+    }
 }

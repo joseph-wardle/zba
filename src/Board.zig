@@ -2137,11 +2137,11 @@ test "the key input register reads the keypad, and a write to it changes nothing
 test "the key control register reads back, and the keypad's interrupt sets bit 12 of the interrupt flags" {
     const key_control_address = 0x0400_0132;
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.keypad.held = .{ .a = true };
 
-    board.write(u16, key_control_address, .nonsequential, 0xC000);
-    for (0..2) |_| board.internal();
+    board.write(u16, key_control_address, .nonsequential, 0x4001);
 
-    try expectEqual(0xC000, board.read(u16, key_control_address, .nonsequential));
+    try expectEqual(0x4001, board.read(u16, key_control_address, .nonsequential));
     try expectEqual(0x1000, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
