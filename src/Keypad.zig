@@ -102,11 +102,11 @@ fn raisedWith(control_written: u16, held: Keys) bool {
 test "the control register reads back all but bits 10 to 13, a write changing only the lanes in the mask" {
     var keypad: Keypad = .powerOn();
 
-    keypad.writeControl(0xFFFF, 0xFFFF);
-    try expectEqual(0xC3FF, keypad.control());
-
-    keypad.writeControl(0x0000, 0x00FF);
+    keypad.writeControl(0xFFFF, 0xFF00);
     try expectEqual(0xC300, keypad.control());
+
+    keypad.writeControl(0xFFFF, 0x00FF);
+    try expectEqual(0xC3FF, keypad.control());
 }
 
 test "with bit 15 clear the interrupt is raised by any selected key held" {
