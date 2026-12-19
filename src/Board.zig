@@ -147,6 +147,7 @@ fn tick(board: *Board) void {
         .vertical_count_match = video.interrupts.vertical_count_match,
         .timers = timer_interrupts,
         .dma = dma_interrupts,
+        .keypad = board.keypad.tick(),
     });
     board.cartridge_bus.tick();
     board.save_memory.tick();
@@ -401,6 +402,7 @@ const Register = enum(u10) {
     timer_3_counter = 0x10C,
     timer_3_control = 0x10E,
     key_input = 0x130,
+    key_control = 0x132,
     interrupt_enable = 0x200,
     interrupt_flags = 0x202,
     wait_control = 0x204,
@@ -433,6 +435,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
         .timer_3_counter => board.timers.counter(3),
         .timer_3_control => board.timers.control(3),
         .key_input => board.keypad.input(),
+        .key_control => board.keypad.control(),
         .interrupt_enable => board.interrupts.enabled(),
         .interrupt_flags => board.interrupts.flags(),
         .wait_control => board.cartridge_bus.waitControl(),
@@ -479,6 +482,7 @@ fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
         .timer_2_control => board.timers.writeControl(2, value, mask),
         .timer_3_counter => board.timers.writeReload(3, value, mask),
         .timer_3_control => board.timers.writeControl(3, value, mask),
+        .key_control => board.keypad.writeControl(value, mask),
         .interrupt_enable => board.interrupts.writeEnabled(value, mask),
         .interrupt_flags => board.interrupts.acknowledge(value, mask),
         .wait_control => board.cartridge_bus.writeWaitControl(value, mask),
@@ -2128,6 +2132,17 @@ test "the key input register reads the keypad, and a write to it changes nothing
     try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
     board.write(u16, key_input_address, .nonsequential, 0x0000);
     try expectEqual(0x03FE, board.read(u16, key_input_address, .nonsequential));
+}
+
+test "the key control register reads back, and the keypad's interrupt sets bit 12 of the interrupt flags" {
+    const key_control_address = 0x0400_0132;
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.keypad.held = .{ .a = true };
+
+    board.write(u16, key_control_address, .nonsequential, 0x4001);
+
+    try expectEqual(0x4001, board.read(u16, key_control_address, .nonsequential));
+    try expectEqual(0x1000, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
 test "a video register that does not read back reads open bus, and so does the space after the video registers" {
