@@ -102,7 +102,7 @@ pub fn sample(apu: *const Apu, number: u1) i8 {
     return apu.fifos[number].sample;
 }
 
-// alyosha-tas gba-tests, fifo_dma/fifo_4, for a refill wanted before the word is taken, whatever the output bits.
+// alyosha-tas gba-tests, fifo_dma/fifo_4, for a refill wanted before the word is taken.
 pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
     if (!apu.enabled) return 0;
     var refills_wanted: u2 = 0;

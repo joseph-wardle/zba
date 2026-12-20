@@ -2185,19 +2185,25 @@ test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halve
 }
 
 test "a FIFO whose timer overflows is refilled by its transfer channel and plays what was moved" {
-    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
-    board.write(u32, 0x0200_0000, .nonsequential, 0x0403_0201);
-    board.write(u32, 0x0400_0084, .nonsequential, 0x0000_0080);
-    board.write(u32, 0x0400_00BC, .nonsequential, 0x0200_0000);
-    board.write(u32, 0x0400_00C0, .nonsequential, 0x0400_00A0);
-    board.write(u32, 0x0400_00C4, .nonsequential, 0xB000_0000);
+    for ([_]struct { fifo: u1, fifo_address: u32, channel_address: u32 }{
+        .{ .fifo = 0, .fifo_address = 0x0400_00A0, .channel_address = 0x0400_00BC },
+        .{ .fifo = 1, .fifo_address = 0x0400_00A4, .channel_address = 0x0400_00C8 },
+    }) |row| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+        board.write(u32, 0x0200_0000, .nonsequential, 0x0403_0201);
+        board.write(u32, 0x0400_0084, .nonsequential, 0x0000_0080);
+        board.write(u32, row.channel_address, .nonsequential, 0x0200_0000);
+        board.write(u32, row.channel_address + 4, .nonsequential, row.fifo_address);
+        board.write(u32, row.channel_address + 8, .nonsequential, 0xB000_0000);
 
-    board.write(u32, timer_0_address, .nonsequential, 0x0080_FFC0);
-    for (0..64 + 32) |_| board.internal();
-    try expectEqual(0, board.apu.sample(0));
-    for (0..64) |_| board.internal();
+        board.write(u32, timer_0_address, .nonsequential, 0x0080_FFC0);
+        for (0..64 + 32) |_| board.internal();
+        try expectEqual(.{ 0, 0 }, .{ board.apu.sample(0), board.apu.sample(1) });
+        for (0..64) |_| board.internal();
 
-    try expectEqual(1, board.apu.sample(0));
+        try expectEqual(1, board.apu.sample(row.fifo));
+        try expectEqual(0, board.apu.sample(~row.fifo));
+    }
 }
 
 test "the FIFO registers read open bus" {
