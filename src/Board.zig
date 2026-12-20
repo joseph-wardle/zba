@@ -6,6 +6,7 @@ const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
 const Ppu = @import("Ppu.zig");
 const Keypad = @import("Keypad.zig");
+const Apu = @import("Apu.zig");
 const SaveMemory = @import("SaveMemory.zig");
 const Board = @This();
 
@@ -24,6 +25,7 @@ interrupts: Interrupts,
 dma: Dma,
 ppu: Ppu,
 keypad: Keypad,
+apu: Apu,
 post_boot_flag: bool,
 halted: bool,
 on_board_ram: [256 * 1024]u8,
@@ -48,6 +50,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .dma = .powerOn(),
         .ppu = .powerOn(),
         .keypad = .powerOn(),
+        .apu = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
         .on_board_ram = @splat(0),
@@ -369,6 +372,12 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
+    tone_mix = 0x80,
+    direct_sound_control = 0x82,
+    sound_status = 0x84,
+    beside_sound_status = 0x86,
+    sound_bias = 0x88,
+    beside_sound_bias = 0x8A,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -422,6 +431,11 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
     const open_bus: u16 = @truncate(board.bus_latch >> laneShift(aligned));
     if (Ppu.Register.at(aligned)) |register| return board.ppu.readRegister(register) orelse open_bus;
     return switch (Register.at(aligned)) {
+        .tone_mix => board.apu.toneMix(),
+        .direct_sound_control => board.apu.directSoundControl(),
+        .sound_status => board.apu.status(),
+        .sound_bias => board.apu.bias(),
+        .beside_sound_status, .beside_sound_bias => 0,
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -450,6 +464,10 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     if (Ppu.Register.at(aligned)) |register| return board.writeVideoRegister(register, value, mask);
     switch (Register.at(aligned)) {
+        .tone_mix => board.apu.writeToneMix(value, mask),
+        .direct_sound_control => board.apu.writeDirectSoundControl(value, mask),
+        .sound_status => board.apu.writeStatus(value, mask),
+        .sound_bias => board.apu.writeBias(value, mask),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -2143,6 +2161,18 @@ test "the key control register reads back, and the keypad's interrupt sets bit 1
 
     try expectEqual(0x4001, board.read(u16, key_control_address, .nonsequential));
     try expectEqual(0x1000, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halves beside the status and bias registers read zero" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+
+    board.write(u32, 0x0400_0084, .nonsequential, 0xFFFF_0080);
+    board.write(u32, 0x0400_0080, .nonsequential, 0x0304_1200);
+    board.write(u32, 0x0400_0088, .nonsequential, 0xFFFF_4200);
+
+    try expectEqual(0x0304_1200, board.read(u32, 0x0400_0080, .nonsequential));
+    try expectEqual(0x0000_0080, board.read(u32, 0x0400_0084, .nonsequential));
+    try expectEqual(0x0000_4200, board.read(u32, 0x0400_0088, .nonsequential));
 }
 
 test "a video register that does not read back reads open bus, and so does the space after the video registers" {
