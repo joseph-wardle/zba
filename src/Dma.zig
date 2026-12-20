@@ -920,7 +920,6 @@ test "a repeating channel retakes its destination only with step setting 3, as w
     }
 }
 
-// NBA hw-test, ppu/status-irq-dma.
 test "a refill wanted by FIFO A starts channel 1 and by FIFO B channel 2, each only if set to special" {
     for ([_]struct { refills_wanted: u2, number: u2, start: u16, starts: bool }{
         .{ .refills_wanted = 0b01, .number = 1, .start = at_special, .starts = true },

@@ -2,7 +2,7 @@ const std = @import("std");
 const Apu = @This();
 
 tone_mix: u16,
-direct_sound: u16,
+direct_sound_control: u16,
 enabled: bool,
 output_bias: u16,
 fifos: [2]Fifo,
@@ -27,12 +27,12 @@ const Fifo = struct {
         slot.* = (slot.* & ~mask) | (value & mask);
         if (mask & 0xFF00_0000 == 0) return;
 
-        if (fifo.queued == capacity) return fifo.empty();
+        if (fifo.queued == capacity) return fifo.emptyQueue();
         fifo.queued += 1;
         fifo.write_position = (fifo.write_position + 1) % capacity;
     }
 
-    fn empty(fifo: *Fifo) void {
+    fn emptyQueue(fifo: *Fifo) void {
         fifo.queued = 0;
     }
 
@@ -51,7 +51,7 @@ const Fifo = struct {
 };
 
 pub fn powerOn() Apu {
-    return .{ .tone_mix = 0, .direct_sound = 0, .enabled = false, .output_bias = 0, .fifos = @splat(.powerOn()) };
+    return .{ .tone_mix = 0, .direct_sound_control = 0, .enabled = false, .output_bias = 0, .fifos = @splat(.powerOn()) };
 }
 
 pub fn toneMix(apu: *const Apu) u16 {
@@ -64,14 +64,14 @@ pub fn writeToneMix(apu: *Apu, value: u16, mask: u16) void {
 }
 
 pub fn directSoundControl(apu: *const Apu) u16 {
-    return apu.direct_sound;
+    return apu.direct_sound_control;
 }
 
 // GBATEK, "GBA Sound Control Registers".
 pub fn writeDirectSoundControl(apu: *Apu, value: u16, mask: u16) void {
-    apu.direct_sound = merged(apu.direct_sound, value, mask) & 0x770F;
-    if (value & mask & 0x0800 != 0) apu.fifos[0].empty();
-    if (value & mask & 0x8000 != 0) apu.fifos[1].empty();
+    apu.direct_sound_control = merged(apu.direct_sound_control, value, mask) & 0x770F;
+    if (value & mask & 0x0800 != 0) apu.fifos[0].emptyQueue();
+    if (value & mask & 0x8000 != 0) apu.fifos[1].emptyQueue();
 }
 
 pub fn status(apu: *const Apu) u16 {
@@ -82,7 +82,7 @@ pub fn writeStatus(apu: *Apu, value: u16, mask: u16) void {
     apu.enabled = merged(apu.status(), value, mask) & 0x0080 != 0;
     if (apu.enabled) return;
     apu.tone_mix = 0;
-    for (&apu.fifos) |*fifo| fifo.empty();
+    for (&apu.fifos) |*fifo| fifo.emptyQueue();
 }
 
 pub fn bias(apu: *const Apu) u16 {
@@ -107,7 +107,7 @@ pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
     if (!apu.enabled) return 0;
     var refills_wanted: u2 = 0;
     for (&apu.fifos, 0..) |*fifo, number| {
-        const timer: u1 = @truncate(apu.direct_sound >> @intCast(10 + 4 * number));
+        const timer: u1 = @truncate(apu.direct_sound_control >> @intCast(10 + 4 * number));
         if (timers_overflowed >> timer & 1 == 0) continue;
         if (fifo.queued <= 3) refills_wanted |= @as(u2, 1) << @intCast(number);
         fifo.play();
@@ -309,6 +309,17 @@ test "a write to a FIFO holding seven words empties it and is lost" {
     try expectEqual(0, played(&apu, 0));
 }
 
+test "a word written once the first of seven is being played is played after the other six" {
+    var apu = switchedOn();
+    for (1..8) |word| apu.writeFifo(0, @intCast(word), 0xFFFF_FFFF);
+    _ = played(&apu, 0);
+
+    apu.writeFifo(0, 0x0000_0008, 0xFFFF_FFFF);
+    for (0..3 + 4 * 6) |_| _ = played(&apu, 0);
+
+    try expectEqual(8, played(&apu, 0));
+}
+
 test "bit 11 of a direct sound control write empties FIFO A's queue and bit 15 FIFO B's, leaving the word being played" {
     for ([_]struct { reset: u16, emptied: u1 }{ .{ .reset = 0x0800, .emptied = 0 }, .{ .reset = 0x8000, .emptied = 1 } }) |row| {
         var apu = switchedOn();
@@ -319,9 +330,9 @@ test "bit 11 of a direct sound control write empties FIFO A's queue and bit 15 F
         _ = apu.tick(timer_0_overflowed);
 
         apu.writeDirectSoundControl(row.reset, 0xFFFF);
-        for (0..3) |_| _ = apu.tick(timer_0_overflowed);
-        try expectEqual(.{ 0, 0 }, .{ apu.sample(0), apu.sample(1) });
         _ = apu.tick(timer_0_overflowed);
+        try expectEqual(.{ 2, 2 }, .{ apu.sample(0), apu.sample(1) });
+        for (0..3) |_| _ = apu.tick(timer_0_overflowed);
 
         try expectEqual(0, apu.sample(row.emptied));
         try expectEqual(3, apu.sample(~row.emptied));

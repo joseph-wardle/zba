@@ -53,9 +53,9 @@ pub fn writeControl(timers: *Timers, number: u2, value: u16, mask: u16) void {
 
 const prescaler_masks = [4]u64{ 0, 63, 255, 1023 };
 
-// NBA hw-test, "timer/start-stop" and "timer/reload": a write is obeyed from the second cycle after it lands.
 pub const Events = struct { overflowed: u4 = 0, interrupts: u4 = 0 };
 
+// NBA hw-test, "timer/start-stop" and "timer/reload": a write is obeyed from the second cycle after it lands.
 pub fn tick(timers: *Timers, cycle: u64) Events {
     var events: Events = .{};
     var lower_overflowed = false;
