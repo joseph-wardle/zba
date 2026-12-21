@@ -53,9 +53,11 @@ pub fn writeControl(timers: *Timers, number: u2, value: u16, mask: u16) void {
 
 const prescaler_masks = [4]u64{ 0, 63, 255, 1023 };
 
+pub const Events = struct { overflowed: u4 = 0, interrupts: u4 = 0 };
+
 // NBA hw-test, "timer/start-stop" and "timer/reload": a write is obeyed from the second cycle after it lands.
-pub fn tick(timers: *Timers, cycle: u64) u4 {
-    var interrupt_requests: u4 = 0;
+pub fn tick(timers: *Timers, cycle: u64) Events {
+    var events: Events = .{};
     var lower_overflowed = false;
     for (&timers.all, 0..) |*timer, number| {
         const in_force = timer.in_force;
@@ -63,7 +65,9 @@ pub fn tick(timers: *Timers, cycle: u64) u4 {
         const counts = in_force.control.enabled and clocked;
         timer.counter +%= @intFromBool(counts);
         lower_overflowed = counts and timer.counter == 0;
-        if (lower_overflowed and in_force.control.interrupt_enabled) interrupt_requests |= @as(u4, 1) << @intCast(number);
+        const own_bit = @as(u4, 1) << @intCast(number);
+        if (lower_overflowed) events.overflowed |= own_bit;
+        if (lower_overflowed and in_force.control.interrupt_enabled) events.interrupts |= own_bit;
         if (lower_overflowed) timer.counter = in_force.reload;
         // NBA hw-test, "timer/tick-before-reload": a starting timer counts before it loads.
         if (timer.starting) timer.counter = in_force.reload;
@@ -71,7 +75,7 @@ pub fn tick(timers: *Timers, cycle: u64) u4 {
         timer.starting = timer.written.control.enabled and !in_force.control.enabled;
         timer.in_force = timer.written;
     }
-    return interrupt_requests;
+    return events;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -346,9 +350,9 @@ test "a starting timer counts before it loads: a stale 0xFFFF overflows, interru
     tickTimes(&timers, 2);
 
     timers.writeControl(0, enabled | interrupt_enabled, 0xFFFF);
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
     try expectEqual(.{ 0xFFFF, 0 }, .{ timers.counter(0), timers.counter(1) });
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
+    try expectEqual(0b0001, timers.tick(unaligned_cycle).interrupts);
     try expectEqual(.{ 0x1234, 1 }, .{ timers.counter(0), timers.counter(1) });
 }
 
@@ -434,13 +438,13 @@ test "a timer overflowing with its interrupt enabled requests one in that cycle 
     timers.writeControl(0, enabled | interrupt_enabled, 0xFFFF);
     tickTimes(&timers, 2);
 
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0001, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0001, timers.tick(unaligned_cycle).interrupts);
 }
 
-test "only the timer whose interrupt is enabled requests one, on its own bit" {
+test "every timer reports its overflow, and only the one whose interrupt is enabled requests one, on its own bit" {
     for (0..4) |requesting| {
         var timers: Timers = .powerOn();
         for (0..4) |number| {
@@ -449,7 +453,7 @@ test "only the timer whose interrupt is enabled requests one, on its own bit" {
         }
         tickTimes(&timers, 2);
 
-        try expectEqual(@as(u4, 1) << @intCast(requesting), timers.tick(unaligned_cycle));
+        try expectEqual(Events{ .overflowed = 0b1111, .interrupts = @as(u4, 1) << @intCast(requesting) }, timers.tick(unaligned_cycle));
     }
 }
 
@@ -461,8 +465,8 @@ test "a cascade timer requests its interrupt in the cycle the timer below overfl
     timers.writeControl(1, enabled | cascade | interrupt_enabled, 0xFFFF);
     tickTimes(&timers, 2);
 
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-    try expectEqual(0b0010, timers.tick(unaligned_cycle));
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0010, timers.tick(unaligned_cycle).interrupts);
 }
 
 test "a cascade timer that counts without overflowing requests no interrupt" {
@@ -472,7 +476,7 @@ test "a cascade timer that counts without overflowing requests no interrupt" {
     timers.writeControl(1, enabled | cascade | interrupt_enabled, 0xFFFF);
     tickTimes(&timers, 2);
 
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
     try expectEqual(1, timers.counter(1));
 }
 
@@ -483,10 +487,10 @@ test "an interrupt enable bit is obeyed from the second cycle after its write" {
     tickTimes(&timers, 2);
 
     timers.writeControl(0, enabled | interrupt_enabled, 0xFFFF);
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0001, timers.tick(unaligned_cycle).interrupts);
 
     timers.writeControl(0, enabled, 0xFFFF);
-    try expectEqual(0b0001, timers.tick(unaligned_cycle));
-    try expectEqual(0b0000, timers.tick(unaligned_cycle));
+    try expectEqual(0b0001, timers.tick(unaligned_cycle).interrupts);
+    try expectEqual(0b0000, timers.tick(unaligned_cycle).interrupts);
 }

@@ -91,6 +91,13 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/DMA_Outside_Bios_Bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/DMA_Outside_Bios_Bus.gba") });
     roms.addAnonymousImport("alyosha/LDRSH_misaligned.gba", .{ .root_source_file = alyosha.path(b, "Bus/LDRSH_misaligned.gba") });
     roms.addAnonymousImport("alyosha/Unused_location_update_bus.gba", .{ .root_source_file = alyosha.path(b, "Bus/Unused_location_update_bus.gba") });
+    roms.addAnonymousImport("alyosha/fifo_2.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_2.gba") });
+    roms.addAnonymousImport("alyosha/fifo_3.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_3.gba") });
+    roms.addAnonymousImport("alyosha/fifo_4.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_4.gba") });
+    roms.addAnonymousImport("alyosha/fifo_5.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_5.gba") });
+    roms.addAnonymousImport("alyosha/fifo_dma_disable_3.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_dma_disable_3.gba") });
+    roms.addAnonymousImport("alyosha/fifo_dma_disable_4.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_dma_disable_4.gba") });
+    roms.addAnonymousImport("alyosha/fifo_dma_disable_5.gba", .{ .root_source_file = alyosha.path(b, "fifo_dma/fifo_dma_disable_5.gba") });
     roms.addAnonymousImport("alyosha/prefetcher_dma.gba", .{ .root_source_file = alyosha.path(b, "prefetcher/prefetcher_dma.gba") });
     roms.addAnonymousImport("alyosha/dma_long.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_long.gba") });
     roms.addAnonymousImport("alyosha/dma_from_bios.gba", .{ .root_source_file = alyosha.path(b, "timing/dma_from_bios.gba") });

@@ -6,6 +6,7 @@ const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
 const Ppu = @import("Ppu.zig");
 const Keypad = @import("Keypad.zig");
+const Apu = @import("Apu.zig");
 const SaveMemory = @import("SaveMemory.zig");
 const Board = @This();
 
@@ -24,6 +25,7 @@ interrupts: Interrupts,
 dma: Dma,
 ppu: Ppu,
 keypad: Keypad,
+apu: Apu,
 post_boot_flag: bool,
 halted: bool,
 on_board_ram: [256 * 1024]u8,
@@ -48,6 +50,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .dma = .powerOn(),
         .ppu = .powerOn(),
         .keypad = .powerOn(),
+        .apu = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
         .on_board_ram = @splat(0),
@@ -138,14 +141,15 @@ fn transferCycle(board: *Board) void {
 }
 
 fn tick(board: *Board) void {
-    const timer_interrupts = board.timers.tick(board.cycles);
+    const timers = board.timers.tick(board.cycles);
+    const refills_wanted = board.apu.tick(timers.overflowed);
     const video = board.ppu.tick();
-    const dma_interrupts = board.dma.tick(video.dma_signal, board.transferWaits());
+    const dma_interrupts = board.dma.tick(video.dma_signal, refills_wanted, board.transferWaits());
     board.interrupts.tick(.{
         .vertical_blank = video.interrupts.vertical_blank,
         .horizontal_blank = video.interrupts.horizontal_blank,
         .vertical_count_match = video.interrupts.vertical_count_match,
-        .timers = timer_interrupts,
+        .timers = timers.interrupts,
         .dma = dma_interrupts,
         .keypad = board.keypad.tick(),
     });
@@ -369,6 +373,16 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
+    tone_mix = 0x80,
+    direct_sound_control = 0x82,
+    sound_status = 0x84,
+    beside_sound_status = 0x86,
+    sound_bias = 0x88,
+    beside_sound_bias = 0x8A,
+    fifo_a_low = 0xA0,
+    fifo_a_high = 0xA2,
+    fifo_b_low = 0xA4,
+    fifo_b_high = 0xA6,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -422,6 +436,11 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
     const open_bus: u16 = @truncate(board.bus_latch >> laneShift(aligned));
     if (Ppu.Register.at(aligned)) |register| return board.ppu.readRegister(register) orelse open_bus;
     return switch (Register.at(aligned)) {
+        .tone_mix => board.apu.toneMix(),
+        .direct_sound_control => board.apu.directSoundControl(),
+        .sound_status => board.apu.status(),
+        .sound_bias => board.apu.bias(),
+        .beside_sound_status, .beside_sound_bias => 0,
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -450,6 +469,14 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     if (Ppu.Register.at(aligned)) |register| return board.writeVideoRegister(register, value, mask);
     switch (Register.at(aligned)) {
+        .tone_mix => board.apu.writeToneMix(value, mask),
+        .direct_sound_control => board.apu.writeDirectSoundControl(value, mask),
+        .sound_status => board.apu.writeStatus(value, mask),
+        .sound_bias => board.apu.writeBias(value, mask),
+        .fifo_a_low => board.apu.writeFifo(0, value, mask),
+        .fifo_a_high => board.apu.writeFifo(0, @as(u32, value) << 16, @as(u32, mask) << 16),
+        .fifo_b_low => board.apu.writeFifo(1, value, mask),
+        .fifo_b_high => board.apu.writeFifo(1, @as(u32, value) << 16, @as(u32, mask) << 16),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -2143,6 +2170,50 @@ test "the key control register reads back, and the keypad's interrupt sets bit 1
 
     try expectEqual(0x4001, board.read(u16, key_control_address, .nonsequential));
     try expectEqual(0x1000, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halves beside the status and bias registers read zero" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+
+    board.write(u32, 0x0400_0084, .nonsequential, 0xFFFF_0080);
+    board.write(u32, 0x0400_0080, .nonsequential, 0x0304_1200);
+    board.write(u32, 0x0400_0088, .nonsequential, 0xFFFF_4200);
+
+    try expectEqual(0x0304_1200, board.read(u32, 0x0400_0080, .nonsequential));
+    try expectEqual(0x0000_0080, board.read(u32, 0x0400_0084, .nonsequential));
+    try expectEqual(0x0000_4200, board.read(u32, 0x0400_0088, .nonsequential));
+}
+
+test "a FIFO whose timer overflows is refilled by its transfer channel and plays what was moved" {
+    for ([_]struct { fifo: u1, fifo_address: u32, channel_address: u32 }{
+        .{ .fifo = 0, .fifo_address = 0x0400_00A0, .channel_address = 0x0400_00BC },
+        .{ .fifo = 1, .fifo_address = 0x0400_00A4, .channel_address = 0x0400_00C8 },
+    }) |row| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+        board.write(u32, 0x0200_0000, .nonsequential, 0x0403_0201);
+        board.write(u32, 0x0400_0084, .nonsequential, 0x0000_0080);
+        board.write(u32, row.channel_address, .nonsequential, 0x0200_0000);
+        board.write(u32, row.channel_address + 4, .nonsequential, row.fifo_address);
+        board.write(u32, row.channel_address + 8, .nonsequential, 0xB000_0000);
+
+        board.write(u32, timer_0_address, .nonsequential, 0x0080_FFC0);
+        for (0..64 + 32) |_| board.internal();
+        try expectEqual(.{ 0, 0 }, .{ board.apu.sample(0), board.apu.sample(1) });
+        for (0..64) |_| board.internal();
+
+        try expectEqual(1, board.apu.sample(row.fifo));
+        try expectEqual(0, board.apu.sample(~row.fifo));
+    }
+}
+
+test "the FIFO registers read open bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u32, 0x0400_0084, .nonsequential, 0x0000_0080);
+    board.write(u32, 0x0400_00A0, .nonsequential, 0x1111_1111);
+    board.write(u32, 0x1000_0000, .nonsequential, 0x1234_5678);
+
+    try expectEqual(0x1234_5678, board.read(u32, 0x0400_00A0, .nonsequential));
+    try expectEqual(0x1234_5678, board.read(u32, 0x0400_00A4, .nonsequential));
 }
 
 test "a video register that does not read back reads open bus, and so does the space after the video registers" {

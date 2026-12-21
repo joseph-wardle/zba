@@ -264,6 +264,34 @@ test "alyosha Unused_location_update_bus" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Unused_location_update_bus.gba"), 0x0800_0248, 12));
 }
 
+test "alyosha fifo_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_2.gba"), 0x0800_0880, 12));
+}
+
+test "alyosha fifo_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_3.gba"), 0x0800_03CC, 12));
+}
+
+test "alyosha fifo_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_4.gba"), 0x0800_03E8, 12));
+}
+
+test "alyosha fifo_5" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_5.gba"), 0x0800_03D8, 12));
+}
+
+test "alyosha fifo_dma_disable_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_dma_disable_3.gba"), 0x0800_0360, 12));
+}
+
+test "alyosha fifo_dma_disable_4" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_dma_disable_4.gba"), 0x0800_037C, 12));
+}
+
+test "alyosha fifo_dma_disable_5" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/fifo_dma_disable_5.gba"), 0x0800_0360, 12));
+}
+
 test "alyosha prefetcher_dma" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/prefetcher_dma.gba"), 0x0800_0238, 12));
 }
