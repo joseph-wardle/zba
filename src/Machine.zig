@@ -16,7 +16,7 @@ pub const Colour = Ppu.Colour;
 pub const Frame = Ppu.Frame;
 pub const SaveChip = SaveMemory.Kind;
 pub const Sample = Apu.Sample;
-pub const cycles_per_sample = Apu.cycles_per_sample;
+pub const samples_per_second = 16_777_216 / Apu.cycles_per_sample;
 
 // A machine is half a megabyte, and returning one takes over twice that in stack.
 pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveChip) void {
@@ -350,7 +350,7 @@ test "a frame run leaves the whole picture drawn" {
 }
 
 test "a frame run leaves the samples of its own cycles, one for every 64" {
-    comptime std.debug.assert(cycles_per_frame % b_to_itself_cycles == 0);
+    comptime std.debug.assert(cycles_per_frame % b_to_itself_cycles == 0 and cycles_per_frame % Apu.cycles_per_sample == 0);
     const mov_r0_0x200: u32 = 0xE3A0_0C02;
     const strh_r0_at_r1_plus_0x88: u32 = 0xE1C1_08B8;
     const bios = biosRunning(&.{ mov_r1_0x04000000, mov_r0_0x200, strh_r0_at_r1_plus_0x88, b_to_itself });
@@ -360,7 +360,7 @@ test "a frame run leaves the samples of its own cycles, one for every 64" {
 
     machine.runFrame();
 
-    const at_the_bias_level: [cycles_per_frame / cycles_per_sample]Sample = @splat(.{ .left = 0x200, .right = 0x200 });
+    const at_the_bias_level: [cycles_per_frame / Apu.cycles_per_sample]Sample = @splat(.{ .left = 0x200, .right = 0x200 });
     try std.testing.expectEqualSlices(Sample, &at_the_bias_level, machine.samples());
 }
 

@@ -12,7 +12,8 @@ recorded: [most_recorded]Sample,
 recorded_count: usize,
 
 pub const Sample = struct { left: u10, right: u10 };
-pub const cycles_per_sample = 64;
+const longest_output_period = 512;
+pub const cycles_per_sample = longest_output_period >> 3;
 const most_recorded = 8192;
 
 const Fifo = struct {
@@ -128,12 +129,12 @@ pub fn discardSamples(apu: *Apu) void {
     apu.recorded_count = 0;
 }
 
-// GBATEK, "GBA Sound Control Registers", for an output period of 512 cycles halved by each step of the resolution.
+// GBATEK, "GBA Sound Control Registers", for an output period halved, and a bit of depth lost, by each step of bias bits 14 and 15.
 pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
     const refills_wanted = if (apu.enabled) apu.playFifos(timers_overflowed) else 0;
 
-    if (apu.output_cycle & (@as(u9, 511) >> apu.resolution()) == 0) {
-        apu.output = .{ .left = apu.level(9), .right = apu.level(8) };
+    if (apu.output_cycle & (@as(u9, longest_output_period - 1) >> apu.outputPeriodHalvings()) == 0) {
+        apu.output = .{ .left = apu.level(fifo_a_to_left_bit), .right = apu.level(fifo_a_to_right_bit) };
     }
     if (apu.output_cycle % cycles_per_sample == 0 and apu.recorded_count < most_recorded) {
         apu.recorded[apu.recorded_count] = apu.output;
@@ -155,22 +156,25 @@ fn playFifos(apu: *Apu, timers_overflowed: u4) u2 {
     return refills_wanted;
 }
 
-fn resolution(apu: *const Apu) u2 {
+fn outputPeriodHalvings(apu: *const Apu) u2 {
     return @truncate(apu.output_bias >> 14);
 }
 
+const fifo_a_to_right_bit = 8;
+const fifo_a_to_left_bit = 9;
+
 // GBATEK, "GBA Sound Control Registers".
-fn level(apu: *const Apu, bit_sending_fifo_a: u4) u10 {
-    var sum: i16 = @intCast(apu.output_bias & 0x03FF);
+fn level(apu: *const Apu, fifo_a_to_side_bit: u4) u10 {
+    var sum: i16 = @intCast(apu.output_bias & 0x03FE);
     if (apu.enabled) {
         for (apu.fifos, 0..) |fifo, number| {
-            const sent = apu.direct_sound_control >> @intCast(bit_sending_fifo_a + 4 * number) & 1 != 0;
+            const sent = apu.direct_sound_control >> @intCast(fifo_a_to_side_bit + 4 * number) & 1 != 0;
             const at_full_volume = apu.direct_sound_control >> @intCast(2 + number) & 1 != 0;
             if (sent) sum += @as(i16, fifo.sample) * @as(i16, if (at_full_volume) 4 else 2);
         }
     }
     const clipped: u10 = @intCast(std.math.clamp(sum, 0, 0x03FF));
-    const bits_dropped = 1 + @as(u4, apu.resolution());
+    const bits_dropped = 1 + @as(u4, apu.outputPeriodHalvings());
     return clipped >> bits_dropped << bits_dropped;
 }
 
@@ -231,7 +235,7 @@ test "each side's level is the bias level plus, for each FIFO sent to it, four t
     }
 }
 
-test "a level is clipped to ten bits" {
+test "a level is clipped to ten bits, then loses its low bit" {
     for ([_]struct { fifo_word: u32, level: u10 }{ .{ .fifo_word = 0x7F, .level = 0x3FE }, .{ .fifo_word = 0x80, .level = 0 } }) |row| {
         var apu = switchedOn();
         apu.writeBias(0x0200, 0xFFFF);
