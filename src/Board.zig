@@ -2198,11 +2198,11 @@ test "a FIFO whose timer overflows is refilled by its transfer channel and plays
 
         board.write(u32, timer_0_address, .nonsequential, 0x0080_FFC0);
         for (0..64 + 32) |_| board.internal();
-        try expectEqual(.{ 0, 0 }, .{ board.apu.sample(0), board.apu.sample(1) });
+        try expectEqual(.{ 0, 0 }, .{ board.apu.fifoSample(0), board.apu.fifoSample(1) });
         for (0..64) |_| board.internal();
 
-        try expectEqual(1, board.apu.sample(row.fifo));
-        try expectEqual(0, board.apu.sample(~row.fifo));
+        try expectEqual(1, board.apu.fifoSample(row.fifo));
+        try expectEqual(0, board.apu.fifoSample(~row.fifo));
     }
 }
 
