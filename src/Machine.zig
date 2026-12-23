@@ -371,6 +371,16 @@ test "a frame run leaves the samples of its own cycles, one for every 64" {
     try std.testing.expectEqualSlices(Sample, &at_the_bias_level, machine.samples());
 }
 
+test "a frame run carries on through a halt to vertical blank" {
+    const bios = biosRunning(&.{ mov_r1_0x04000000, add_r2_r1_0x200, mov_r0_0, strb_r0_at_r2_plus_0x101 });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    try expectEqual(.{ .halted, vertical_blank_begins }, .{ machine.board.power, machine.cycles() });
+}
+
 fn biosStoppingUntilAIsHeld() [bios_size]u8 {
     const mov_r0_0x1000: u32 = 0xE3A0_0A01;
     const mov_r0_0x4000: u32 = 0xE3A0_0901;

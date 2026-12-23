@@ -116,7 +116,7 @@ pub fn stepHalted(board: *Board) void {
     }
 }
 
-// GBATEK, "BIOS Halt Functions": the system clock is stopped, and of the three interrupts that end stop only the keypad's has a source here.
+// GBATEK, "BIOS Halt Functions": of the three interrupts that end stop, only the keypad's has a source here.
 pub fn stepStopped(board: *Board) void {
     std.debug.assert(board.power == .stopped);
     const enabled: Interrupts.Sources = @fromBackingInt(board.interrupts.enabled());
@@ -1517,6 +1517,7 @@ test "a BIOS write to the halt register halts, or stops with bit 7 set; bit 0 se
         .{ u8, post_boot_flag_address, 0x01, .running, true },
         .{ u16, post_boot_flag_address, 0x0000, .halted, false },
         .{ u16, post_boot_flag_address, 0x0001, .halted, true },
+        .{ u16, post_boot_flag_address, 0x0080, .halted, false },
         .{ u16, post_boot_flag_address, 0x8000, .stopped, false },
         .{ u32, post_boot_flag_address, 0x0000_0000, .halted, false },
     }) |row| {
@@ -1557,6 +1558,7 @@ test "the post-boot flag keeps bit 0 once the BIOS sets it; the three bytes besi
 const key_control_address = 0x0400_0132;
 const a_selected_with_interrupt = 0x4001;
 const keypad_interrupt = 0x1000;
+const every_interrupt_but_the_keypads = 0x2FFF;
 
 fn stoppedWith(key_control: u16, interrupt_enable: u16) Board {
     var board = executingBios();
@@ -1572,7 +1574,7 @@ test "a stopped board wakes when the keypad requests its interrupt and the inter
         .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .a = true }, .power = .running },
         .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .b = true }, .power = .stopped },
         .{ .key_control = 0x0001, .interrupt_enable = keypad_interrupt, .held = .{ .a = true }, .power = .stopped },
-        .{ .key_control = a_selected_with_interrupt, .interrupt_enable = 0x2FFF, .held = .{ .a = true }, .power = .stopped },
+        .{ .key_control = a_selected_with_interrupt, .interrupt_enable = every_interrupt_but_the_keypads, .held = .{ .a = true }, .power = .stopped },
     }) |row| {
         var board = stoppedWith(row.key_control, row.interrupt_enable);
         board.keypad.held = row.held;
