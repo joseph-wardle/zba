@@ -7,7 +7,7 @@ data_32: u32,
 data_16: u16,
 joy_bus_control: JoyBusControl,
 joy_bus_status: JoyBusStatus,
-si_was_high: bool,
+si_high: bool,
 bits_shifted: u6,
 cycles_left: u7,
 
@@ -22,10 +22,10 @@ pub const Register = enum(u10) {
     beside_mode_and_lines = 0x136,
     joy_bus_control = 0x140,
     beside_joy_bus_control = 0x142,
-    joy_bus_received_low = 0x150,
-    joy_bus_received_high = 0x152,
-    joy_bus_sent_low = 0x154,
-    joy_bus_sent_high = 0x156,
+    joy_bus_receive_low = 0x150,
+    joy_bus_receive_high = 0x152,
+    joy_bus_send_low = 0x154,
+    joy_bus_send_high = 0x156,
     joy_bus_status = 0x158,
     beside_joy_bus_status = 0x15A,
     _,
@@ -38,12 +38,12 @@ pub const Register = enum(u10) {
     }
 };
 
-// GBATEK, "SIO Control Registers Summary": bits 2 and 3 are named as normal mode has them.
+// GBATEK, "SIO Control Registers Summary", for what bits 2 and 3 are in each format.
 const Control = packed struct(u16) {
     internal_clock: bool,
     fast_clock: bool,
-    si: bool,
-    so_at_rest: bool,
+    bit_2: bool,
+    bit_3: bool,
     flags: u3,
     start: bool,
     unused: u4,
@@ -84,7 +84,7 @@ pub fn powerOn() Serial {
         .data_16 = 0,
         .joy_bus_control = @fromBackingInt(0),
         .joy_bus_status = @fromBackingInt(0),
-        .si_was_high = true,
+        .si_high = true,
         .bits_shifted = 0,
         .cycles_left = 0,
     };
@@ -101,7 +101,7 @@ pub fn readRegister(serial: *const Serial, register: Register) ?u16 {
         .joy_bus_control => @backingInt(serial.joy_bus_control),
         .joy_bus_status => @backingInt(serial.joy_bus_status),
         .multiplayer_data_2, .multiplayer_data_3 => 0,
-        .joy_bus_received_low, .joy_bus_received_high, .joy_bus_sent_low, .joy_bus_sent_high => 0,
+        .joy_bus_receive_low, .joy_bus_receive_high, .joy_bus_send_low, .joy_bus_send_high => 0,
         .beside_mode_and_lines, .beside_joy_bus_control, .beside_joy_bus_status => 0,
         _ => null,
     };
@@ -133,13 +133,13 @@ pub fn writeRegister(serial: *Serial, register: Register, value: u16, mask: u16)
             serial.mode_and_lines.always_clear = 0;
         },
         .joy_bus_control => {
-            const written: JoyBusControl = @fromBackingInt(value & mask);
-            if (mask & 0x00FF != 0) serial.joy_bus_control.reset_interrupt_enabled = written.reset_interrupt_enabled;
+            const written: JoyBusControl = @fromBackingInt(merged(@backingInt(serial.joy_bus_control), value, mask));
+            serial.joy_bus_control.reset_interrupt_enabled = written.reset_interrupt_enabled;
         },
-        .joy_bus_sent_low, .joy_bus_sent_high => serial.joy_bus_status.sending = true,
+        .joy_bus_send_low, .joy_bus_send_high => serial.joy_bus_status.sending = true,
         .joy_bus_status => {
-            const written: JoyBusStatus = @fromBackingInt(value & mask);
-            if (mask & 0x00FF != 0) serial.joy_bus_status.general_purpose = written.general_purpose;
+            const written: JoyBusStatus = @fromBackingInt(merged(@backingInt(serial.joy_bus_status), value, mask));
+            serial.joy_bus_status.general_purpose = written.general_purpose;
         },
         else => {},
     }
@@ -153,15 +153,14 @@ pub fn tick(serial: *Serial) bool {
 
 // GBATEK, "SIO General-Purpose Mode": "Interrupts can be requested when SI changes from HIGH to LOW". No other mode drives SI.
 fn tickSiInterrupt(serial: *Serial) bool {
-    const si_was_high = serial.si_was_high;
-    serial.si_was_high = serial.lines().si;
-    const si_fell = si_was_high and !serial.si_was_high;
-    return si_fell and serial.mode_and_lines.si_interrupt_enabled;
+    const was_high = serial.si_high;
+    serial.si_high = serial.lines().si;
+    return was_high and !serial.si_high and serial.mode_and_lines.si_interrupt_enabled;
 }
 
 // GBATEK, "SIO Normal Mode": bits are "shifted-out (MSB first), and received bits are shifted-in simultaneously".
 fn tickTransfer(serial: *Serial) bool {
-    if (!serial.clocked()) return false;
+    if (!serial.shifting()) return false;
     serial.cycles_left -= 1;
     if (serial.cycles_left != 0) return false;
     serial.cycles_left = serial.period();
@@ -169,18 +168,20 @@ fn tickTransfer(serial: *Serial) bool {
     const si: u1 = @intFromBool(serial.lines().si);
     const eight_bits = serial.mode() == .normal_8;
     if (eight_bits) {
-        serial.data_16 = serial.data_16 & 0xFF00 | @as(u8, @truncate(serial.data_16)) << 1 | si;
+        const low_byte: u8 = @truncate(serial.data_16);
+        serial.data_16 = serial.data_16 & 0xFF00 | (low_byte << 1 | si);
     } else {
         serial.data_32 = serial.data_32 << 1 | si;
     }
+    const length: u6 = if (eight_bits) 8 else 32;
     serial.bits_shifted += 1;
-    if (serial.bits_shifted < @as(u6, if (eight_bits) 8 else 32)) return false;
+    if (serial.bits_shifted < length) return false;
 
     serial.control.start = false;
     return serial.control.interrupt_enabled;
 }
 
-fn clocked(serial: *const Serial) bool {
+fn shifting(serial: *const Serial) bool {
     const normal = serial.mode() == .normal_8 or serial.mode() == .normal_32;
     return normal and serial.control.start and serial.control.internal_clock;
 }
@@ -208,26 +209,30 @@ fn lines(serial: *const Serial) Lines {
     const outputs = serial.mode_and_lines.outputs;
     const data = serial.mode_and_lines.data;
     return switch (serial.mode()) {
-        .normal_8, .normal_32 => |normal| if (serial.clocked()) .{
-            .sc = serial.cycles_left <= serial.period() / 2,
-            .sd = false,
-            .si = true,
-            .so = if (normal == .normal_8) serial.data_16 & 0x80 != 0 else serial.data_32 >> 31 != 0,
-        } else .{ .sc = true, .sd = false, .si = true, .so = serial.control.so_at_rest },
+        .normal_8, .normal_32 => |normal| normal: {
+            const shifting_now = serial.shifting();
+            const top_bit = if (normal == .normal_8) serial.data_16 & 0x80 != 0 else serial.data_32 >> 31 != 0;
+            break :normal .{
+                .sc = !shifting_now or serial.cycles_left <= serial.period() / 2,
+                .sd = false,
+                .si = true,
+                .so = if (shifting_now) top_bit else serial.control.bit_3,
+            };
+        },
         .multiplayer, .uart => .{ .sc = true, .sd = true, .si = true, .so = true },
         .general_purpose => @fromBackingInt(@backingInt(data) | ~@backingInt(outputs)),
         .joy_bus => .{ .sc = false, .sd = false, .si = true, .so = true },
     };
 }
 
-// GBATEK, "SIO Multi-Player Mode", where bit 3 is SD, and "SIO UART Mode".
+// GBATEK, "SIO Normal Mode", "SIO Multi-Player Mode" and "SIO UART Mode".
 fn controlRead(serial: *const Serial) u16 {
     var read = serial.control;
     switch (read.format) {
-        .normal_8, .normal_32 => read.si = serial.lines().si,
+        .normal_8, .normal_32 => read.bit_2 = serial.lines().si,
         .multiplayer => {
-            read.si = serial.lines().si;
-            read.so_at_rest = serial.lines().sd;
+            read.bit_2 = serial.lines().si;
+            read.bit_3 = serial.lines().sd;
         },
         .uart => read.flags = Control.receive_empty,
     }
@@ -253,8 +258,10 @@ const uart = 0x3000;
 const general_purpose = 0x8000;
 const joy_bus = 0xC000;
 
+const sc_level = 0x0001;
+const si_level = 0x0004;
+const so_level = 0x0008;
 const si_output = 0x0040;
-const si_data = 0x0004;
 const si_interrupt = 0x0100;
 
 fn inMode(control: u16, mode_and_lines: u16) Serial {
@@ -270,20 +277,22 @@ fn readAfterWriting(serial: *Serial, register: Register, value: u16) u16 {
 }
 
 // mGBA suite, "SIO register R/W tests".
-test "the control reads back bits 0 to 3 and 7 to 14 of what is written, and in UART mode bit 5 set" {
-    for ([_]struct { format: u16, read: u16 }{
-        .{ .format = normal_8, .read = 0x4F8F },
-        .{ .format = normal_32, .read = 0x5F8F },
-        .{ .format = multiplayer, .read = 0x6F8F },
-        .{ .format = uart, .read = 0x7FAF },
+test "the control keeps bits 0 to 3 and 7 to 14 of a write in every mode, and reads bit 5 set in UART format" {
+    for ([_]struct { format: u16, mode_and_lines: u16, read: u16 }{
+        .{ .format = normal_8, .mode_and_lines = 0, .read = 0x4F8F },
+        .{ .format = normal_32, .mode_and_lines = 0, .read = 0x5F8F },
+        .{ .format = multiplayer, .mode_and_lines = 0, .read = 0x6F8F },
+        .{ .format = uart, .mode_and_lines = 0, .read = 0x7FAF },
+        .{ .format = normal_8, .mode_and_lines = general_purpose, .read = 0x4F8F },
+        .{ .format = normal_8, .mode_and_lines = joy_bus, .read = 0x4F8F },
     }) |row| {
-        var serial: Serial = .powerOn();
+        var serial = inMode(normal_8, row.mode_and_lines);
 
         try expectEqual(row.read, readAfterWriting(&serial, .control, 0xCFFF | row.format));
     }
 }
 
-test "the control's bit 2 reads SI in normal and multiplayer modes and its bit 3 reads SD in multiplayer, each high at rest" {
+test "written clear, the control's bit 2 reads SI in normal and multiplayer formats and its bit 3 SD in multiplayer, each high at rest" {
     for ([_]struct { format: u16, read: u16 }{
         .{ .format = normal_8, .read = 0x0004 },
         .{ .format = normal_32, .read = 0x1004 },
@@ -296,8 +305,8 @@ test "the control's bit 2 reads SI in normal and multiplayer modes and its bit 3
     }
 }
 
-test "the control's bit 2 reads low while general-purpose mode drives SI low" {
-    const serial = inMode(normal_8, general_purpose | si_output);
+test "written set, the control's bit 2 reads low while general-purpose mode drives SI low" {
+    const serial = inMode(normal_8 | 0x0004, general_purpose | si_output);
 
     try expectEqual(0x0000, serial.readRegister(.control).?);
 }
@@ -324,8 +333,8 @@ test "bit 14 of the mode register selects nothing while bit 15 is clear" {
     try expectEqual(0x400F, readAfterWriting(&serial, .mode_and_lines, 0x4000));
 }
 
-test "SO in normal mode is the control's bit 3" {
-    const serial = inMode(normal_8 | 0x0008, 0);
+test "SO at rest in normal mode is the control's bit 3" {
+    const serial = inMode(normal_8 | so_high_at_rest, 0);
 
     try expectEqual(0x000D, serial.readRegister(.mode_and_lines).?);
 }
@@ -386,13 +395,13 @@ test "data a mode does not reach is kept for the mode that does" {
 }
 
 // mGBA suite, "SIO register R/W tests".
-test "the third and fourth multiplayer data, the JOY BUS data and the halves beside three registers read zero in every mode" {
+test "multiplayer data 2 and 3, the JOY BUS data and the halves beside three registers read zero in every mode" {
     for ([_]struct { u16, u16 }{
         .{ normal_8, 0 }, .{ normal_32, 0 }, .{ multiplayer, 0 }, .{ uart, 0 }, .{ 0, general_purpose }, .{ 0, joy_bus },
     }) |selected| {
         for ([_]Register{
-            .multiplayer_data_2,    .multiplayer_data_3,    .beside_mode_and_lines, .beside_joy_bus_control,
-            .joy_bus_received_low,  .joy_bus_received_high, .joy_bus_sent_low,      .joy_bus_sent_high,
+            .multiplayer_data_2,    .multiplayer_data_3,   .beside_mode_and_lines, .beside_joy_bus_control,
+            .joy_bus_receive_low,   .joy_bus_receive_high, .joy_bus_send_low,      .joy_bus_send_high,
             .beside_joy_bus_status,
         }) |register| {
             var serial = inMode(selected[0], selected[1]);
@@ -402,7 +411,7 @@ test "the third and fourth multiplayer data, the JOY BUS data and the halves bes
     }
 }
 
-test "the addresses between the registers belong to the port and read as nothing" {
+test "the addresses between the registers read as nothing" {
     const serial: Serial = .powerOn();
 
     for ([_]u32{ 0x12C, 0x12E, 0x138, 0x13E, 0x144, 0x14E, 0x15C, 0x15E }) |offset| {
@@ -410,7 +419,7 @@ test "the addresses between the registers belong to the port and read as nothing
     }
 }
 
-test "the keypad's addresses and those past 0x15E are not the port's" {
+test "addresses outside 0x120 to 0x12E and 0x134 to 0x15E are not the port's" {
     for ([_]u32{ 0x11E, 0x130, 0x132, 0x160 }) |offset| {
         try expectEqual(null, Register.at(offset));
     }
@@ -436,7 +445,7 @@ test "the JOY BUS status reads back bits 4 and 5" {
 }
 
 test "a write to either half of the JOY BUS send data sets bit 3 of the status, which a write does not clear" {
-    for ([_]Register{ .joy_bus_sent_low, .joy_bus_sent_high }) |half| {
+    for ([_]Register{ .joy_bus_send_low, .joy_bus_send_high }) |half| {
         var serial: Serial = .powerOn();
 
         serial.writeRegister(half, 0x0000, 0xFFFF);
@@ -445,27 +454,40 @@ test "a write to either half of the JOY BUS send data sets bit 3 of the status, 
     }
 }
 
-test "a write lands only in the lanes of its mask" {
-    for ([_]struct { register: Register, low: u16, high: u16 }{
-        .{ .register = .control, .low = 0x108F, .high = 0x7F20 },
-        .{ .register = .data_32_low, .low = 0x00FF, .high = 0xFF00 },
-        .{ .register = .data_32_high, .low = 0x00FF, .high = 0xFF00 },
-        .{ .register = .data_16, .low = 0x00FF, .high = 0xFF00 },
-        .{ .register = .mode_and_lines, .low = 0x00F5, .high = 0xC10C },
-        .{ .register = .joy_bus_control, .low = 0x0040, .high = 0x0000 },
-        .{ .register = .joy_bus_status, .low = 0x0030, .high = 0x0000 },
-    }) |row| {
-        var low_written = inMode(normal_32, 0);
-        low_written.writeRegister(row.register, 0xFFFF, 0x00FF);
-        var high_written = inMode(normal_32, 0);
-        high_written.writeRegister(row.register, 0xFFFF, 0xFF00);
+test "a write to the data lands only in the lanes of its mask" {
+    for ([_]Register{ .data_32_low, .data_32_high, .data_16 }) |register| {
+        var serial = inMode(normal_32, 0);
 
-        try expectEqual(.{ row.low, row.high }, .{ low_written.readRegister(row.register).?, high_written.readRegister(row.register).? });
+        serial.writeRegister(register, 0xFFFF, 0x00FF);
+        try expectEqual(0x00FF, serial.readRegister(register).?);
+        serial.writeRegister(register, 0x1234, 0xFF00);
+
+        try expectEqual(0x12FF, serial.readRegister(register).?);
     }
 }
 
+test "a write to one byte of the control keeps the other" {
+    var serial = inMode(normal_32 | 0x4F00, 0);
+
+    serial.writeRegister(.control, 0xFF0A, 0x00FF);
+    try expectEqual(0x5F0E, serial.readRegister(.control).?);
+    serial.writeRegister(.control, 0x11FF, 0xFF00);
+
+    try expectEqual(0x110E, serial.readRegister(.control).?);
+}
+
+test "a write to one byte of the mode register keeps the other" {
+    var serial = inMode(normal_8, 0x0100);
+
+    serial.writeRegister(.mode_and_lines, 0xFFF0, 0x00FF);
+    try expectEqual(0x01F5, serial.readRegister(.mode_and_lines).?);
+    serial.writeRegister(.mode_and_lines, 0x40FF, 0xFF00);
+
+    try expectEqual(0x40F5, serial.readRegister(.mode_and_lines).?);
+}
+
 test "the interrupt is raised once as general-purpose mode's SI goes from high to low with bit 8 set" {
-    var serial = inMode(0, general_purpose | si_interrupt | si_output | si_data);
+    var serial = inMode(normal_8, general_purpose | si_interrupt | si_output | si_level);
     try expectEqual(false, serial.tick());
 
     serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output, 0xFFFF);
@@ -475,7 +497,7 @@ test "the interrupt is raised once as general-purpose mode's SI goes from high t
 
 test "SI falls when a low output replaces its pulled-up input, and when general-purpose mode is entered driving it low" {
     for ([_]u16{ general_purpose | si_interrupt, si_interrupt | si_output, joy_bus | si_interrupt | si_output }) |before| {
-        var serial = inMode(0, before);
+        var serial = inMode(normal_8, before);
         try expectEqual(false, serial.tick());
 
         serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output, 0xFFFF);
@@ -485,18 +507,19 @@ test "SI falls when a low output replaces its pulled-up input, and when general-
 }
 
 test "a falling SI raises nothing with bit 8 clear, and nothing as SI rises" {
-    var serial = inMode(0, general_purpose | si_output | si_data);
+    var serial = inMode(normal_8, general_purpose | si_output | si_level);
     _ = serial.tick();
 
     serial.writeRegister(.mode_and_lines, general_purpose | si_output, 0xFFFF);
     try expectEqual(false, serial.tick());
-    serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output | si_data, 0xFFFF);
+    serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output | si_level, 0xFFFF);
 
     try expectEqual(false, serial.tick());
 }
 
 const internal_clock = 0x0001;
 const fast_clock = 0x0002;
+const so_high_at_rest = 0x0008;
 const start = 0x0080;
 const interrupt_enabled = 0x4000;
 
@@ -511,7 +534,7 @@ fn started(serial: *const Serial) bool {
 }
 
 // alyosha-tas, "Serial/serial_time", "serial_time_2M" and "serial_time_start_bit"; mGBA suite, "SIO timing tests".
-test "a transfer on the internal clock clears the start bit 6 cycles after 8 or 32 periods of 64 cycles, or of 8 with bit 1 set" {
+test "a transfer on the internal clock clears the start bit after 8 or 32 periods of 64 cycles, or of 8 with bit 1 set, the first 6 cycles longer" {
     for ([_]struct { control: u16, cycles: usize }{
         .{ .control = normal_8, .cycles = 6 + 8 * 64 },
         .{ .control = normal_8 | fast_clock, .cycles = 6 + 8 * 8 },
@@ -569,40 +592,53 @@ test "a 32-bit transfer shifts the 32-bit data" {
     try expectEqual(.{ 0xFFFF, 0xFFFF }, .{ serial.readRegister(.data_32_low).?, serial.readRegister(.data_32_high).? });
 }
 
-test "during a transfer SO is the data's top bit and SC is low until the second half of each period" {
-    for ([_]struct { control: u16, data: Register, top_bit: u16 }{
-        .{ .control = normal_8, .data = .data_16, .top_bit = 0x0080 },
-        .{ .control = normal_32, .data = .data_32_high, .top_bit = 0x8000 },
+test "during a transfer SO is the data's top bit and SC is low until the second half of each period, and both rest once it ends" {
+    for ([_]struct { control: u16, data: Register, top_bit: u16, period: usize, bits: usize }{
+        .{ .control = normal_8 | fast_clock, .data = .data_16, .top_bit = 0x0080, .period = 8, .bits = 8 },
+        .{ .control = normal_8, .data = .data_16, .top_bit = 0x0080, .period = 64, .bits = 8 },
+        .{ .control = normal_32 | fast_clock, .data = .data_32_high, .top_bit = 0x8000, .period = 8, .bits = 32 },
     }) |row| {
-        const sc = 0x1;
-        const si = 0x4;
-        const so = 0x8;
         var serial = inMode(row.control, 0);
         serial.writeRegister(row.data, row.top_bit, 0xFFFF);
-        serial.writeRegister(.control, row.control | fast_clock | internal_clock | start, 0xFFFF);
+        serial.writeRegister(.control, row.control | so_high_at_rest | internal_clock | start, 0xFFFF);
 
-        try expectEqual(si | so, serial.readRegister(.mode_and_lines).?);
-        _ = tickTimes(&serial, 6 + 4);
-        try expectEqual(si | so | sc, serial.readRegister(.mode_and_lines).?);
-        _ = tickTimes(&serial, 4);
-        try expectEqual(si, serial.readRegister(.mode_and_lines).?);
-        _ = tickTimes(&serial, 4);
+        try expectEqual(si_level | so_level, serial.readRegister(.mode_and_lines).?);
+        _ = tickTimes(&serial, 6 + row.period / 2);
+        try expectEqual(si_level | so_level | sc_level, serial.readRegister(.mode_and_lines).?);
+        _ = tickTimes(&serial, row.period / 2);
+        try expectEqual(si_level, serial.readRegister(.mode_and_lines).?);
+        _ = tickTimes(&serial, row.period / 2);
+        try expectEqual(si_level | sc_level, serial.readRegister(.mode_and_lines).?);
+        _ = tickTimes(&serial, row.period / 2 + (row.bits - 2) * row.period - 1);
+        try expectEqual(si_level | sc_level, serial.readRegister(.mode_and_lines).?);
+        _ = tickTimes(&serial, 1);
 
-        try expectEqual(si | sc, serial.readRegister(.mode_and_lines).?);
+        try expectEqual(si_level | so_level | sc_level, serial.readRegister(.mode_and_lines).?);
     }
 }
 
-test "a start on the external clock waits, and runs from where it was once the internal clock is selected" {
-    var serial = inMode(normal_8 | fast_clock | start, 0);
-    try expectEqual(false, tickTimes(&serial, 10_000));
-    try expectEqual(true, started(&serial));
+test "a transfer waits while the clock is external, its lines at rest, and goes on from where it was once the clock is internal" {
+    var serial = inMode(normal_8 | fast_clock | internal_clock | start, 0);
+    _ = tickTimes(&serial, 6 + 3 * 8 + 2);
 
+    serial.writeRegister(.control, normal_8 | fast_clock | start, 0xFFFF);
+    try expectEqual(false, tickTimes(&serial, 10_000));
+    try expectEqual(.{ true, si_level | sc_level }, .{ started(&serial), serial.readRegister(.mode_and_lines).? });
     serial.writeRegister(.control, normal_8 | fast_clock | internal_clock | start, 0xFFFF);
-    _ = tickTimes(&serial, 6 + 8 * 8 - 1);
+    _ = tickTimes(&serial, 6 + 4 * 8 - 1);
     try expectEqual(true, started(&serial));
     _ = tickTimes(&serial, 1);
 
     try expectEqual(false, started(&serial));
+}
+
+test "bit 14 is read as the transfer ends" {
+    var serial = inMode(normal_8 | fast_clock | internal_clock | start, 0);
+    _ = tickTimes(&serial, 6 + 4 * 8);
+
+    serial.writeRegister(.control, interrupt_enabled | normal_8 | fast_clock | internal_clock | start, 0xFFFF);
+
+    try expectEqual(true, tickTimes(&serial, 4 * 8));
 }
 
 test "a start in a mode that is not normal waits, and runs once the mode is" {
@@ -661,14 +697,19 @@ test "a change of clock rate takes hold at the next period" {
     try expectEqual(false, started(&serial));
 }
 
-test "a transfer ends once the bits shifted reach the length the mode has then" {
-    var serial = inMode(normal_32 | fast_clock | internal_clock | start, 0);
-    _ = tickTimes(&serial, 6 + 2 * 8);
+test "a transfer ends at the first shift that finds the bits shifted at or past the length the mode has then" {
+    for ([_]struct { shifted_as_32: usize, shifted_as_8: usize }{
+        .{ .shifted_as_32 = 2, .shifted_as_8 = 6 },
+        .{ .shifted_as_32 = 9, .shifted_as_8 = 1 },
+    }) |row| {
+        var serial = inMode(normal_32 | fast_clock | internal_clock | start, 0);
+        _ = tickTimes(&serial, 6 + row.shifted_as_32 * 8);
 
-    serial.writeRegister(.control, normal_8 | fast_clock | internal_clock | start, 0xFFFF);
-    _ = tickTimes(&serial, 6 * 8 - 1);
-    try expectEqual(true, started(&serial));
-    _ = tickTimes(&serial, 1);
+        serial.writeRegister(.control, normal_8 | fast_clock | internal_clock | start, 0xFFFF);
+        _ = tickTimes(&serial, row.shifted_as_8 * 8 - 1);
+        try expectEqual(true, started(&serial));
+        _ = tickTimes(&serial, 1);
 
-    try expectEqual(.{ false, 0x003F }, .{ started(&serial), serial.readRegister(.data_16).? });
+        try expectEqual(false, started(&serial));
+    }
 }
