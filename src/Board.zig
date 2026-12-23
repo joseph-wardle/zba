@@ -6,6 +6,7 @@ const Interrupts = @import("Interrupts.zig");
 const Dma = @import("Dma.zig");
 const Ppu = @import("Ppu.zig");
 const Keypad = @import("Keypad.zig");
+const Serial = @import("Serial.zig");
 const Apu = @import("Apu.zig");
 const SaveMemory = @import("SaveMemory.zig");
 const Board = @This();
@@ -25,6 +26,7 @@ interrupts: Interrupts,
 dma: Dma,
 ppu: Ppu,
 keypad: Keypad,
+serial: Serial,
 apu: Apu,
 post_boot_flag: bool,
 halted: bool,
@@ -50,6 +52,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .dma = .powerOn(),
         .ppu = .powerOn(),
         .keypad = .powerOn(),
+        .serial = .powerOn(),
         .apu = .powerOn(),
         .post_boot_flag = false,
         .halted = false,
@@ -151,6 +154,7 @@ fn tick(board: *Board) void {
         .vertical_count_match = video.interrupts.vertical_count_match,
         .timers = timers.interrupts,
         .dma = dma_interrupts,
+        .serial = board.serial.tick(),
         .keypad = board.keypad.tick(),
     });
     board.cartridge_bus.tick();
@@ -426,6 +430,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
     const open_bus: u16 = @truncate(board.bus_latch >> laneShift(aligned));
     if (Ppu.Register.at(aligned)) |register| return board.ppu.readRegister(register) orelse open_bus;
     if (Apu.Register.at(aligned)) |register| return board.apu.readRegister(register) orelse open_bus;
+    if (Serial.Register.at(aligned)) |register| return board.serial.readRegister(register) orelse open_bus;
     return switch (Register.at(aligned)) {
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
@@ -455,6 +460,7 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     if (Ppu.Register.at(aligned)) |register| return board.writeVideoRegister(register, value, mask);
     if (Apu.Register.at(aligned)) |register| return board.apu.writeRegister(register, value, mask);
+    if (Serial.Register.at(aligned)) |register| return board.serial.writeRegister(register, value, mask);
     switch (Register.at(aligned)) {
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
@@ -2149,6 +2155,35 @@ test "the key control register reads back, and the keypad's interrupt sets bit 1
 
     try expectEqual(0x4001, board.read(u16, key_control_address, .nonsequential));
     try expectEqual(0x1000, board.read(u16, interrupt_flags_address, .nonsequential));
+}
+
+test "the serial registers are at 0x0400_0120 to 0x0400_015A, and the space between them reads open bus" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+
+    board.write(u32, 0x0400_0128, .nonsequential, 0x1234_1000);
+    board.write(u32, 0x0400_0120, .nonsequential, 0x89AB_CDEF);
+    board.write(u32, 0x0400_0134, .nonsequential, 0xFFFF_0100);
+    board.write(u32, 0x0400_0140, .nonsequential, 0xFFFF_0040);
+    board.write(u32, 0x0400_0158, .nonsequential, 0xFFFF_0030);
+    board.write(u32, 0x1000_0000, .nonsequential, 0x1234_5678);
+
+    try expectEqual(0x1234_5678, board.read(u32, 0x0400_012C, .nonsequential));
+    try expectEqual(0x1234_5678, board.read(u32, 0x0400_0138, .nonsequential));
+    try expectEqual(0x89AB_CDEF, board.read(u32, 0x0400_0120, .nonsequential));
+    try expectEqual(0x1234_1004, board.read(u32, 0x0400_0128, .nonsequential));
+    try expectEqual(0x0000_0105, board.read(u32, 0x0400_0134, .nonsequential));
+    try expectEqual(0x0000_0040, board.read(u32, 0x0400_0140, .nonsequential));
+    try expectEqual(0x0000_0030, board.read(u32, 0x0400_0158, .nonsequential));
+}
+
+test "the serial port's interrupt sets bit 7 of the interrupt flags" {
+    const mode_and_lines_address = 0x0400_0134;
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+
+    board.write(u16, mode_and_lines_address, .nonsequential, 0x8140);
+
+    try expectEqual(0x814B, board.read(u16, mode_and_lines_address, .nonsequential));
+    try expectEqual(0x0080, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
 test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halves beside the status and bias registers read zero" {
