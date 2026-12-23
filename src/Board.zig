@@ -2181,6 +2181,10 @@ test "the generators' registers read back the bits written to them that the mGBA
         .{ .address = 0x0400_0072, .read_back = 0xE000 },
         .{ .address = 0x0400_0074, .read_back = 0x4000 },
         .{ .address = 0x0400_0076, .read_back = 0 },
+        .{ .address = 0x0400_0078, .read_back = 0xFF00 },
+        .{ .address = 0x0400_007A, .read_back = 0 },
+        .{ .address = 0x0400_007C, .read_back = 0x40FF },
+        .{ .address = 0x0400_007E, .read_back = 0 },
         .{ .address = 0x0400_0090, .read_back = 0xFFFF },
         .{ .address = 0x0400_009E, .read_back = 0xFFFF },
     }) |row| {

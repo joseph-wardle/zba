@@ -1,10 +1,12 @@
 const std = @import("std");
 const Apu = @This();
+const Noise = @import("Apu/Noise.zig");
 const Square = @import("Apu/Square.zig");
 const Wave = @import("Apu/Wave.zig");
 
 squares: [2]Square,
 wave: Wave,
+noise: Noise,
 tone_mix: u16,
 direct_sound_control: u16,
 enabled: bool,
@@ -31,6 +33,8 @@ pub const Register = enum(u10) {
     wave_selection = 0x70,
     wave_length_and_volume = 0x72,
     wave_control = 0x74,
+    noise_length_and_envelope = 0x78,
+    noise_control = 0x7C,
     tone_mix = 0x80,
     direct_sound_control = 0x82,
     status = 0x84,
@@ -99,6 +103,7 @@ pub fn powerOn() Apu {
     return .{
         .squares = @splat(.powerOn()),
         .wave = .powerOn(),
+        .noise = .powerOn(),
         .tone_mix = 0,
         .direct_sound_control = 0,
         .enabled = false,
@@ -123,6 +128,8 @@ pub fn readRegister(apu: *const Apu, register: Register) ?u16 {
         .wave_selection => apu.wave.selectionRegister(),
         .wave_length_and_volume => apu.wave.volumeRegister(),
         .wave_control => apu.wave.control(),
+        .noise_length_and_envelope => apu.noise.envelopeRegister(),
+        .noise_control => apu.noise.control(),
         .tone_mix => apu.tone_mix,
         .direct_sound_control => apu.direct_sound_control,
         .status => apu.status(),
@@ -153,6 +160,8 @@ fn writeWhileOn(apu: *Apu, register: Register, value: u16, mask: u16) void {
         .wave_selection => apu.wave.writeSelection(value, mask),
         .wave_length_and_volume => apu.wave.writeLengthAndVolume(value, mask),
         .wave_control => apu.wave.writeControl(value, mask),
+        .noise_length_and_envelope => apu.noise.writeLengthAndEnvelope(value, mask),
+        .noise_control => apu.noise.writeControl(value, mask),
         .tone_mix => apu.tone_mix = merged(apu.tone_mix, value, mask) & 0xFF77,
         .fifo_a_low => apu.fifos[0].write(value, mask),
         .fifo_a_high => apu.fifos[0].write(@as(u32, value) << 16, @as(u32, mask) << 16),
@@ -170,9 +179,11 @@ fn writeDirectSoundControl(apu: *Apu, value: u16, mask: u16) void {
 }
 
 fn status(apu: *const Apu) u16 {
-    var playing: u16 = 0;
-    for (apu.squares, 0..) |square, number| playing |= @as(u16, @intFromBool(square.playing)) << @intCast(number);
-    return @as(u16, @intFromBool(apu.enabled)) << 7 | @as(u16, @intFromBool(apu.wave.playing)) << 2 | playing;
+    var bits: u16 = @as(u16, @intFromBool(apu.enabled)) << 7;
+    for ([_]bool{ apu.squares[0].playing, apu.squares[1].playing, apu.wave.playing, apu.noise.playing }, 0..) |playing, number| {
+        bits |= @as(u16, @intFromBool(playing)) << @intCast(number);
+    }
+    return bits;
 }
 
 // GBATEK, "GBA Sound Control Registers", for the generators and their mix cleared by sound off.
@@ -181,6 +192,7 @@ fn writeStatus(apu: *Apu, value: u16, mask: u16) void {
     if (apu.enabled) return;
     apu.squares = @splat(.powerOn());
     apu.wave.clearAllButRam();
+    apu.noise = .powerOn();
     apu.tone_mix = 0;
     for (&apu.fifos) |*fifo| fifo.emptyQueue();
 }
@@ -205,6 +217,7 @@ pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
         if (apu.cycle % cycles_per_sequencer_step == 0) apu.stepSequencer();
         for (&apu.squares) |*square| square.tick();
         apu.wave.tick();
+        apu.noise.tick();
     }
 
     if (apu.cycle & (@as(u18, longest_output_period - 1) >> apu.outputPeriodHalvings()) == 0) {
@@ -224,9 +237,13 @@ fn stepSequencer(apu: *Apu) void {
     if (step % 2 == 0) {
         for (&apu.squares) |*square| square.stepLength();
         apu.wave.stepLength();
+        apu.noise.stepLength();
     }
     if (step % 4 == 2) apu.squares[0].stepSweep();
-    if (step == 7) for (&apu.squares) |*square| square.stepEnvelope();
+    if (step == 7) {
+        for (&apu.squares) |*square| square.stepEnvelope();
+        apu.noise.stepEnvelope();
+    }
 }
 
 // alyosha-tas gba-tests, fifo_dma/fifo_4, for a refill wanted before the word is taken.
@@ -253,7 +270,7 @@ fn level(apu: *const Apu, side: Side) u10 {
     var sum: i16 = @intCast(apu.output_bias & 0x03FE);
     if (apu.enabled) {
         var digits: u16 = 0;
-        for ([_]u4{ apu.squares[0].digit(), apu.squares[1].digit(), apu.wave.digit() }, 0..) |digit, number| {
+        for ([_]u4{ apu.squares[0].digit(), apu.squares[1].digit(), apu.wave.digit(), apu.noise.digit() }, 0..) |digit, number| {
             if (apu.tone_mix >> @intCast(8 + 4 * to_left + number) & 1 != 0) digits += digit;
         }
         const volume = apu.tone_mix >> (4 * to_left) & 7;
@@ -760,18 +777,49 @@ test "status bits 0 and 1 report the squares playing and bit 2 the wave" {
     try expectEqual(sound_on | 0b101, apu.readRegister(.status));
 }
 
-test "the wave's length steps with the squares'" {
+test "the wave's and the noise's lengths step with the squares', and status bit 3 reports the noise playing" {
     var apu = switchedOn();
     tickTimes(&apu, 1);
     apu.writeRegister(.wave_selection, 0x0080, 0xFFFF);
     apu.writeRegister(.wave_length_and_volume, 255, 0xFFFF);
+    apu.writeRegister(.noise_length_and_envelope, 0xF000 | 63, 0xFFFF);
 
     apu.writeRegister(.wave_control, trigger | length_counted, 0xFFFF);
+    apu.writeRegister(.noise_control, trigger | length_counted, 0xFFFF);
     tickTimes(&apu, 2 * 32768 - 1);
-    try expectEqual(sound_on | 0b100, apu.readRegister(.status));
+    try expectEqual(sound_on | 0b1100, apu.readRegister(.status));
     tickTimes(&apu, 1);
 
     try expectEqual(sound_on, apu.readRegister(.status));
+}
+
+test "the noise is sent to a side by bits 11 and 15 of the tone mix, and its envelope steps with the squares'" {
+    for ([_]struct { tone_mix: u16, left: u10, right: u10 }{
+        .{ .tone_mix = 0x0877, .left = 0, .right = 14 * 16 },
+        .{ .tone_mix = 0x8077, .left = 14 * 16, .right = 0 },
+    }) |row| {
+        var apu = switchedOn();
+        apu.writeRegister(.tone_mix, row.tone_mix, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
+        tickTimes(&apu, 7 * 32768 - 13 * 512);
+
+        apu.writeRegister(.noise_length_and_envelope, 0xF100, 0xFFFF);
+        apu.writeRegister(.noise_control, trigger | 0x0048, 0xFFFF);
+        tickTimes(&apu, 13 * 512);
+
+        try expectEqual(Sample{ .left = row.left, .right = row.right }, latestSample(&apu));
+    }
+}
+
+test "switching sound off stops the noise and clears its registers" {
+    var apu = switchedOn();
+    apu.writeRegister(.noise_length_and_envelope, 0xFFFF, 0xFFFF);
+    apu.writeRegister(.noise_control, 0xFFFF, 0xFFFF);
+
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
+
+    try expectEqual(.{ sound_on, 0, 0 }, .{ apu.readRegister(.status), apu.readRegister(.noise_length_and_envelope), apu.readRegister(.noise_control) });
 }
 
 // GBATEK, "GBA Sound Control Registers".
