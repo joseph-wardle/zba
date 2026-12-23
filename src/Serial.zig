@@ -68,10 +68,13 @@ const ModeAndLines = packed struct(u16) {
 const Lines = packed struct(u4) { sc: bool, sd: bool, si: bool, so: bool };
 
 // GBATEK, "SIO JOY BUS Mode".
-const JoyBusControl = packed struct(u16) { host_commands: u3, unused: u3, reset_interrupt_enabled: bool, always_clear: u9 };
-const JoyBusStatus = packed struct(u16) { unused: u3, sending: bool, general_purpose: u2, always_clear: u10 };
+const JoyBusControl = packed struct(u16) { host_commands: u3, unused: u3, reset_interrupt_enabled: bool, unused_high: u9 };
+const JoyBusStatus = packed struct(u16) { unused_0: bool, received: bool, unused_2: bool, sending: bool, general_purpose: u2, unused_high: u10 };
 
 const Mode = enum { normal_8, normal_32, multiplayer, uart, general_purpose, joy_bus };
+
+// alyosha-tas, "Serial/serial_time" and "Serial/serial_time_start_bit"; mGBA suite, "SIO timing tests".
+const cycles_before_first_period = 6;
 
 pub fn powerOn() Serial {
     return .{
@@ -148,12 +151,12 @@ pub fn tick(serial: *Serial) bool {
     return si_raises or transfer_raises;
 }
 
-// GBATEK, "SIO General-Purpose Mode": "Interrupts can be requested when SI changes from HIGH to LOW".
+// GBATEK, "SIO General-Purpose Mode": "Interrupts can be requested when SI changes from HIGH to LOW". No other mode drives SI.
 fn tickSiInterrupt(serial: *Serial) bool {
     const si_was_high = serial.si_was_high;
     serial.si_was_high = serial.lines().si;
     const si_fell = si_was_high and !serial.si_was_high;
-    return si_fell and serial.mode() == .general_purpose and serial.mode_and_lines.si_interrupt_enabled;
+    return si_fell and serial.mode_and_lines.si_interrupt_enabled;
 }
 
 // GBATEK, "SIO Normal Mode": bits are "shifted-out (MSB first), and received bits are shifted-in simultaneously".
@@ -164,19 +167,14 @@ fn tickTransfer(serial: *Serial) bool {
     serial.cycles_left = serial.period();
 
     const si: u1 = @intFromBool(serial.lines().si);
-    const bits: u6 = switch (serial.mode()) {
-        .normal_8 => bits: {
-            const shifted = @as(u8, @truncate(serial.data_16)) << 1 | si;
-            serial.data_16 = serial.data_16 & 0xFF00 | shifted;
-            break :bits 8;
-        },
-        else => bits: {
-            serial.data_32 = serial.data_32 << 1 | si;
-            break :bits 32;
-        },
-    };
+    const eight_bits = serial.mode() == .normal_8;
+    if (eight_bits) {
+        serial.data_16 = serial.data_16 & 0xFF00 | @as(u8, @truncate(serial.data_16)) << 1 | si;
+    } else {
+        serial.data_32 = serial.data_32 << 1 | si;
+    }
     serial.bits_shifted += 1;
-    if (serial.bits_shifted < bits) return false;
+    if (serial.bits_shifted < @as(u6, if (eight_bits) 8 else 32)) return false;
 
     serial.control.start = false;
     return serial.control.interrupt_enabled;
@@ -190,9 +188,6 @@ fn clocked(serial: *const Serial) bool {
 fn period(serial: *const Serial) u7 {
     return if (serial.control.fast_clock) 8 else 64;
 }
-
-// alyosha-tas, "Serial/serial_time" and "Serial/serial_time_start_bit"; mGBA suite, "SIO timing tests".
-const cycles_before_first_period = 6;
 
 // GBATEK, "SIO Control Registers Summary".
 fn mode(serial: *const Serial) Mode {
@@ -373,7 +368,13 @@ test "data a mode does not reach is kept for the mode that does" {
     serial.writeRegister(.data_16, 0x9ABC, 0xFFFF);
 
     serial.writeRegister(.control, uart, 0xFFFF);
+    try expectEqual(.{ 0, 0, 0 }, .{
+        serial.readRegister(.data_32_low).?,
+        serial.readRegister(.data_32_high).?,
+        serial.readRegister(.data_16).?,
+    });
     serial.writeRegister(.data_32_low, 0, 0xFFFF);
+    serial.writeRegister(.data_32_high, 0, 0xFFFF);
     serial.writeRegister(.data_16, 0, 0xFFFF);
     serial.writeRegister(.control, normal_32, 0xFFFF);
 
@@ -420,6 +421,8 @@ test "the JOY BUS control reads back bit 6 alone" {
     var serial: Serial = .powerOn();
 
     try expectEqual(0x0040, readAfterWriting(&serial, .joy_bus_control, 0xFFFF));
+    serial.writeRegister(.joy_bus_control, 0x0000, 0xFF00);
+    try expectEqual(0x0040, serial.readRegister(.joy_bus_control).?);
     try expectEqual(0x0000, readAfterWriting(&serial, .joy_bus_control, 0xFFBF));
 }
 
@@ -427,6 +430,8 @@ test "the JOY BUS status reads back bits 4 and 5" {
     var serial: Serial = .powerOn();
 
     try expectEqual(0x0030, readAfterWriting(&serial, .joy_bus_status, 0xFFFF));
+    serial.writeRegister(.joy_bus_status, 0x0000, 0xFF00);
+    try expectEqual(0x0030, serial.readRegister(.joy_bus_status).?);
     try expectEqual(0x0010, readAfterWriting(&serial, .joy_bus_status, 0x0010));
 }
 
