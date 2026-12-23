@@ -1,12 +1,14 @@
 const std = @import("std");
 const Apu = @This();
+const Square = @import("Apu/Square.zig");
 
+squares: [2]Square,
 tone_mix: u16,
 direct_sound_control: u16,
 enabled: bool,
 output_bias: u16,
 fifos: [2]Fifo,
-output_cycle: u9,
+cycle: u18,
 output: Sample,
 recorded: [most_recorded]Sample,
 recorded_count: usize,
@@ -15,6 +17,30 @@ pub const Sample = struct { left: u10, right: u10 };
 const longest_output_period = 512;
 pub const cycles_per_sample = longest_output_period >> 3;
 const most_recorded = 8192;
+const cycles_per_sequencer_step = 1 << 15;
+
+// GBATEK, "GBA I/O Map".
+pub const Register = enum(u10) {
+    square_1_sweep = 0x60,
+    square_1_duty_and_envelope = 0x62,
+    square_1_control = 0x64,
+    square_2_duty_and_envelope = 0x68,
+    square_2_control = 0x6C,
+    tone_mix = 0x80,
+    direct_sound_control = 0x82,
+    status = 0x84,
+    bias = 0x88,
+    fifo_a_low = 0xA0,
+    fifo_a_high = 0xA2,
+    fifo_b_low = 0xA4,
+    fifo_b_high = 0xA6,
+    _,
+
+    pub fn at(aligned: u32) ?Register {
+        const offset: u10 = @truncate(aligned);
+        return if (offset >= 0x60 and offset < 0xA8) @fromBackingInt(offset) else null;
+    }
+};
 
 const Fifo = struct {
     slots: [capacity]u32,
@@ -61,60 +87,82 @@ const Fifo = struct {
 
 pub fn powerOn() Apu {
     return .{
+        .squares = @splat(.powerOn()),
         .tone_mix = 0,
         .direct_sound_control = 0,
         .enabled = false,
         .output_bias = 0,
         .fifos = @splat(.powerOn()),
-        .output_cycle = 0,
+        .cycle = 0,
         .output = .{ .left = 0, .right = 0 },
         .recorded = @splat(.{ .left = 0, .right = 0 }),
         .recorded_count = 0,
     };
 }
 
-pub fn toneMix(apu: *const Apu) u16 {
-    return apu.tone_mix;
+// mGBA suite, "io-read.c", for the bits that read back and the unused registers among them reading zero.
+pub fn readRegister(apu: *const Apu, register: Register) ?u16 {
+    return switch (register) {
+        .square_1_sweep => apu.squares[0].sweepRegister(),
+        .square_1_duty_and_envelope => apu.squares[0].dutyAndEnvelope(),
+        .square_1_control => apu.squares[0].control(),
+        .square_2_duty_and_envelope => apu.squares[1].dutyAndEnvelope(),
+        .square_2_control => apu.squares[1].control(),
+        .tone_mix => apu.tone_mix,
+        .direct_sound_control => apu.direct_sound_control,
+        .status => apu.status(),
+        .bias => apu.output_bias,
+        .fifo_a_low, .fifo_a_high, .fifo_b_low, .fifo_b_high => null,
+        else => if (@backingInt(register) < 0x8C) 0 else null,
+    };
 }
 
-// alyosha-tas gba-tests, fifo_dma/fifo, test 1.
-pub fn writeToneMix(apu: *Apu, value: u16, mask: u16) void {
-    if (apu.enabled) apu.tone_mix = merged(apu.tone_mix, value, mask) & 0xFF77;
+pub fn writeRegister(apu: *Apu, register: Register, value: u16, mask: u16) void {
+    switch (register) {
+        .direct_sound_control => apu.writeDirectSoundControl(value, mask),
+        .status => apu.writeStatus(value, mask),
+        .bias => apu.output_bias = merged(apu.output_bias, value, mask) & 0xC3FE,
+        else => if (apu.enabled) apu.writeWhileOn(register, value, mask),
+    }
 }
 
-pub fn directSoundControl(apu: *const Apu) u16 {
-    return apu.direct_sound_control;
+// GBATEK, "GBA Sound Control Registers"; alyosha-tas gba-tests, fifo_dma/fifo, tests 1 and 2.
+fn writeWhileOn(apu: *Apu, register: Register, value: u16, mask: u16) void {
+    switch (register) {
+        .square_1_sweep => apu.squares[0].writeSweep(value, mask),
+        .square_1_duty_and_envelope => apu.squares[0].writeDutyAndEnvelope(value, mask),
+        .square_1_control => apu.squares[0].writeControl(value, mask),
+        .square_2_duty_and_envelope => apu.squares[1].writeDutyAndEnvelope(value, mask),
+        .square_2_control => apu.squares[1].writeControl(value, mask),
+        .tone_mix => apu.tone_mix = merged(apu.tone_mix, value, mask) & 0xFF77,
+        .fifo_a_low => apu.fifos[0].write(value, mask),
+        .fifo_a_high => apu.fifos[0].write(@as(u32, value) << 16, @as(u32, mask) << 16),
+        .fifo_b_low => apu.fifos[1].write(value, mask),
+        .fifo_b_high => apu.fifos[1].write(@as(u32, value) << 16, @as(u32, mask) << 16),
+        else => {},
+    }
 }
 
 // GBATEK, "GBA Sound Control Registers".
-pub fn writeDirectSoundControl(apu: *Apu, value: u16, mask: u16) void {
+fn writeDirectSoundControl(apu: *Apu, value: u16, mask: u16) void {
     apu.direct_sound_control = merged(apu.direct_sound_control, value, mask) & 0x770F;
     if (value & mask & 0x0800 != 0) apu.fifos[0].emptyQueue();
     if (value & mask & 0x8000 != 0) apu.fifos[1].emptyQueue();
 }
 
-pub fn status(apu: *const Apu) u16 {
-    return @as(u16, @intFromBool(apu.enabled)) << 7;
+fn status(apu: *const Apu) u16 {
+    var playing: u16 = 0;
+    for (apu.squares, 0..) |square, number| playing |= @as(u16, @intFromBool(square.playing)) << @intCast(number);
+    return @as(u16, @intFromBool(apu.enabled)) << 7 | playing;
 }
 
-pub fn writeStatus(apu: *Apu, value: u16, mask: u16) void {
+// GBATEK, "GBA Sound Control Registers", for the generators and their mix cleared by sound off.
+fn writeStatus(apu: *Apu, value: u16, mask: u16) void {
     apu.enabled = merged(apu.status(), value, mask) & 0x0080 != 0;
     if (apu.enabled) return;
+    apu.squares = @splat(.powerOn());
     apu.tone_mix = 0;
     for (&apu.fifos) |*fifo| fifo.emptyQueue();
-}
-
-pub fn bias(apu: *const Apu) u16 {
-    return apu.output_bias;
-}
-
-pub fn writeBias(apu: *Apu, value: u16, mask: u16) void {
-    apu.output_bias = merged(apu.output_bias, value, mask) & 0xC3FE;
-}
-
-// alyosha-tas gba-tests, fifo_dma/fifo, test 2.
-pub fn writeFifo(apu: *Apu, number: u1, value: u32, mask: u32) void {
-    if (apu.enabled) apu.fifos[number].write(value, mask);
 }
 
 pub fn fifoSample(apu: *const Apu, number: u1) i8 {
@@ -131,17 +179,30 @@ pub fn discardSamples(apu: *Apu) void {
 
 // GBATEK, "GBA Sound Control Registers", for an output period halved, and a bit of depth lost, by each step of bias bits 14 and 15.
 pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
-    const refills_wanted = if (apu.enabled) apu.playFifos(timers_overflowed) else 0;
-
-    if (apu.output_cycle & (@as(u9, longest_output_period - 1) >> apu.outputPeriodHalvings()) == 0) {
-        apu.output = .{ .left = apu.level(fifo_a_to_left_bit), .right = apu.level(fifo_a_to_right_bit) };
+    var refills_wanted: u2 = 0;
+    if (apu.enabled) {
+        refills_wanted = apu.playFifos(timers_overflowed);
+        if (apu.cycle % cycles_per_sequencer_step == 0) apu.stepSequencer();
+        for (&apu.squares) |*square| square.tick();
     }
-    if (apu.output_cycle % cycles_per_sample == 0 and apu.recorded_count < most_recorded) {
+
+    if (apu.cycle & (@as(u18, longest_output_period - 1) >> apu.outputPeriodHalvings()) == 0) {
+        apu.output = .{ .left = apu.level(.left), .right = apu.level(.right) };
+    }
+    if (apu.cycle % cycles_per_sample == 0 and apu.recorded_count < most_recorded) {
         apu.recorded[apu.recorded_count] = apu.output;
         apu.recorded_count += 1;
     }
-    apu.output_cycle +%= 1;
+    apu.cycle +%= 1;
     return refills_wanted;
+}
+
+// ares, "gba/apu/sequencer.cpp", for what each step moves.
+fn stepSequencer(apu: *Apu) void {
+    const step: u3 = @intCast(apu.cycle / cycles_per_sequencer_step);
+    if (step % 2 == 0) for (&apu.squares) |*square| square.stepLength();
+    if (step % 4 == 2) apu.squares[0].stepSweep();
+    if (step == 7) for (&apu.squares) |*square| square.stepEnvelope();
 }
 
 // alyosha-tas gba-tests, fifo_dma/fifo_4, for a refill wanted before the word is taken.
@@ -160,15 +221,23 @@ fn outputPeriodHalvings(apu: *const Apu) u2 {
     return @truncate(apu.output_bias >> 14);
 }
 
-const fifo_a_to_right_bit = 8;
-const fifo_a_to_left_bit = 9;
+const Side = enum(u1) { right, left };
 
-// GBATEK, "GBA Sound Control Registers".
-fn level(apu: *const Apu, fifo_a_to_side_bit: u4) u10 {
+// GBATEK, "GBA Sound Control Registers"; mGBA, "gba/audio.c", for a digit's share of the level.
+fn level(apu: *const Apu, side: Side) u10 {
+    const to_left: u4 = @backingInt(side);
     var sum: i16 = @intCast(apu.output_bias & 0x03FE);
     if (apu.enabled) {
+        var digits: u16 = 0;
+        for (apu.squares, 0..) |square, number| {
+            if (apu.tone_mix >> @intCast(8 + 4 * to_left + number) & 1 != 0) digits += square.digit();
+        }
+        const volume = apu.tone_mix >> (4 * to_left) & 7;
+        const ratio: u2 = @truncate(apu.direct_sound_control);
+        sum += @intCast(digits * 8 * (volume + 1) >> (4 - @as(u3, ratio)));
+
         for (apu.fifos, 0..) |fifo, number| {
-            const sent = apu.direct_sound_control >> @intCast(fifo_a_to_side_bit + 4 * number) & 1 != 0;
+            const sent = apu.direct_sound_control >> @intCast(8 + to_left + 4 * number) & 1 != 0;
             const at_full_volume = apu.direct_sound_control >> @intCast(2 + number) & 1 != 0;
             if (sent) sum += @as(i16, fifo.sample) * @as(i16, if (at_full_volume) 4 else 2);
         }
@@ -190,8 +259,15 @@ const timer_1_overflowed = 0b0010;
 
 fn switchedOn() Apu {
     var apu: Apu = .powerOn();
-    apu.writeStatus(sound_on, 0xFFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
     return apu;
+}
+
+fn writeFifo(apu: *Apu, number: u1, value: u32, mask: u32) void {
+    const low: Register = if (number == 0) .fifo_a_low else .fifo_b_low;
+    const high: Register = if (number == 0) .fifo_a_high else .fifo_b_high;
+    apu.writeRegister(low, @truncate(value), @truncate(mask));
+    apu.writeRegister(high, @truncate(value >> 16), @truncate(mask >> 16));
 }
 
 fn played(apu: *Apu, number: u1) i8 {
@@ -224,12 +300,12 @@ test "each side's level is the bias level plus, for each FIFO sent to it, four t
         .{ .control = 0x330C, .left = 0x200 + 4 * 16 - 4 * 3, .right = 0x200 + 4 * 16 - 4 * 3 },
     }) |row| {
         var apu = switchedOn();
-        apu.writeBias(0x0200, 0xFFFF);
-        apu.writeFifo(0, 16, 0xFFFF_FFFF);
-        apu.writeFifo(1, @as(u8, @bitCast(@as(i8, -3))), 0xFFFF_FFFF);
+        apu.writeRegister(.bias, 0x0200, 0xFFFF);
+        writeFifo(&apu, 0, 16, 0xFFFF_FFFF);
+        writeFifo(&apu, 1, @as(u8, @bitCast(@as(i8, -3))), 0xFFFF_FFFF);
         _ = apu.tick(timer_0_overflowed);
 
-        apu.writeDirectSoundControl(row.control, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, row.control, 0xFFFF);
 
         try expectEqual(Sample{ .left = row.left, .right = row.right }, latestSample(&apu));
     }
@@ -238,9 +314,9 @@ test "each side's level is the bias level plus, for each FIFO sent to it, four t
 test "a level is clipped to ten bits, then loses its low bit" {
     for ([_]struct { fifo_word: u32, level: u10 }{ .{ .fifo_word = 0x7F, .level = 0x3FE }, .{ .fifo_word = 0x80, .level = 0 } }) |row| {
         var apu = switchedOn();
-        apu.writeBias(0x0200, 0xFFFF);
-        apu.writeDirectSoundControl(0x330C, 0xFFFF);
-        for (0..2) |number| apu.writeFifo(@intCast(number), row.fifo_word, 0xFFFF_FFFF);
+        apu.writeRegister(.bias, 0x0200, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, 0x330C, 0xFFFF);
+        for (0..2) |number| writeFifo(&apu, @intCast(number), row.fifo_word, 0xFFFF_FFFF);
         _ = apu.tick(timer_0_overflowed);
 
         try expectEqual(Sample{ .left = row.level, .right = row.level }, latestSample(&apu));
@@ -256,7 +332,7 @@ test "a level keeps its top nine, eight, seven or six bits by bits 14 and 15 of 
     }) |row| {
         var apu: Apu = .powerOn();
 
-        apu.writeBias(row.bias, 0xFFFF);
+        apu.writeRegister(.bias, row.bias, 0xFFFF);
 
         try expectEqual(Sample{ .left = row.level, .right = row.level }, latestSample(&apu));
     }
@@ -272,7 +348,7 @@ test "the output takes a new level every 512, 256, 128 or 64 cycles by bits 14 a
         var apu: Apu = .powerOn();
         _ = apu.tick(0);
 
-        apu.writeBias(row.bias, 0xFFFF);
+        apu.writeRegister(.bias, row.bias, 0xFFFF);
         for (0..512) |_| _ = apu.tick(0);
 
         const samples_held = row.period / cycles_per_sample;
@@ -282,12 +358,12 @@ test "the output takes a new level every 512, 256, 128 or 64 cycles by bits 14 a
 
 test "with sound off a FIFO sent to a side adds nothing to its level" {
     var apu = switchedOn();
-    apu.writeBias(0x0200, 0xFFFF);
-    apu.writeDirectSoundControl(0x0304, 0xFFFF);
-    apu.writeFifo(0, 16, 0xFFFF_FFFF);
+    apu.writeRegister(.bias, 0x0200, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0x0304, 0xFFFF);
+    writeFifo(&apu, 0, 16, 0xFFFF_FFFF);
     _ = apu.tick(timer_0_overflowed);
 
-    apu.writeStatus(0x0000, 0xFFFF);
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
 
     try expectEqual(Sample{ .left = 0x200, .right = 0x200 }, latestSample(&apu));
 }
@@ -296,7 +372,7 @@ test "once 8192 samples are recorded the next are lost until they are discarded"
     var apu: Apu = .powerOn();
     for (0..8192 * cycles_per_sample) |_| _ = apu.tick(0);
 
-    apu.writeBias(0x0200, 0xFFFF);
+    apu.writeRegister(.bias, 0x0200, 0xFFFF);
     for (0..512) |_| _ = apu.tick(0);
     try expectEqual(.{ 8192, 0 }, .{ apu.samples().len, apu.samples()[8191].left });
     apu.discardSamples();
@@ -307,110 +383,110 @@ test "once 8192 samples are recorded the next are lost until they are discarded"
 test "power-on leaves every register zero and both FIFOs playing zero" {
     const apu: Apu = .powerOn();
 
-    try expectEqual(.{ 0, 0, 0, 0 }, .{ apu.toneMix(), apu.directSoundControl(), apu.status(), apu.bias() });
+    try expectEqual(.{ 0, 0, 0, 0 }, .{ apu.readRegister(.tone_mix), apu.readRegister(.direct_sound_control), apu.readRegister(.status), apu.readRegister(.bias) });
     try expectEqual(.{ 0, 0 }, .{ apu.fifoSample(0), apu.fifoSample(1) });
 }
 
 test "the status register stores bit 7 alone" {
     var apu: Apu = .powerOn();
 
-    apu.writeStatus(0xFFFF, 0xFFFF);
+    apu.writeRegister(.status, 0xFFFF, 0xFFFF);
 
-    try expectEqual(0x0080, apu.status());
+    try expectEqual(0x0080, apu.readRegister(.status));
 }
 
 test "a status write changes only the lanes in its mask" {
     var apu = switchedOn();
 
-    apu.writeStatus(0x0000, 0xFF00);
+    apu.writeRegister(.status, 0x0000, 0xFF00);
 
-    try expectEqual(sound_on, apu.status());
+    try expectEqual(sound_on, apu.readRegister(.status));
 }
 
 test "the tone mix register reads back all but bits 3 and 7" {
     var apu = switchedOn();
 
-    apu.writeToneMix(0xFFFF, 0xFFFF);
+    apu.writeRegister(.tone_mix, 0xFFFF, 0xFFFF);
 
-    try expectEqual(0xFF77, apu.toneMix());
+    try expectEqual(0xFF77, apu.readRegister(.tone_mix));
 }
 
 test "a tone mix write changes only the lanes in its mask" {
     var apu = switchedOn();
-    apu.writeToneMix(0x1203, 0xFFFF);
+    apu.writeRegister(.tone_mix, 0x1203, 0xFFFF);
 
-    apu.writeToneMix(0xFFFF, 0xFF00);
-    try expectEqual(0xFF03, apu.toneMix());
-    apu.writeToneMix(0x0040, 0x00FF);
-    try expectEqual(0xFF40, apu.toneMix());
+    apu.writeRegister(.tone_mix, 0xFFFF, 0xFF00);
+    try expectEqual(0xFF03, apu.readRegister(.tone_mix));
+    apu.writeRegister(.tone_mix, 0x0040, 0x00FF);
+    try expectEqual(0xFF40, apu.readRegister(.tone_mix));
 }
 
 test "the tone mix register ignores a write while sound is off" {
     var apu: Apu = .powerOn();
 
-    apu.writeToneMix(0xFFFF, 0xFFFF);
+    apu.writeRegister(.tone_mix, 0xFFFF, 0xFFFF);
 
-    try expectEqual(0, apu.toneMix());
+    try expectEqual(0, apu.readRegister(.tone_mix));
 }
 
 test "switching sound off clears the tone mix register and leaves the other two" {
     var apu = switchedOn();
-    apu.writeToneMix(0xFFFF, 0xFFFF);
-    apu.writeDirectSoundControl(0xFFFF, 0xFFFF);
-    apu.writeBias(0xFFFF, 0xFFFF);
+    apu.writeRegister(.tone_mix, 0xFFFF, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0xFFFF, 0xFFFF);
+    apu.writeRegister(.bias, 0xFFFF, 0xFFFF);
 
-    apu.writeStatus(0x0000, 0xFFFF);
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
 
-    try expectEqual(.{ 0, 0x770F, 0xC3FE }, .{ apu.toneMix(), apu.directSoundControl(), apu.bias() });
+    try expectEqual(.{ 0, 0x770F, 0xC3FE }, .{ apu.readRegister(.tone_mix), apu.readRegister(.direct_sound_control), apu.readRegister(.bias) });
 }
 
 test "the direct sound control register reads back all but bits 4 to 7, 11 and 15, even with sound off" {
     var apu: Apu = .powerOn();
 
-    apu.writeDirectSoundControl(0xFFFF, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0xFFFF, 0xFFFF);
 
-    try expectEqual(0x770F, apu.directSoundControl());
+    try expectEqual(0x770F, apu.readRegister(.direct_sound_control));
 }
 
 test "a direct sound control write changes only the lanes in its mask" {
     var apu: Apu = .powerOn();
-    apu.writeDirectSoundControl(0x1203, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0x1203, 0xFFFF);
 
-    apu.writeDirectSoundControl(0xFFFF, 0xFF00);
-    try expectEqual(0x7703, apu.directSoundControl());
-    apu.writeDirectSoundControl(0x0004, 0x00FF);
-    try expectEqual(0x7704, apu.directSoundControl());
+    apu.writeRegister(.direct_sound_control, 0xFFFF, 0xFF00);
+    try expectEqual(0x7703, apu.readRegister(.direct_sound_control));
+    apu.writeRegister(.direct_sound_control, 0x0004, 0x00FF);
+    try expectEqual(0x7704, apu.readRegister(.direct_sound_control));
 }
 
 test "the bias register reads back bits 1 to 9, 14 and 15" {
     var apu: Apu = .powerOn();
 
-    apu.writeBias(0xFFFF, 0xFFFF);
+    apu.writeRegister(.bias, 0xFFFF, 0xFFFF);
 
-    try expectEqual(0xC3FE, apu.bias());
+    try expectEqual(0xC3FE, apu.readRegister(.bias));
 }
 
 test "a bias write changes only the lanes in its mask" {
     var apu: Apu = .powerOn();
-    apu.writeBias(0x4200, 0xFFFF);
+    apu.writeRegister(.bias, 0x4200, 0xFFFF);
 
-    apu.writeBias(0xFFFF, 0xFF00);
-    try expectEqual(0xC300, apu.bias());
-    apu.writeBias(0x0080, 0x00FF);
-    try expectEqual(0xC380, apu.bias());
+    apu.writeRegister(.bias, 0xFFFF, 0xFF00);
+    try expectEqual(0xC300, apu.readRegister(.bias));
+    apu.writeRegister(.bias, 0x0080, 0x00FF);
+    try expectEqual(0xC380, apu.readRegister(.bias));
 }
 
 test "each overflow of a FIFO's timer plays the next byte of its oldest word, low byte first" {
     var apu = switchedOn();
-    apu.writeFifo(0, 0x80FF_7F01, 0xFFFF_FFFF);
-    apu.writeFifo(0, 0x0000_0002, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x80FF_7F01, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0000_0002, 0xFFFF_FFFF);
 
     for ([_]i8{ 1, 127, -1, -128, 2 }) |sample_played| try expectEqual(sample_played, played(&apu, 0));
 }
 
 test "a FIFO run dry plays zero" {
     var apu = switchedOn();
-    apu.writeFifo(0, 0x0101_0101, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0101_0101, 0xFFFF_FFFF);
     for (0..4) |_| _ = played(&apu, 0);
 
     try expectEqual(0, played(&apu, 0));
@@ -425,8 +501,8 @@ test "FIFO A follows timer 0 or 1 by bit 10 of direct sound control, FIFO B by b
         for (row.timers_followed, 0..) |followed, index| {
             const number: u1 = @intCast(index);
             var apu = switchedOn();
-            apu.writeDirectSoundControl(row.control, 0xFFFF);
-            apu.writeFifo(number, 0x0000_0001, 0xFFFF_FFFF);
+            apu.writeRegister(.direct_sound_control, row.control, 0xFFFF);
+            writeFifo(&apu, number, 0x0000_0001, 0xFFFF_FFFF);
 
             _ = apu.tick(~followed);
             try expectEqual(0, apu.fifoSample(number));
@@ -439,10 +515,10 @@ test "FIFO A follows timer 0 or 1 by bit 10 of direct sound control, FIFO B by b
 test "a FIFO write lands in the lanes of its mask, and its word is queued by the top byte" {
     var apu = switchedOn();
 
-    apu.writeFifo(0, 0xFFFF_0201, 0x0000_FFFF);
-    apu.writeFifo(0, 0xFF03_FFFF, 0x00FF_0000);
+    writeFifo(&apu, 0, 0xFFFF_0201, 0x0000_FFFF);
+    writeFifo(&apu, 0, 0xFF03_FFFF, 0x00FF_0000);
     try expectEqual(0, played(&apu, 0));
-    apu.writeFifo(0, 0x04FF_FFFF, 0xFF00_0000);
+    writeFifo(&apu, 0, 0x04FF_FFFF, 0xFF00_0000);
 
     for ([_]i8{ 1, 2, 3, 4 }) |sample_played| try expectEqual(sample_played, played(&apu, 0));
 }
@@ -450,8 +526,8 @@ test "a FIFO write lands in the lanes of its mask, and its word is queued by the
 // alyosha-tas gba-tests, fifo_dma/fifo_4.
 test "a FIFO wants a refill when its timer overflows with three words or fewer queued" {
     var apu = switchedOn();
-    for (0..4) |_| apu.writeFifo(0, 0, 0xFFFF_FFFF);
-    apu.writeDirectSoundControl(0x4000, 0xFFFF);
+    for (0..4) |_| writeFifo(&apu, 0, 0, 0xFFFF_FFFF);
+    apu.writeRegister(.direct_sound_control, 0x4000, 0xFFFF);
 
     try expectEqual(0b00, apu.tick(timer_0_overflowed));
     try expectEqual(0b01, apu.tick(timer_0_overflowed));
@@ -461,7 +537,7 @@ test "each FIFO wants its refill with its own bit, and neither without an overfl
     var apu = switchedOn();
 
     try expectEqual(0b11, apu.tick(timer_0_overflowed));
-    apu.writeDirectSoundControl(0x4000, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0x4000, 0xFFFF);
     try expectEqual(0b01, apu.tick(timer_0_overflowed));
     try expectEqual(0b10, apu.tick(timer_1_overflowed));
     try expectEqual(0b00, apu.tick(0));
@@ -470,19 +546,19 @@ test "each FIFO wants its refill with its own bit, and neither without an overfl
 // alyosha-tas gba-tests, fifo_dma/fifo_5.
 test "a write to a FIFO holding seven words empties it and is lost" {
     var apu = switchedOn();
-    for (0..7) |_| apu.writeFifo(0, 0x0101_0101, 0xFFFF_FFFF);
+    for (0..7) |_| writeFifo(&apu, 0, 0x0101_0101, 0xFFFF_FFFF);
 
-    apu.writeFifo(0, 0x0202_0202, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0202_0202, 0xFFFF_FFFF);
 
     try expectEqual(0, played(&apu, 0));
 }
 
 test "a word written once the first of seven is being played is played after the other six" {
     var apu = switchedOn();
-    for (1..8) |word| apu.writeFifo(0, @intCast(word), 0xFFFF_FFFF);
+    for (1..8) |word| writeFifo(&apu, 0, @intCast(word), 0xFFFF_FFFF);
     _ = played(&apu, 0);
 
-    apu.writeFifo(0, 0x0000_0008, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0000_0008, 0xFFFF_FFFF);
     for (0..3 + 4 * 6) |_| _ = played(&apu, 0);
 
     try expectEqual(8, played(&apu, 0));
@@ -492,12 +568,12 @@ test "bit 11 of a direct sound control write empties FIFO A's queue and bit 15 F
     for ([_]struct { reset: u16, emptied: u1 }{ .{ .reset = 0x0800, .emptied = 0 }, .{ .reset = 0x8000, .emptied = 1 } }) |row| {
         var apu = switchedOn();
         for (0..2) |number| {
-            apu.writeFifo(@intCast(number), 0x0000_0201, 0xFFFF_FFFF);
-            apu.writeFifo(@intCast(number), 0x0303_0303, 0xFFFF_FFFF);
+            writeFifo(&apu, @intCast(number), 0x0000_0201, 0xFFFF_FFFF);
+            writeFifo(&apu, @intCast(number), 0x0303_0303, 0xFFFF_FFFF);
         }
         _ = apu.tick(timer_0_overflowed);
 
-        apu.writeDirectSoundControl(row.reset, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, row.reset, 0xFFFF);
         _ = apu.tick(timer_0_overflowed);
         try expectEqual(.{ 2, 2 }, .{ apu.fifoSample(0), apu.fifoSample(1) });
         for (0..3) |_| _ = apu.tick(timer_0_overflowed);
@@ -509,9 +585,9 @@ test "bit 11 of a direct sound control write empties FIFO A's queue and bit 15 F
 
 test "a reset bit outside a write's mask empties nothing" {
     var apu = switchedOn();
-    apu.writeFifo(0, 0x0000_0001, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0000_0001, 0xFFFF_FFFF);
 
-    apu.writeDirectSoundControl(0x0800, 0x00FF);
+    apu.writeRegister(.direct_sound_control, 0x0800, 0x00FF);
 
     try expectEqual(1, played(&apu, 0));
 }
@@ -519,11 +595,11 @@ test "a reset bit outside a write's mask empties nothing" {
 // alyosha-tas gba-tests, fifo_dma/fifo, test 3.
 test "switching sound off empties both FIFOs' queues" {
     var apu = switchedOn();
-    apu.writeFifo(0, 0x0000_0001, 0xFFFF_FFFF);
-    apu.writeFifo(1, 0x0000_0001, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0000_0001, 0xFFFF_FFFF);
+    writeFifo(&apu, 1, 0x0000_0001, 0xFFFF_FFFF);
 
-    apu.writeStatus(0x0000, 0xFFFF);
-    apu.writeStatus(sound_on, 0xFFFF);
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
     _ = apu.tick(timer_0_overflowed);
 
     try expectEqual(.{ 0, 0 }, .{ apu.fifoSample(0), apu.fifoSample(1) });
@@ -533,20 +609,143 @@ test "switching sound off empties both FIFOs' queues" {
 test "a FIFO write while sound is off is dropped" {
     var apu: Apu = .powerOn();
 
-    apu.writeFifo(0, 0x0000_0001, 0xFFFF_FFFF);
-    apu.writeStatus(sound_on, 0xFFFF);
+    writeFifo(&apu, 0, 0x0000_0001, 0xFFFF_FFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
 
     try expectEqual(0, played(&apu, 0));
 }
 
 test "with sound off an overflow neither plays nor wants a refill" {
     var apu = switchedOn();
-    apu.writeFifo(0, 0x0000_0201, 0xFFFF_FFFF);
+    writeFifo(&apu, 0, 0x0000_0201, 0xFFFF_FFFF);
     _ = apu.tick(timer_0_overflowed);
-    apu.writeStatus(0x0000, 0xFFFF);
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
 
     try expectEqual(0b00, apu.tick(timer_0_overflowed));
     try expectEqual(1, apu.fifoSample(0));
-    apu.writeStatus(sound_on, 0xFFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
     try expectEqual(2, played(&apu, 0));
+}
+
+const trigger = 0x8000;
+const length_counted = 0x4000;
+
+fn tickTimes(apu: *Apu, times: usize) void {
+    for (0..times) |_| _ = apu.tick(0);
+}
+
+fn cycleStopped(apu: *Apu, started_after: usize) usize {
+    var cycle = started_after;
+    while (apu.readRegister(.status).? & 0x0001 != 0) : (cycle += 1) _ = apu.tick(0);
+    return cycle - 1;
+}
+
+test "a length steps on every other sequencer step, each step 32768 cycles" {
+    for ([_]struct { started_after: usize, cycle_stopped: usize }{
+        .{ .started_after = 1, .cycle_stopped = 2 * 32768 },
+        .{ .started_after = 2 * 32768 + 1, .cycle_stopped = 4 * 32768 },
+    }) |row| {
+        var apu = switchedOn();
+        tickTimes(&apu, row.started_after);
+
+        apu.writeRegister(.square_1_duty_and_envelope, 0xF000 | 63, 0xFFFF);
+        apu.writeRegister(.square_1_control, trigger | length_counted, 0xFFFF);
+
+        try expectEqual(row.cycle_stopped, cycleStopped(&apu, row.started_after));
+    }
+}
+
+test "the first square's sweep steps on sequencer steps 2 and 6" {
+    for ([_]struct { started_after: usize, cycle_stopped: usize }{
+        .{ .started_after = 1, .cycle_stopped = 2 * 32768 },
+        .{ .started_after = 2 * 32768 + 1, .cycle_stopped = 6 * 32768 },
+    }) |row| {
+        var apu = switchedOn();
+        tickTimes(&apu, row.started_after);
+
+        apu.writeRegister(.square_1_sweep, 0x0011, 0xFFFF);
+        apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
+        apu.writeRegister(.square_1_control, trigger | 1024, 0xFFFF);
+
+        try expectEqual(row.cycle_stopped, cycleStopped(&apu, row.started_after));
+    }
+}
+
+test "the envelopes step on sequencer step 7" {
+    for ([_]struct { started_after: usize, level: u10 }{
+        .{ .started_after = 7 * 32768, .level = 14 * 16 },
+        .{ .started_after = 7 * 32768 + 1, .level = 15 * 16 },
+    }) |row| {
+        var apu = switchedOn();
+        apu.writeRegister(.tone_mix, 0x1107, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
+        tickTimes(&apu, row.started_after);
+
+        apu.writeRegister(.square_1_duty_and_envelope, 0xF100, 0xFFFF);
+        apu.writeRegister(.square_1_control, trigger, 0xFFFF);
+        tickTimes(&apu, 32768);
+
+        try expectEqual(row.level, latestSample(&apu).right);
+    }
+}
+
+// mGBA, "gba/audio.c".
+test "each side's level adds, for the squares sent to it, their digits times eight and its volume plus one, shifted right by four less the ratio" {
+    for ([_]struct { tone_mix: u16, ratio: u16, left: u10, right: u10 }{
+        .{ .tone_mix = 0x0077, .ratio = 2, .left = 0, .right = 0 },
+        .{ .tone_mix = 0x1177, .ratio = 2, .left = 15 * 8 * 8 >> 2, .right = 15 * 8 * 8 >> 2 },
+        .{ .tone_mix = 0x2173, .ratio = 2, .left = 5 * 8 * 8 >> 2, .right = 15 * 8 * 4 >> 2 },
+        .{ .tone_mix = 0x3070, .ratio = 2, .left = 20 * 8 * 8 >> 2, .right = 0 },
+        .{ .tone_mix = 0x1177, .ratio = 0, .left = 15 * 8 * 8 >> 4, .right = 15 * 8 * 8 >> 4 },
+        .{ .tone_mix = 0x1177, .ratio = 1, .left = 15 * 8 * 8 >> 3, .right = 15 * 8 * 8 >> 3 },
+        .{ .tone_mix = 0x1177, .ratio = 3, .left = 15 * 8 * 8 >> 1, .right = 15 * 8 * 8 >> 1 },
+    }) |row| {
+        var apu = switchedOn();
+        apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
+        apu.writeRegister(.square_1_control, trigger, 0xFFFF);
+        apu.writeRegister(.square_2_duty_and_envelope, 0x5000, 0xFFFF);
+        apu.writeRegister(.square_2_control, trigger, 0xFFFF);
+
+        apu.writeRegister(.tone_mix, row.tone_mix, 0xFFFF);
+        apu.writeRegister(.direct_sound_control, row.ratio, 0xFFFF);
+
+        try expectEqual(Sample{ .left = row.left, .right = row.right }, latestSample(&apu));
+    }
+}
+
+test "status bits 0 and 1 report the squares playing" {
+    var apu = switchedOn();
+    apu.writeRegister(.square_2_duty_and_envelope, 0xF000, 0xFFFF);
+
+    apu.writeRegister(.square_2_control, trigger, 0xFFFF);
+    try expectEqual(sound_on | 0b10, apu.readRegister(.status));
+    apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
+    apu.writeRegister(.square_1_control, trigger, 0xFFFF);
+
+    try expectEqual(sound_on | 0b11, apu.readRegister(.status));
+}
+
+test "switching sound off stops the squares and clears their registers" {
+    var apu = switchedOn();
+    apu.writeRegister(.square_1_sweep, 0xFFFF, 0xFFFF);
+    apu.writeRegister(.square_1_duty_and_envelope, 0xFFFF, 0xFFFF);
+    apu.writeRegister(.square_1_control, 0xFFFF, 0xFFFF);
+
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
+    apu.writeRegister(.status, sound_on, 0xFFFF);
+
+    try expectEqual(.{ sound_on, 0, 0, 0 }, .{
+        apu.readRegister(.status),
+        apu.readRegister(.square_1_sweep),
+        apu.readRegister(.square_1_duty_and_envelope),
+        apu.readRegister(.square_1_control),
+    });
+}
+
+test "a square's register ignores a write while sound is off" {
+    var apu: Apu = .powerOn();
+
+    apu.writeRegister(.square_2_duty_and_envelope, 0xFFFF, 0xFFFF);
+
+    try expectEqual(0, apu.readRegister(.square_2_duty_and_envelope));
 }
