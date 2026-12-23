@@ -29,11 +29,13 @@ keypad: Keypad,
 serial: Serial,
 apu: Apu,
 post_boot_flag: bool,
-halted: bool,
+power: Power,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
 pub const bios_size = 16 * 1024;
+
+const Power = enum { running, halted };
 
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemory.Kind) Board {
     return .{
@@ -55,7 +57,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .serial = .powerOn(),
         .apu = .powerOn(),
         .post_boot_flag = false,
-        .halted = false,
+        .power = .running,
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -106,11 +108,11 @@ pub fn interruptRequested(board: *const Board) bool {
 }
 
 pub fn stepHalted(board: *Board) void {
-    std.debug.assert(board.halted);
+    std.debug.assert(board.power == .halted);
     board.freeCycle();
     if (board.interrupts.wakes()) {
         board.freeCycle();
-        board.halted = false;
+        board.power = .running;
     }
 }
 
@@ -514,7 +516,7 @@ fn writeVideoRegister(board: *Board, register: Ppu.Register, value: u16, mask: u
 fn writePostBootFlagAndHalt(board: *Board, value: u16, mask: u16) void {
     if (!board.executing_bios) return;
     if (value & mask & 0x0001 != 0) board.post_boot_flag = true;
-    if (mask & 0xFF00 != 0 and value & 0x8000 == 0) board.halted = true;
+    if (mask & 0xFF00 != 0 and value & 0x8000 == 0) board.power = .halted;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -1501,20 +1503,20 @@ fn executingBios() Board {
 // NanoBoyAdvance hw-test, "haltcnt".
 test "a BIOS write halts via the halt register unless stop is set; bit 0 sets the post-boot flag" {
     inline for (.{
-        .{ u8, halt_address, 0x00, true, false },
-        .{ u8, halt_address, 0x7F, true, false },
-        .{ u8, halt_address, 0x80, false, false },
-        .{ u8, post_boot_flag_address, 0x01, false, true },
-        .{ u16, post_boot_flag_address, 0x0000, true, false },
-        .{ u16, post_boot_flag_address, 0x0001, true, true },
-        .{ u32, post_boot_flag_address, 0x0000_0000, true, false },
+        .{ u8, halt_address, 0x00, .halted, false },
+        .{ u8, halt_address, 0x7F, .halted, false },
+        .{ u8, halt_address, 0x80, .running, false },
+        .{ u8, post_boot_flag_address, 0x01, .running, true },
+        .{ u16, post_boot_flag_address, 0x0000, .halted, false },
+        .{ u16, post_boot_flag_address, 0x0001, .halted, true },
+        .{ u32, post_boot_flag_address, 0x0000_0000, .halted, false },
     }) |row| {
-        const Data, const address, const value, const halted, const post_boot_flag = row;
+        const Data, const address, const value, const power, const post_boot_flag = row;
         var board = executingBios();
 
         board.write(Data, address, .nonsequential, value);
 
-        try expectEqual(.{ halted, post_boot_flag }, .{ board.halted, board.post_boot_flag });
+        try expectEqual(.{ power, post_boot_flag }, .{ board.power, board.post_boot_flag });
     }
 }
 
@@ -1526,7 +1528,7 @@ test "halt and post-boot flag writes are dropped once the CPU fetches from outsi
     board.write(u8, halt_address, .nonsequential, 0x00);
     board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
 
-    try expectEqual(.{ false, false }, .{ board.halted, board.post_boot_flag });
+    try expectEqual(.{ .running, false }, .{ board.power, board.post_boot_flag });
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
@@ -1551,7 +1553,7 @@ test "a halted board steps one cycle at a time while no enabled interrupt flag i
 
     for (0..100) |_| board.stepHalted();
 
-    try expectEqual(.{ true, halted_at + 100 }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .halted, halted_at + 100 }, .{ board.power, board.cycles });
     try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
@@ -1565,7 +1567,7 @@ fn startingTimer0WithItsInterruptEnabled(master_enable: u16) Board {
 
 fn stepsUntilResumed(board: *Board) !usize {
     for (0..100) |steps| {
-        if (!board.halted) return steps;
+        if (board.power == .running) return steps;
         board.stepHalted();
     }
     return error.StillHalted;
@@ -1594,7 +1596,7 @@ test "a request that rises in the cycle of the halt write is not seen until the 
     board.write(u8, halt_address, .nonsequential, 0x00);
 
     board.stepHalted();
-    try expectEqual(.{ false, false }, .{ board.halted, board.interruptRequested() });
+    try expectEqual(.{ .running, false }, .{ board.power, board.interruptRequested() });
     board.internal();
     try expectEqual(true, board.interruptRequested());
 }
@@ -1609,7 +1611,7 @@ test "a halted board resumes in the same cycle with the master enable clear, req
     board.write(u8, halt_address, .nonsequential, 0x00);
     for (0..steps) |_| board.stepHalted();
 
-    try expectEqual(.{ false, with_master_enable.cycles }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .running, with_master_enable.cycles }, .{ board.power, board.cycles });
     board.internal();
     try expectEqual(false, board.interruptRequested());
 }
@@ -1623,7 +1625,7 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
 
     board.stepHalted();
 
-    try expectEqual(.{ false, halted_at + 2 }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .running, halted_at + 2 }, .{ board.power, board.cycles });
 }
 
 test "the Game Pak prefetcher keeps reading while halted, no faster than while running" {
@@ -1648,7 +1650,7 @@ test "a halt write halts the board once the post-boot flag is set" {
 
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    try expectEqual(true, board.halted);
+    try expectEqual(.halted, board.power);
 }
 
 const dma_0_address = 0x0400_00B0;

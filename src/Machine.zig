@@ -25,7 +25,10 @@ pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, s
 }
 
 pub fn step(machine: *Machine) void {
-    if (machine.board.halted) machine.board.stepHalted() else machine.cpu.step(&machine.board);
+    switch (machine.board.power) {
+        .running => machine.cpu.step(&machine.board),
+        .halted => machine.board.stepHalted(),
+    }
 }
 
 pub fn runFrame(machine: *Machine) void {
@@ -109,7 +112,7 @@ const mov_r6_1_address = program_address + 4 * 14;
 
 fn stepUntilRunning(machine: *Machine) !void {
     for (0..1000) |_| {
-        if (!machine.board.halted) return;
+        if (machine.board.power == .running) return;
         machine.step();
     }
     return error.StillHalted;
@@ -214,11 +217,11 @@ test "the instruction writing the halt register runs last, and each halted step 
     machine.powerOn(&bios, &.{}, .none);
 
     for (0..steps_to_halt) |_| machine.step();
-    try expectEqual(true, machine.board.halted);
+    try expectEqual(.halted, machine.board.power);
     const halted_at = machine.board.cycles;
     for (0..10) |_| machine.step();
 
-    try expectEqual(.{ true, halted_at + 10 }, .{ machine.board.halted, machine.board.cycles });
+    try expectEqual(.{ .halted, halted_at + 10 }, .{ machine.board.power, machine.board.cycles });
     try expectEqual(0, machine.cpu.registers.read(5));
 }
 
@@ -267,7 +270,7 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
-    try expectEqual(.{ true, true }, .{ machine.board.halted, machine.board.interruptRequested() });
+    try expectEqual(.{ .halted, true }, .{ machine.board.power, machine.board.interruptRequested() });
     try stepUntilRunning(&machine);
 
     machine.step();
