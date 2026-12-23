@@ -1,5 +1,6 @@
 const std = @import("std");
 const Cpu = @import("Cpu.zig");
+const Apu = @import("Apu.zig");
 const Board = @import("Board.zig");
 const Keypad = @import("Keypad.zig");
 const Ppu = @import("Ppu.zig");
@@ -14,6 +15,8 @@ pub const Keys = Keypad.Keys;
 pub const Colour = Ppu.Colour;
 pub const Frame = Ppu.Frame;
 pub const SaveChip = SaveMemory.Kind;
+pub const Sample = Apu.Sample;
+pub const samples_per_second = 16_777_216 / Apu.cycles_per_sample;
 
 // A machine is half a megabyte, and returning one takes over twice that in stack.
 pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveChip) void {
@@ -26,12 +29,17 @@ pub fn step(machine: *Machine) void {
 }
 
 pub fn runFrame(machine: *Machine) void {
+    machine.board.apu.discardSamples();
     const finished = machine.board.ppu.frames_finished;
     while (machine.board.ppu.frames_finished == finished) machine.step();
 }
 
 pub fn frame(machine: *const Machine) *const Frame {
     return &machine.board.ppu.frame;
+}
+
+pub fn samples(machine: *const Machine) []const Sample {
+    return machine.board.apu.samples();
 }
 
 pub fn save(machine: *Machine) []u8 {
@@ -339,6 +347,21 @@ test "a frame run leaves the whole picture drawn" {
     machine.runFrame();
 
     try expectEqual(@as(Frame, @splat(@splat(.fromHalfword(0x001F)))), machine.frame().*);
+}
+
+test "a frame run leaves the samples of its own cycles, one for every 64" {
+    comptime std.debug.assert(cycles_per_frame % b_to_itself_cycles == 0 and cycles_per_frame % Apu.cycles_per_sample == 0);
+    const mov_r0_0x200: u32 = 0xE3A0_0C02;
+    const strh_r0_at_r1_plus_0x88: u32 = 0xE1C1_08B8;
+    const bios = biosRunning(&.{ mov_r1_0x04000000, mov_r0_0x200, strh_r0_at_r1_plus_0x88, b_to_itself });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
+
+    machine.runFrame();
+
+    const at_the_bias_level: [cycles_per_frame / Apu.cycles_per_sample]Sample = @splat(.{ .left = 0x200, .right = 0x200 });
+    try std.testing.expectEqualSlices(Sample, &at_the_bias_level, machine.samples());
 }
 
 test "a copy of a machine is a capture, and a machine copied from it runs on identically" {
