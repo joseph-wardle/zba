@@ -394,14 +394,23 @@ fn biosStoppingUntilAIsHeld() [bios_size]u8 {
     });
 }
 
-test "a frame run returns as the machine stops, and one begun stopped returns at once with no samples" {
+test "a frame run returns as the machine stops" {
     const bios = biosStoppingUntilAIsHeld();
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
 
     machine.runFrame();
-    try expectEqual(.stopped, machine.board.power);
+
+    try expectEqual(.{ .stopped, 0 }, .{ machine.board.power, machine.board.ppu.frames_finished });
+}
+
+test "a frame run begun stopped returns at once with no samples" {
+    const bios = biosStoppingUntilAIsHeld();
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
     const stopped_at = machine.cycles();
+
     machine.runFrame();
 
     try expectEqual(stopped_at, machine.cycles());

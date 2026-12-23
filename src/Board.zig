@@ -116,7 +116,7 @@ pub fn stepHalted(board: *Board) void {
     }
 }
 
-// GBATEK, "BIOS Halt Functions": of the three interrupts that end stop, only the keypad's has a source here.
+// GBATEK, "BIOS Halt Functions": the keypad, the Game Pak or the serial input line ends stop, and nothing here drives the last two.
 pub fn stepStopped(board: *Board) void {
     std.debug.assert(board.power == .stopped);
     const enabled: Interrupts.Sources = @fromBackingInt(board.interrupts.enabled());
@@ -1569,7 +1569,7 @@ fn stoppedWith(key_control: u16, interrupt_enable: u16) Board {
 }
 
 // GBATEK, "BIOS Halt Functions".
-test "a stopped board wakes when the keypad requests its interrupt and the interrupt is enabled, whatever the master enable" {
+test "a stopped board wakes when the keypad requests its interrupt and the interrupt is enabled, the master enable clear" {
     for ([_]struct { key_control: u16, interrupt_enable: u16, held: Keypad.Keys, power: Power }{
         .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .a = true }, .power = .running },
         .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .b = true }, .power = .stopped },
@@ -1586,20 +1586,43 @@ test "a stopped board wakes when the keypad requests its interrupt and the inter
 }
 
 // GBATEK, "BIOS Halt Functions".
-test "no cycle passes while a board is stopped, nor as it wakes" {
+test "no cycle passes while a board is stopped" {
     const timer_counting_every_cycle = 0x0080_0000;
     var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
     board.write(u32, timer_0_address, .nonsequential, timer_counting_every_cycle);
     const stopped_at = .{ board.cycles, board.load(u16, timer_0_address) };
 
     for (0..100) |_| board.stepStopped();
-    board.keypad.held = .{ .a = true };
-    board.stepStopped();
 
-    try expectEqual(.{ .running, stopped_at }, .{ board.power, .{ board.cycles, board.load(u16, timer_0_address) } });
+    try expectEqual(stopped_at, .{ board.cycles, board.load(u16, timer_0_address) });
 }
 
-test "the keypad's interrupt is raised by the first cycle after a stopped board wakes" {
+test "a stopped board wakes without a cycle passing" {
+    var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
+    const stopped_at = board.cycles;
+    board.keypad.held = .{ .a = true };
+
+    board.stepStopped();
+
+    try expectEqual(.{ .running, stopped_at }, .{ board.power, board.cycles });
+}
+
+test "a board stopped with its waking key already held wakes at once, and no second interrupt is raised" {
+    var board = executingBios();
+    board.keypad.held = .{ .a = true };
+    board.write(u16, key_control_address, .nonsequential, a_selected_with_interrupt);
+    board.write(u16, interrupt_enable_address, .nonsequential, keypad_interrupt);
+    board.write(u16, interrupt_flags_address, .nonsequential, keypad_interrupt);
+    board.write(u8, halt_address, .nonsequential, 0x80);
+
+    board.stepStopped();
+    board.internal();
+    board.internal();
+
+    try expectEqual(.{ .running, 0 }, .{ board.power, board.load(u16, interrupt_flags_address) });
+}
+
+test "the first cycle after a stopped board wakes raises the keypad's interrupt, readable a cycle later" {
     var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
     board.keypad.held = .{ .a = true };
     board.stepStopped();

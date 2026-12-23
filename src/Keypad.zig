@@ -3,7 +3,7 @@ const Keypad = @This();
 
 held: Keys,
 interrupt_control: InterruptControl,
-requesting: bool,
+was_requesting: bool,
 
 // GBATEK, "GBA Keypad Input".
 pub const Keys = packed struct(u10) {
@@ -27,7 +27,7 @@ const InterruptControl = packed struct(u16) {
 };
 
 pub fn powerOn() Keypad {
-    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .requesting = false };
+    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .was_requesting = false };
 }
 
 pub fn input(keypad: *const Keypad) u16 {
@@ -44,9 +44,9 @@ pub fn writeControl(keypad: *Keypad, value: u16, mask: u16) void {
 }
 
 pub fn tick(keypad: *Keypad) bool {
-    const was_requesting = keypad.requesting;
-    keypad.requesting = keypad.requests();
-    return keypad.requesting and !was_requesting;
+    const newly_requesting = keypad.requests() and !keypad.was_requesting;
+    keypad.was_requesting = keypad.requests();
+    return newly_requesting;
 }
 
 pub fn requests(keypad: *const Keypad) bool {
