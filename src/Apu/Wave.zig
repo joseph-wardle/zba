@@ -188,14 +188,14 @@ test "a bank of 32 digits plays round" {
 
 test "a wave is silent and still until triggered with bit 7 set" {
     for ([_]struct { selection: u16, control: u16 }{ .{ .selection = on | bank_1, .control = 2047 }, .{ .selection = bank_1, .control = trigger | 2047 } }) |row| {
-        var wave = holding(@splat(0xFFFF));
+        var wave = holding(up_then_down);
         wave.writeSelection(row.selection, 0xFFFF);
 
         wave.writeControl(row.control, 0xFFFF);
 
         try expectEqual(.{ false, [2]u4{ 0, 0 } }, .{ wave.playing, digitsPlayed(&wave, 2) });
         wave.writeSelection(0, 0xFFFF);
-        try expectEqual(0xFFFF, wave.readRam(0));
+        try expectEqual(0x2301, wave.readRam(0));
     }
 }
 
@@ -285,6 +285,7 @@ test "a counted length written as n stops the wave after 256 − n length steps"
     var wave = holding(up_then_down);
     wave.writeSelection(on, 0xFFFF);
     wave.writeLengthAndVolume(whole_volume | 254, 0xFFFF);
+    wave.writeLengthAndVolume(whole_volume, 0xFF00);
     wave.writeControl(trigger | length_counted, 0xFFFF);
 
     wave.stepLength();

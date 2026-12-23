@@ -266,19 +266,22 @@ const Side = enum(u1) { right, left };
 
 // GBATEK, "GBA Sound Control Registers"; mGBA, "gba/audio.c", for a digit's share of the level.
 fn level(apu: *const Apu, side: Side) u10 {
-    const to_left: u4 = @backingInt(side);
+    const side_number: u4 = @backingInt(side);
+    const generators_sent = apu.tone_mix >> (8 + 4 * side_number);
+    const generators_volume = apu.tone_mix >> (4 * side_number) & 7;
+    const generators_ratio: u2 = @truncate(apu.direct_sound_control);
+    const fifo_a_sent_bit = 8 + side_number;
+
     var sum: i16 = @intCast(apu.output_bias & 0x03FE);
     if (apu.enabled) {
         var digits: u16 = 0;
         for ([_]u4{ apu.squares[0].digit(), apu.squares[1].digit(), apu.wave.digit(), apu.noise.digit() }, 0..) |digit, number| {
-            if (apu.tone_mix >> @intCast(8 + 4 * to_left + number) & 1 != 0) digits += digit;
+            if (generators_sent >> @intCast(number) & 1 != 0) digits += digit;
         }
-        const volume = apu.tone_mix >> (4 * to_left) & 7;
-        const ratio: u2 = @truncate(apu.direct_sound_control);
-        sum += @intCast(digits * 8 * (volume + 1) >> (4 - @as(u3, ratio)));
+        sum += @intCast(digits * 8 * (generators_volume + 1) >> (4 - @as(u3, generators_ratio)));
 
         for (apu.fifos, 0..) |fifo, number| {
-            const sent = apu.direct_sound_control >> @intCast(8 + to_left + 4 * number) & 1 != 0;
+            const sent = apu.direct_sound_control >> @intCast(fifo_a_sent_bit + 4 * number) & 1 != 0;
             const at_full_volume = apu.direct_sound_control >> @intCast(2 + number) & 1 != 0;
             if (sent) sum += @as(i16, fifo.sample) * @as(i16, if (at_full_volume) 4 else 2);
         }
@@ -791,6 +794,23 @@ test "the wave's and the noise's lengths step with the squares', and status bit 
     tickTimes(&apu, 1);
 
     try expectEqual(sound_on, apu.readRegister(.status));
+}
+
+test "the squares and the wave move on with the cycles sound is on" {
+    var apu = switchedOn();
+    apu.writeRegister(.tone_mix, 0x4177, 0xFFFF);
+    apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
+    apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
+    apu.writeRegister(.square_1_control, trigger, 0xFFFF);
+    apu.writeRegister(wave_ram_first, 0x2001, 0xFFFF);
+    apu.writeRegister(.wave_selection, 0x00C0, 0xFFFF);
+    apu.writeRegister(.wave_length_and_volume, 0x2000, 0xFFFF);
+    apu.writeRegister(.wave_control, trigger, 0xFFFF);
+    try expectEqual(Sample{ .left = 0, .right = 15 * 16 }, latestSample(&apu));
+
+    tickTimes(&apu, 32768 - 512);
+
+    try expectEqual(Sample{ .left = 2 * 16, .right = 0 }, latestSample(&apu));
 }
 
 test "the noise is sent to a side by bits 11 and 15 of the tone mix, and its envelope steps with the squares'" {

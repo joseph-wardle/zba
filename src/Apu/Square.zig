@@ -201,7 +201,7 @@ test "a trigger restarts the period and keeps the duty step" {
 test "a square is silent until triggered" {
     var square: Square = .powerOn();
     square.writeDutyAndEnvelope(full_volume, 0xFFFF);
-    square.writeControl(2047, 0xFFFF);
+    square.writeControl(trigger | 2047, 0x00FF);
 
     try expectEqual(.{ false, 0 }, .{ square.playing, cyclesHigh(&square, 8 * 16) });
 }
@@ -209,13 +209,14 @@ test "a square is silent until triggered" {
 test "a counted length written as n stops the square after 64 − n length steps" {
     var square: Square = .powerOn();
     square.writeDutyAndEnvelope(full_volume | 62, 0xFFFF);
+    square.writeDutyAndEnvelope(full_volume, 0xFF00);
     square.writeControl(trigger | length_counted, 0xFFFF);
 
     square.stepLength();
-    try expectEqual(true, square.playing);
+    try expectEqual(.{ true, 15 }, .{ square.playing, square.digit() });
     square.stepLength();
 
-    try expectEqual(false, square.playing);
+    try expectEqual(.{ false, 0 }, .{ square.playing, square.digit() });
 }
 
 test "an envelope that silences stops the square, and a trigger then starts nothing" {
@@ -305,6 +306,16 @@ test "a sweep turned to rise after it has fallen stops the square" {
 
         try expectEqual(row.playing, square.playing);
     }
+}
+
+test "a trigger forgets that the sweep has fallen" {
+    var square = triggered(0x18, full_volume, 1024);
+    square.stepSweep();
+
+    square.writeControl(trigger, 0xFFFF);
+    square.writeSweep(0x10, 0xFFFF);
+
+    try expectEqual(true, square.playing);
 }
 
 test "a frequency written during a sweep is replaced at the sweep's next move" {

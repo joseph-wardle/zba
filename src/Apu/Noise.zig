@@ -171,13 +171,15 @@ test "a noise is silent until triggered" {
 test "a counted length written as n stops the noise after 64 − n length steps" {
     var noise: Noise = .powerOn();
     noise.writeLengthAndEnvelope(full_volume | 62, 0xFFFF);
-    noise.writeControl(trigger | length_counted, 0xFFFF);
+    noise.writeLengthAndEnvelope(full_volume, 0xFF00);
+    noise.writeControl(trigger | length_counted | seven_bits, 0xFFFF);
+    tickTimes(&noise, 7 * 32);
 
     noise.stepLength();
-    try expectEqual(true, noise.playing);
+    try expectEqual(.{ true, 15 }, .{ noise.playing, noise.digit() });
     noise.stepLength();
 
-    try expectEqual(false, noise.playing);
+    try expectEqual(.{ false, 0 }, .{ noise.playing, noise.digit() });
 }
 
 test "an envelope that silences stops the noise, and a trigger then starts nothing" {
