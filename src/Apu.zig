@@ -126,9 +126,9 @@ pub fn readRegister(apu: *const Apu, register: Register) ?u16 {
         .square_2_duty_and_envelope => apu.squares[1].dutyAndEnvelope(),
         .square_2_control => apu.squares[1].control(),
         .wave_selection => apu.wave.selectionRegister(),
-        .wave_length_and_volume => apu.wave.volumeRegister(),
+        .wave_length_and_volume => apu.wave.lengthAndVolume(),
         .wave_control => apu.wave.control(),
-        .noise_length_and_envelope => apu.noise.envelopeRegister(),
+        .noise_length_and_envelope => apu.noise.lengthAndEnvelope(),
         .noise_control => apu.noise.control(),
         .tone_mix => apu.tone_mix,
         .direct_sound_control => apu.direct_sound_control,
@@ -209,7 +209,7 @@ pub fn discardSamples(apu: *Apu) void {
     apu.recorded_count = 0;
 }
 
-// GBATEK, "GBA Sound Control Registers", for an output period halved, and a bit of depth lost, by each step of bias bits 14 and 15.
+// GBATEK, "GBA Sound Control Registers", for an output period halved by each step of bias bits 14 and 15.
 pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
     var refills_wanted: u2 = 0;
     if (apu.enabled) {
@@ -264,7 +264,7 @@ fn outputPeriodHalvings(apu: *const Apu) u2 {
 
 const Side = enum(u1) { right, left };
 
-// GBATEK, "GBA Sound Control Registers"; mGBA, "gba/audio.c", for a digit's share of the level.
+// GBATEK, "GBA Sound Control Registers", for a bit of depth lost by each step of bias bits 14 and 15; mGBA, "gba/audio.c", for a digit's share of the level.
 fn level(apu: *const Apu, side: Side) u10 {
     const side_number: u4 = @backingInt(side);
     const generators_sent = apu.tone_mix >> (8 + 4 * side_number);
@@ -675,15 +675,26 @@ const trigger = 0x8000;
 const length_counted = 0x4000;
 const wave_ram_first: Register = @fromBackingInt(0x90);
 const wave_ram_last: Register = @fromBackingInt(0x9E);
+const wave_period_at_frequency_0 = 8 * 2048;
 
-fn tickTimes(apu: *Apu, times: usize) void {
-    for (0..times) |_| _ = apu.tick(0);
+fn tickTimes(apu: *Apu, count: usize) void {
+    for (0..count) |_| _ = apu.tick(0);
 }
 
-fn cycleStopped(apu: *Apu, started_after: usize) usize {
-    var cycle = started_after;
-    while (apu.readRegister(.status).? & 0x0001 != 0) : (cycle += 1) _ = apu.tick(0);
-    return cycle - 1;
+fn cycleStopped(apu: *Apu, started_after: usize) !usize {
+    for (started_after..8 * 32768) |cycle| {
+        if (apu.readRegister(.status).? & 0x0001 == 0) return cycle - 1;
+        _ = apu.tick(0);
+    }
+    return error.StillPlaying;
+}
+
+fn loudest(apu: *Apu) Sample {
+    apu.discardSamples();
+    tickTimes(apu, 16 * 512);
+    var peak: Sample = .{ .left = 0, .right = 0 };
+    for (apu.samples()) |sample| peak = .{ .left = @max(peak.left, sample.left), .right = @max(peak.right, sample.right) };
+    return peak;
 }
 
 test "a length steps on every other sequencer step, each step 32768 cycles" {
@@ -697,7 +708,7 @@ test "a length steps on every other sequencer step, each step 32768 cycles" {
         apu.writeRegister(.square_1_duty_and_envelope, 0xF000 | 63, 0xFFFF);
         apu.writeRegister(.square_1_control, trigger | length_counted, 0xFFFF);
 
-        try expectEqual(row.cycle_stopped, cycleStopped(&apu, row.started_after));
+        try expectEqual(row.cycle_stopped, try cycleStopped(&apu, row.started_after));
     }
 }
 
@@ -713,25 +724,29 @@ test "the first square's sweep steps on sequencer steps 2 and 6" {
         apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
         apu.writeRegister(.square_1_control, trigger | 1024, 0xFFFF);
 
-        try expectEqual(row.cycle_stopped, cycleStopped(&apu, row.started_after));
+        try expectEqual(row.cycle_stopped, try cycleStopped(&apu, row.started_after));
     }
 }
 
-test "the envelopes step on sequencer step 7" {
-    for ([_]struct { started_after: usize, level: u10 }{
-        .{ .started_after = 7 * 32768, .level = 14 * 16 },
-        .{ .started_after = 7 * 32768 + 1, .level = 15 * 16 },
+test "the squares' and the noise's envelopes step on sequencer step 7" {
+    for ([_]struct { started_after: usize, loudest: u10 }{
+        .{ .started_after = 7 * 32768, .loudest = 14 * 16 },
+        .{ .started_after = 7 * 32768 + 1, .loudest = 15 * 16 },
     }) |row| {
         var apu = switchedOn();
-        apu.writeRegister(.tone_mix, 0x1107, 0xFFFF);
         apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
         tickTimes(&apu, row.started_after);
 
-        apu.writeRegister(.square_1_duty_and_envelope, 0xF100, 0xFFFF);
-        apu.writeRegister(.square_1_control, trigger, 0xFFFF);
-        tickTimes(&apu, 32768);
+        apu.writeRegister(.square_2_duty_and_envelope, 0xF180, 0xFFFF);
+        apu.writeRegister(.square_2_control, trigger | 2045, 0xFFFF);
+        apu.writeRegister(.noise_length_and_envelope, 0xF100, 0xFFFF);
+        apu.writeRegister(.noise_control, trigger | 0x0008, 0xFFFF);
+        tickTimes(&apu, 1);
 
-        try expectEqual(row.level, latestSample(&apu).right);
+        apu.writeRegister(.tone_mix, 0x0207, 0xFFFF);
+        try expectEqual(row.loudest, loudest(&apu).right);
+        apu.writeRegister(.tone_mix, 0x0807, 0xFFFF);
+        try expectEqual(row.loudest, loudest(&apu).right);
     }
 }
 
@@ -741,6 +756,7 @@ test "each side's level adds, for the generators sent to it, their digits times 
         .{ .tone_mix = 0x0077, .ratio = 2, .left = 0, .right = 0 },
         .{ .tone_mix = 0x1177, .ratio = 2, .left = 15 * 8 * 8 >> 2, .right = 15 * 8 * 8 >> 2 },
         .{ .tone_mix = 0x2173, .ratio = 2, .left = 5 * 8 * 8 >> 2, .right = 15 * 8 * 4 >> 2 },
+        .{ .tone_mix = 0x1170, .ratio = 2, .left = 15 * 8 * 8 >> 2, .right = 15 * 8 * 1 >> 2 },
         .{ .tone_mix = 0x3070, .ratio = 2, .left = 20 * 8 * 8 >> 2, .right = 0 },
         .{ .tone_mix = 0x4477, .ratio = 2, .left = 9 * 8 * 8 >> 2, .right = 9 * 8 * 8 >> 2 },
         .{ .tone_mix = 0x1177, .ratio = 0, .left = 15 * 8 * 8 >> 4, .right = 15 * 8 * 8 >> 4 },
@@ -756,6 +772,7 @@ test "each side's level adds, for the generators sent to it, their digits times 
         apu.writeRegister(.wave_selection, 0x00C0, 0xFFFF);
         apu.writeRegister(.wave_length_and_volume, 0x2000, 0xFFFF);
         apu.writeRegister(.wave_control, trigger, 0xFFFF);
+        tickTimes(&apu, wave_period_at_frequency_0);
 
         apu.writeRegister(.tone_mix, row.tone_mix, 0xFFFF);
         apu.writeRegister(.direct_sound_control, row.ratio, 0xFFFF);
@@ -796,13 +813,13 @@ test "the wave's and the noise's lengths step with the squares', and status bit 
     try expectEqual(sound_on, apu.readRegister(.status));
 }
 
-test "the squares and the wave move on with the cycles sound is on" {
+test "each cycle with sound on ticks the squares and the wave" {
     var apu = switchedOn();
     apu.writeRegister(.tone_mix, 0x4177, 0xFFFF);
     apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
     apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
     apu.writeRegister(.square_1_control, trigger, 0xFFFF);
-    apu.writeRegister(wave_ram_first, 0x2001, 0xFFFF);
+    apu.writeRegister(wave_ram_first, 0x0059, 0xFFFF);
     apu.writeRegister(.wave_selection, 0x00C0, 0xFFFF);
     apu.writeRegister(.wave_length_and_volume, 0x2000, 0xFFFF);
     apu.writeRegister(.wave_control, trigger, 0xFFFF);
@@ -810,24 +827,22 @@ test "the squares and the wave move on with the cycles sound is on" {
 
     tickTimes(&apu, 32768 - 512);
 
-    try expectEqual(Sample{ .left = 2 * 16, .right = 0 }, latestSample(&apu));
+    try expectEqual(Sample{ .left = 9 * 16, .right = 0 }, latestSample(&apu));
 }
 
-test "the noise is sent to a side by bits 11 and 15 of the tone mix, and its envelope steps with the squares'" {
+test "the noise is sent to a side by bits 11 and 15 of the tone mix" {
     for ([_]struct { tone_mix: u16, left: u10, right: u10 }{
-        .{ .tone_mix = 0x0877, .left = 0, .right = 14 * 16 },
-        .{ .tone_mix = 0x8077, .left = 14 * 16, .right = 0 },
+        .{ .tone_mix = 0x0877, .left = 0, .right = 15 * 16 },
+        .{ .tone_mix = 0x8077, .left = 15 * 16, .right = 0 },
     }) |row| {
         var apu = switchedOn();
         apu.writeRegister(.tone_mix, row.tone_mix, 0xFFFF);
         apu.writeRegister(.direct_sound_control, 0x0002, 0xFFFF);
-        tickTimes(&apu, 7 * 32768 - 13 * 512);
 
-        apu.writeRegister(.noise_length_and_envelope, 0xF100, 0xFFFF);
-        apu.writeRegister(.noise_control, trigger | 0x0048, 0xFFFF);
-        tickTimes(&apu, 13 * 512);
+        apu.writeRegister(.noise_length_and_envelope, 0xF000, 0xFFFF);
+        apu.writeRegister(.noise_control, trigger | 0x0008, 0xFFFF);
 
-        try expectEqual(Sample{ .left = row.left, .right = row.right }, latestSample(&apu));
+        try expectEqual(Sample{ .left = row.left, .right = row.right }, loudest(&apu));
     }
 }
 

@@ -13,6 +13,7 @@ cycles_left: u16,
 duty_step: u3,
 swept_frequency: u11,
 sweep_steps_left: u3,
+sweeps: bool,
 swept_down: bool,
 
 // GBATEK, "GBA Sound Channel 1 - Tone & Sweep".
@@ -33,6 +34,7 @@ pub fn powerOn() Square {
         .duty_step = 0,
         .swept_frequency = 0,
         .sweep_steps_left = 0,
+        .sweeps = false,
         .swept_down = false,
     };
 }
@@ -66,7 +68,7 @@ pub fn control(square: *const Square) u16 {
     return @as(u16, @intFromBool(square.length.counted)) << 14;
 }
 
-// ares, "gba/apu/square1.cpp", for a trigger restarting the period and keeping the duty step.
+// ares, "gba/apu/square1.cpp", for a trigger restarting the period, keeping the duty step and settling whether the sweep runs.
 pub fn writeControl(square: *Square, value: u16, mask: u16) void {
     square.frequency = @truncate(merged(square.frequency, value, mask));
     square.length.counted = merged(square.control(), value, mask) & 0x4000 != 0;
@@ -78,7 +80,8 @@ pub fn writeControl(square: *Square, value: u16, mask: u16) void {
     square.cycles_left = periodOf(square.frequency);
     square.swept_frequency = square.frequency;
     square.sweep_steps_left = square.sweep.period;
-    square.swept_down = false;
+    square.sweeps = square.sweep.period != 0 or square.sweep.shift != 0;
+    square.swept_down = square.sweep.shift != 0 and square.sweep.falling;
     if (square.sweep.shift != 0 and square.nextSweptFrequency() == null) square.playing = false;
 }
 
@@ -97,13 +100,15 @@ pub fn stepEnvelope(square: *Square) void {
     square.envelope.step();
 }
 
-// ares, "gba/apu/square1.cpp", and mGBA, "gb/audio.c", for the frequency after a move checked again.
+// ares, "gba/apu/square1.cpp", and mGBA, "gb/audio.c", for the frequency after a move checked again, steps counted round eight from a period of zero.
 pub fn stepSweep(square: *Square) void {
-    if (square.sweep.period == 0) return;
-    square.sweep_steps_left -|= 1;
+    if (!square.sweeps) return;
+    square.sweep_steps_left -%= 1;
     if (square.sweep_steps_left != 0) return;
     square.sweep_steps_left = square.sweep.period;
+    if (square.sweep.period == 0) return;
 
+    if (square.sweep.falling) square.swept_down = true;
     const next = square.nextSweptFrequency() orelse {
         square.playing = false;
         return;
@@ -124,11 +129,10 @@ fn periodOf(frequency: u11) u16 {
     return 16 * (@as(u16, 2048) - frequency);
 }
 
-fn nextSweptFrequency(square: *Square) ?u11 {
+fn nextSweptFrequency(square: *const Square) ?u11 {
     const change = square.swept_frequency >> square.sweep.shift;
-    if (!square.sweep.falling) return std.math.add(u11, square.swept_frequency, change) catch null;
-    square.swept_down = true;
-    return square.swept_frequency - change;
+    if (square.sweep.falling) return square.swept_frequency - change;
+    return std.math.add(u11, square.swept_frequency, change) catch null;
 }
 
 fn merged(old: u16, value: u16, mask: u16) u16 {
@@ -159,11 +163,16 @@ fn cyclesHigh(square: *Square, cycles: usize) usize {
     return high;
 }
 
-fn frequencyPlayed(square: *Square) usize {
-    while (square.digit() != 0) square.tick();
-    while (square.digit() == 0) square.tick();
+fn frequencyPlayed(square: *Square) !usize {
+    const longest_period = 8 * @as(usize, periodOf(0));
     var cycles_high: usize = 0;
-    while (square.digit() != 0) : (cycles_high += 1) square.tick();
+    for ([_]bool{ true, false, true }) |high| {
+        cycles_high = 0;
+        while ((square.digit() != 0) == high) : (cycles_high += 1) {
+            if (cycles_high == longest_period) return error.NotPlayingAtHalfDuty;
+            square.tick();
+        }
+    }
     return 2048 - cycles_high / 4 / 16;
 }
 
@@ -201,7 +210,7 @@ test "a trigger restarts the period and keeps the duty step" {
 test "a square is silent until triggered" {
     var square: Square = .powerOn();
     square.writeDutyAndEnvelope(full_volume, 0xFFFF);
-    square.writeControl(trigger | 2047, 0x00FF);
+    square.writeControl(2047, 0xFFFF);
 
     try expectEqual(.{ false, 0 }, .{ square.playing, cyclesHigh(&square, 8 * 16) });
 }
@@ -209,7 +218,6 @@ test "a square is silent until triggered" {
 test "a counted length written as n stops the square after 64 − n length steps" {
     var square: Square = .powerOn();
     square.writeDutyAndEnvelope(full_volume | 62, 0xFFFF);
-    square.writeDutyAndEnvelope(full_volume, 0xFF00);
     square.writeControl(trigger | length_counted, 0xFFFF);
 
     square.stepLength();
@@ -238,15 +246,26 @@ test "the digit follows the envelope's steps" {
 }
 
 test "a write lands only in the lanes of its mask, and triggers only by a bit 15 inside it" {
-    var square = triggered(0, full_volume | half_duty, 2047);
+    var square: Square = .powerOn();
+    square.writeDutyAndEnvelope(full_volume, 0xFFFF);
+
     square.writeDutyAndEnvelope(0x0780, 0x00FF);
-    try expectEqual(.{ 0xF080, true }, .{ square.dutyAndEnvelope(), square.playing });
-    square.stepLength();
-
     square.writeControl(trigger | length_counted | 0x07F0, 0x00FF);
+    try expectEqual(.{ full_volume | half_duty, 0, false }, .{ square.dutyAndEnvelope(), square.control(), square.playing });
+    square.writeControl(trigger | 0x0700, 0xFF00);
+
+    try expectEqual(2032, try frequencyPlayed(&square));
+}
+
+test "a length is written only by a write reaching the low byte" {
+    var square: Square = .powerOn();
+    square.writeDutyAndEnvelope(full_volume | 63, 0xFFFF);
+
+    square.writeDutyAndEnvelope(full_volume, 0xFF00);
+    square.writeControl(trigger | length_counted, 0xFFFF);
     square.stepLength();
 
-    try expectEqual(.{ 0, true, 2032 }, .{ square.control(), square.playing, frequencyPlayed(&square) });
+    try expectEqual(false, square.playing);
 }
 
 test "every sweep period of steps the frequency moves by itself shifted right, up or down by bit 3" {
@@ -259,7 +278,7 @@ test "every sweep period of steps the frequency moves by itself shifted right, u
 
         for (row.frequencies) |frequency| {
             square.stepSweep();
-            try expectEqual(frequency, frequencyPlayed(&square));
+            try expectEqual(frequency, try frequencyPlayed(&square));
         }
     }
 }
@@ -269,15 +288,16 @@ test "a sweep period of zero never moves the frequency" {
 
     for (0..8) |_| square.stepSweep();
 
-    try expectEqual(1024, frequencyPlayed(&square));
+    try expectEqual(1024, try frequencyPlayed(&square));
 }
 
-test "a sweep that would next pass 2047 stops the square, at a trigger or after a move" {
-    for ([_]struct { frequency: u16, playing: [2]bool }{
-        .{ .frequency = 1400, .playing = .{ false, false } },
-        .{ .frequency = 1024, .playing = .{ true, false } },
+test "a sweep that would next pass 2047 stops the square, at a trigger with a shift or at a step" {
+    for ([_]struct { sweep: u16, frequency: u16, playing: [2]bool }{
+        .{ .sweep = 0x11, .frequency = 1400, .playing = .{ false, false } },
+        .{ .sweep = 0x11, .frequency = 1024, .playing = .{ true, false } },
+        .{ .sweep = 0x10, .frequency = 1024, .playing = .{ true, false } },
     }) |row| {
-        var square = triggered(0x11, full_volume, row.frequency);
+        var square = triggered(row.sweep, full_volume, row.frequency);
         const after_trigger = square.playing;
 
         square.stepSweep();
@@ -286,20 +306,41 @@ test "a sweep that would next pass 2047 stops the square, at a trigger or after 
     }
 }
 
-test "a sweep with a shift of zero keeps the frequency and still stops the square past 2047" {
-    for ([_]struct { frequency: u16, playing: bool }{ .{ .frequency = 1023, .playing = true }, .{ .frequency = 1024, .playing = false } }) |row| {
-        var square = triggered(0x10, full_volume | half_duty, row.frequency);
+test "a sweep with a shift of zero keeps the frequency" {
+    var square = triggered(0x10, full_volume | half_duty, 1023);
 
-        square.stepSweep();
+    square.stepSweep();
 
-        try expectEqual(row.playing, square.playing);
-        if (row.playing) try expectEqual(row.frequency, frequencyPlayed(&square));
-    }
+    try expectEqual(1023, try frequencyPlayed(&square));
 }
 
-test "a sweep turned to rise after it has fallen stops the square" {
-    for ([_]struct { steps: usize, playing: bool }{ .{ .steps = 0, .playing = true }, .{ .steps = 1, .playing = false } }) |row| {
-        var square = triggered(0x18, full_volume, 1024);
+test "a sweep written after a trigger with a period of zero first moves the frequency after eight steps" {
+    var square = triggered(0x02, full_volume | half_duty, 512);
+
+    square.writeSweep(0x12, 0xFFFF);
+    for (0..7) |_| square.stepSweep();
+    try expectEqual(512, try frequencyPlayed(&square));
+    square.stepSweep();
+
+    try expectEqual(640, try frequencyPlayed(&square));
+}
+
+test "a sweep written after a trigger with neither period nor shift never moves the frequency" {
+    var square = triggered(0x00, full_volume | half_duty, 512);
+
+    square.writeSweep(0x12, 0xFFFF);
+    for (0..16) |_| square.stepSweep();
+
+    try expectEqual(512, try frequencyPlayed(&square));
+}
+
+test "a sweep turned to rise after it has fallen, at a trigger's check or a step, stops the square" {
+    for ([_]struct { sweep: u16, steps: usize, playing: bool }{
+        .{ .sweep = 0x18, .steps = 0, .playing = true },
+        .{ .sweep = 0x18, .steps = 1, .playing = false },
+        .{ .sweep = 0x19, .steps = 0, .playing = false },
+    }) |row| {
+        var square = triggered(row.sweep, full_volume, 1024);
         for (0..row.steps) |_| square.stepSweep();
 
         square.writeSweep(0x10, 0xFFFF);
@@ -324,5 +365,5 @@ test "a frequency written during a sweep is replaced at the sweep's next move" {
     square.writeControl(100, 0xFFFF);
     square.stepSweep();
 
-    try expectEqual(1280, frequencyPlayed(&square));
+    try expectEqual(1280, try frequencyPlayed(&square));
 }

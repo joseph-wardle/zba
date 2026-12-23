@@ -6,7 +6,7 @@ const Noise = @This();
 length: Length,
 envelope: Envelope,
 rate: Rate,
-shifted: u15,
+shift_register: u15,
 high: bool,
 playing: bool,
 cycles_left: u24,
@@ -22,14 +22,14 @@ pub fn powerOn() Noise {
         .length = .powerOn(),
         .envelope = .powerOn(),
         .rate = silent,
-        .shifted = 0,
+        .shift_register = 0,
         .high = false,
         .playing = false,
         .cycles_left = periodOf(silent),
     };
 }
 
-pub fn envelopeRegister(noise: *const Noise) u16 {
+pub fn lengthAndEnvelope(noise: *const Noise) u16 {
     return @as(u16, noise.envelope.register()) << 8;
 }
 
@@ -56,7 +56,7 @@ pub fn writeControl(noise: *Noise, value: u16, mask: u16) void {
     noise.length.restart(longest_length);
     noise.envelope.restart();
     noise.cycles_left = periodOf(noise.rate);
-    noise.shifted = if (noise.rate.seven_bits) 0x40 else 0x4000;
+    noise.shift_register = if (noise.rate.seven_bits) 0x40 else 0x4000;
     noise.high = false;
 }
 
@@ -66,9 +66,9 @@ pub fn tick(noise: *Noise) void {
     if (noise.cycles_left != 0) return;
     noise.cycles_left = periodOf(noise.rate);
 
-    noise.high = noise.shifted & 1 != 0;
-    noise.shifted >>= 1;
-    if (noise.high) noise.shifted ^= if (noise.rate.seven_bits) 0x60 else 0x6000;
+    noise.high = noise.shift_register & 1 != 0;
+    noise.shift_register >>= 1;
+    if (noise.high) noise.shift_register ^= if (noise.rate.seven_bits) 0x60 else 0x6000;
 }
 
 pub fn stepLength(noise: *Noise) void {
@@ -107,8 +107,8 @@ fn triggered(length_and_envelope: u16, rate: u16) Noise {
     return noise;
 }
 
-fn tickTimes(noise: *Noise, times: usize) void {
-    for (0..times) |_| noise.tick();
+fn tickTimes(noise: *Noise, count: usize) void {
+    for (0..count) |_| noise.tick();
 }
 
 fn shiftsHigh(noise: *Noise, shifts: u5) u32 {
@@ -171,7 +171,6 @@ test "a noise is silent until triggered" {
 test "a counted length written as n stops the noise after 64 − n length steps" {
     var noise: Noise = .powerOn();
     noise.writeLengthAndEnvelope(full_volume | 62, 0xFFFF);
-    noise.writeLengthAndEnvelope(full_volume, 0xFF00);
     noise.writeControl(trigger | length_counted | seven_bits, 0xFFFF);
     tickTimes(&noise, 7 * 32);
 
@@ -180,6 +179,17 @@ test "a counted length written as n stops the noise after 64 − n length steps"
     noise.stepLength();
 
     try expectEqual(.{ false, 0 }, .{ noise.playing, noise.digit() });
+}
+
+test "a length is written only by a write reaching the low byte" {
+    var noise: Noise = .powerOn();
+    noise.writeLengthAndEnvelope(full_volume | 63, 0xFFFF);
+
+    noise.writeLengthAndEnvelope(full_volume, 0xFF00);
+    noise.writeControl(trigger | length_counted, 0xFFFF);
+    noise.stepLength();
+
+    try expectEqual(false, noise.playing);
 }
 
 test "an envelope that silences stops the noise, and a trigger then starts nothing" {
@@ -208,5 +218,5 @@ test "a write lands only in the lanes of its mask, and triggers only by a bit 15
     noise.writeLengthAndEnvelope(0x0700, 0x00FF);
     noise.writeControl(trigger | length_counted | 0x00A5, 0x00FF);
 
-    try expectEqual(.{ full_volume, 0x00A5, false }, .{ noise.envelopeRegister(), noise.control(), noise.playing });
+    try expectEqual(.{ full_volume, 0x00A5, false }, .{ noise.lengthAndEnvelope(), noise.control(), noise.playing });
 }

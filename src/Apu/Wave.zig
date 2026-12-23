@@ -9,6 +9,7 @@ frequency: u11,
 length: Length,
 playing: bool,
 cycles_left: u15,
+played: u4,
 
 // GBATEK, "GBA Sound Channel 3 - Wave Output".
 const Selection = packed struct(u3) { two_banks: bool, bank: u1, on: bool };
@@ -25,6 +26,7 @@ pub fn powerOn() Wave {
         .length = .powerOn(),
         .playing = false,
         .cycles_left = periodOf(0),
+        .played = 0,
     };
 }
 
@@ -44,19 +46,20 @@ pub fn writeSelection(wave: *Wave, value: u16, mask: u16) void {
     if (!wave.selection.on) wave.playing = false;
 }
 
-pub fn volumeRegister(wave: *const Wave) u16 {
+pub fn lengthAndVolume(wave: *const Wave) u16 {
     return @as(u16, @backingInt(wave.volume)) << 13;
 }
 
 pub fn writeLengthAndVolume(wave: *Wave, value: u16, mask: u16) void {
     if (mask & 0x00FF != 0) wave.length.write(longest_length, @truncate(value));
-    wave.volume = @fromBackingInt(@truncate(merged(wave.volumeRegister(), value, mask) >> 13));
+    wave.volume = @fromBackingInt(@truncate(merged(wave.lengthAndVolume(), value, mask) >> 13));
 }
 
 pub fn control(wave: *const Wave) u16 {
     return @as(u16, @intFromBool(wave.length.counted)) << 14;
 }
 
+// ares, "gba/apu/wave.cpp", and mGBA, "gb/audio.c", for a trigger leaving the digit played until the period ends.
 pub fn writeControl(wave: *Wave, value: u16, mask: u16) void {
     wave.frequency = @truncate(merged(wave.frequency, value, mask));
     wave.length.counted = merged(wave.control(), value, mask) & 0x4000 != 0;
@@ -89,14 +92,14 @@ pub fn tick(wave: *Wave) void {
     wave.cycles_left = periodOf(wave.frequency);
     if (!wave.playing) return;
 
-    const played = &wave.banks[wave.selection.bank];
+    const selected = &wave.banks[wave.selection.bank];
     const other = &wave.banks[~wave.selection.bank];
+    wave.played = @intCast(selected.* >> 124);
     if (wave.selection.two_banks) {
-        const leaving = played.* >> 124;
-        played.* = played.* << 4 | other.* >> 124;
-        other.* = other.* << 4 | leaving;
+        selected.* = selected.* << 4 | other.* >> 124;
+        other.* = other.* << 4 | wave.played;
     } else {
-        played.* = std.math.rotl(u128, played.*, 4);
+        selected.* = std.math.rotl(u128, selected.*, 4);
     }
 }
 
@@ -106,13 +109,12 @@ pub fn stepLength(wave: *Wave) void {
 
 pub fn digit(wave: *const Wave) u4 {
     if (!wave.playing) return 0;
-    const played: u4 = @intCast(wave.banks[wave.selection.bank] >> 124);
-    if (wave.volume.three_quarters) return @intCast(@as(u6, played) * 3 / 4);
+    if (wave.volume.three_quarters) return @intCast(@as(u6, wave.played) * 3 / 4);
     return switch (wave.volume.share) {
         .none => 0,
-        .whole => played,
-        .half => played >> 1,
-        .quarter => played >> 2,
+        .whole => wave.played,
+        .half => wave.played >> 1,
+        .quarter => wave.played >> 2,
     };
 }
 
@@ -149,15 +151,15 @@ fn playingBank1(bank_1_words: [8]u16, frequency: u16) Wave {
     return wave;
 }
 
-fn tickTimes(wave: *Wave, times: usize) void {
-    for (0..times) |_| wave.tick();
+fn tickTimes(wave: *Wave, count: usize) void {
+    for (0..count) |_| wave.tick();
 }
 
 fn digitsPlayed(wave: *Wave, comptime count: usize) [count]u4 {
     var digits: [count]u4 = undefined;
     for (&digits) |*played| {
-        played.* = wave.digit();
         tickTimes(wave, 8);
+        played.* = wave.digit();
     }
     return digits;
 }
@@ -165,7 +167,7 @@ fn digitsPlayed(wave: *Wave, comptime count: usize) [count]u4 {
 test "the selected bank plays from its first byte's high digit, a digit every 8 × (2048 − frequency) cycles" {
     var wave = playingBank1(up_then_down, 2046);
 
-    tickTimes(&wave, 15);
+    tickTimes(&wave, 16 + 15);
     try expectEqual(0, wave.digit());
     tickTimes(&wave, 1);
     try expectEqual(1, wave.digit());
@@ -177,7 +179,7 @@ test "the selected bank plays from its first byte's high digit, a digit every 8 
 test "a bank of 32 digits plays round" {
     var wave = playingBank1(up_then_down, 2047);
 
-    tickTimes(&wave, 31 * 8);
+    tickTimes(&wave, 32 * 8);
     try expectEqual(0, wave.digit());
     tickTimes(&wave, 8);
     try expectEqual(0, wave.digit());
@@ -240,14 +242,16 @@ test "a played bank reads back moved by the digits played, and a trigger does no
     try expectEqual(.{ 0x8967, 0x4523 }, .{ wave.readRam(0), wave.readRam(7) });
 }
 
-test "a trigger restarts the period" {
+test "a trigger restarts the period, and the digit played stays until it ends" {
     var wave = playingBank1(up_then_down, 2046);
-    tickTimes(&wave, 8);
+    tickTimes(&wave, 2 * 16 + 8);
 
     wave.writeControl(trigger | 2046, 0xFFFF);
     tickTimes(&wave, 15);
+    try expectEqual(1, wave.digit());
+    tickTimes(&wave, 1);
 
-    try expectEqual(0, wave.digit());
+    try expectEqual(2, wave.digit());
 }
 
 test "with two banks the 64 digits play as one, from the selected bank" {
@@ -273,11 +277,12 @@ test "a digit is played whole, halved, quartered or not at all by bits 13 and 14
         .{ .volume = 0x8000, .digit = 10 },
         .{ .volume = 0xE000, .digit = 10 },
     }) |row| {
-        var wave = playingBank1(@splat(0xEEEE), 0);
+        var wave = playingBank1(@splat(0xEEEE), 2047);
+        tickTimes(&wave, 8);
 
         wave.writeLengthAndVolume(row.volume, 0xFFFF);
 
-        try expectEqual(.{ row.digit, row.volume }, .{ wave.digit(), wave.volumeRegister() });
+        try expectEqual(.{ row.digit, row.volume }, .{ wave.digit(), wave.lengthAndVolume() });
     }
 }
 
@@ -285,11 +290,22 @@ test "a counted length written as n stops the wave after 256 − n length steps"
     var wave = holding(up_then_down);
     wave.writeSelection(on, 0xFFFF);
     wave.writeLengthAndVolume(whole_volume | 254, 0xFFFF);
-    wave.writeLengthAndVolume(whole_volume, 0xFF00);
     wave.writeControl(trigger | length_counted, 0xFFFF);
 
     wave.stepLength();
     try expectEqual(true, wave.playing);
+    wave.stepLength();
+
+    try expectEqual(false, wave.playing);
+}
+
+test "a length is written only by a write reaching the low byte" {
+    var wave = holding(up_then_down);
+    wave.writeSelection(on, 0xFFFF);
+    wave.writeLengthAndVolume(whole_volume | 255, 0xFFFF);
+
+    wave.writeLengthAndVolume(whole_volume, 0xFF00);
+    wave.writeControl(trigger | length_counted, 0xFFFF);
     wave.stepLength();
 
     try expectEqual(false, wave.playing);
@@ -303,7 +319,7 @@ test "a register write lands only in the lanes of its mask, and triggers only by
     wave.writeLengthAndVolume(0xE0FF, 0x00FF);
     wave.writeControl(trigger | length_counted, 0x00FF);
 
-    try expectEqual(.{ on | bank_1, whole_volume, 0, false }, .{ wave.selectionRegister(), wave.volumeRegister(), wave.control(), wave.playing });
+    try expectEqual(.{ on | bank_1, whole_volume, 0, false }, .{ wave.selectionRegister(), wave.lengthAndVolume(), wave.control(), wave.playing });
 }
 
 test "clearing all but RAM leaves both banks and returns the registers to zero" {
@@ -311,5 +327,5 @@ test "clearing all but RAM leaves both banks and returns the registers to zero" 
 
     wave.clearAllButRam();
 
-    try expectEqual(.{ 0, 0, 0, false, 0x2301 }, .{ wave.selectionRegister(), wave.volumeRegister(), wave.control(), wave.playing, wave.readRam(0) });
+    try expectEqual(.{ 0, 0, 0, false, 0x2301 }, .{ wave.selectionRegister(), wave.lengthAndVolume(), wave.control(), wave.playing, wave.readRam(0) });
 }

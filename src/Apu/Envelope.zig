@@ -29,11 +29,12 @@ pub fn restart(envelope: *Envelope) void {
     envelope.steps_left = envelope.control.period;
 }
 
+// NanoBoyAdvance, "hw/apu/channel/envelope.hh", for steps counted round eight from a period of zero.
 pub fn step(envelope: *Envelope) void {
-    if (envelope.control.period == 0) return;
-    envelope.steps_left -|= 1;
+    envelope.steps_left -%= 1;
     if (envelope.steps_left != 0) return;
     envelope.steps_left = envelope.control.period;
+    if (envelope.control.period == 0) return;
     if (envelope.control.rising) envelope.volume +|= 1 else envelope.volume -|= 1;
 }
 
@@ -81,6 +82,17 @@ test "a period of zero never moves the volume" {
     for (0..8) |_| envelope.step();
 
     try expectEqual(5, envelope.volume);
+}
+
+test "a period written after a restart with none first moves the volume after eight steps" {
+    var envelope = restarted(0x50);
+
+    envelope.write(0x51);
+    for (0..7) |_| envelope.step();
+    try expectEqual(5, envelope.volume);
+    envelope.step();
+
+    try expectEqual(4, envelope.volume);
 }
 
 test "a write changes the volume only at the next restart" {
