@@ -29,11 +29,13 @@ keypad: Keypad,
 serial: Serial,
 apu: Apu,
 post_boot_flag: bool,
-halted: bool,
+power: Power,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
 pub const bios_size = 16 * 1024;
+
+const Power = enum { running, halted, stopped };
 
 pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemory.Kind) Board {
     return .{
@@ -55,7 +57,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .serial = .powerOn(),
         .apu = .powerOn(),
         .post_boot_flag = false,
-        .halted = false,
+        .power = .running,
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -106,12 +108,19 @@ pub fn interruptRequested(board: *const Board) bool {
 }
 
 pub fn stepHalted(board: *Board) void {
-    std.debug.assert(board.halted);
+    std.debug.assert(board.power == .halted);
     board.freeCycle();
     if (board.interrupts.wakes()) {
         board.freeCycle();
-        board.halted = false;
+        board.power = .running;
     }
+}
+
+// GBATEK, "BIOS Halt Functions": the keypad, the Game Pak or the serial input line ends stop, and nothing here drives the last two.
+pub fn stepStopped(board: *Board) void {
+    std.debug.assert(board.power == .stopped);
+    const enabled: Interrupts.Sources = @fromBackingInt(board.interrupts.enabled());
+    if (enabled.keypad and board.keypad.requests()) board.power = .running;
 }
 
 fn freeCycle(board: *Board) void {
@@ -510,11 +519,11 @@ fn writeVideoRegister(board: *Board, register: Ppu.Register, value: u16, mask: u
     board.ppu.writeRegister(register, value, mask & ~bios_only);
 }
 
-// GBATEK, "GBA System Control"; NanoBoyAdvance hw-test, "haltcnt", for the BIOS-only writes. Stop (bit 15) is not built.
+// GBATEK, "GBA System Control"; NanoBoyAdvance hw-test, "haltcnt", for the BIOS-only writes.
 fn writePostBootFlagAndHalt(board: *Board, value: u16, mask: u16) void {
     if (!board.executing_bios) return;
     if (value & mask & 0x0001 != 0) board.post_boot_flag = true;
-    if (mask & 0xFF00 != 0 and value & 0x8000 == 0) board.halted = true;
+    if (mask & 0xFF00 != 0) board.power = if (value & 0x8000 != 0) .stopped else .halted;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -1499,22 +1508,25 @@ fn executingBios() Board {
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
-test "a BIOS write halts via the halt register unless stop is set; bit 0 sets the post-boot flag" {
+test "a BIOS write to the halt register halts, or stops with bit 7 set; bit 0 sets the post-boot flag" {
     inline for (.{
-        .{ u8, halt_address, 0x00, true, false },
-        .{ u8, halt_address, 0x7F, true, false },
-        .{ u8, halt_address, 0x80, false, false },
-        .{ u8, post_boot_flag_address, 0x01, false, true },
-        .{ u16, post_boot_flag_address, 0x0000, true, false },
-        .{ u16, post_boot_flag_address, 0x0001, true, true },
-        .{ u32, post_boot_flag_address, 0x0000_0000, true, false },
+        .{ u8, halt_address, 0x00, .halted, false },
+        .{ u8, halt_address, 0x7F, .halted, false },
+        .{ u8, halt_address, 0x80, .stopped, false },
+        .{ u8, halt_address, 0xFF, .stopped, false },
+        .{ u8, post_boot_flag_address, 0x01, .running, true },
+        .{ u16, post_boot_flag_address, 0x0000, .halted, false },
+        .{ u16, post_boot_flag_address, 0x0001, .halted, true },
+        .{ u16, post_boot_flag_address, 0x0080, .halted, false },
+        .{ u16, post_boot_flag_address, 0x8000, .stopped, false },
+        .{ u32, post_boot_flag_address, 0x0000_0000, .halted, false },
     }) |row| {
-        const Data, const address, const value, const halted, const post_boot_flag = row;
+        const Data, const address, const value, const power, const post_boot_flag = row;
         var board = executingBios();
 
         board.write(Data, address, .nonsequential, value);
 
-        try expectEqual(.{ halted, post_boot_flag }, .{ board.halted, board.post_boot_flag });
+        try expectEqual(.{ power, post_boot_flag }, .{ board.power, board.post_boot_flag });
     }
 }
 
@@ -1526,7 +1538,7 @@ test "halt and post-boot flag writes are dropped once the CPU fetches from outsi
     board.write(u8, halt_address, .nonsequential, 0x00);
     board.write(u8, post_boot_flag_address, .nonsequential, 0x01);
 
-    try expectEqual(.{ false, false }, .{ board.halted, board.post_boot_flag });
+    try expectEqual(.{ .running, false }, .{ board.power, board.post_boot_flag });
 }
 
 // NanoBoyAdvance hw-test, "haltcnt".
@@ -1543,6 +1555,85 @@ test "the post-boot flag keeps bit 0 once the BIOS sets it; the three bytes besi
     try expectEqual(1, board.read(u32, post_boot_flag_address, .nonsequential));
 }
 
+const key_control_address = 0x0400_0132;
+const a_selected_with_interrupt = 0x4001;
+const keypad_interrupt = 0x1000;
+const every_interrupt_but_the_keypads = 0x2FFF;
+
+fn stoppedWith(key_control: u16, interrupt_enable: u16) Board {
+    var board = executingBios();
+    board.write(u16, key_control_address, .nonsequential, key_control);
+    board.write(u16, interrupt_enable_address, .nonsequential, interrupt_enable);
+    board.write(u8, halt_address, .nonsequential, 0x80);
+    return board;
+}
+
+// GBATEK, "BIOS Halt Functions".
+test "a stopped board wakes when the keypad requests its interrupt and the interrupt is enabled, the master enable clear" {
+    for ([_]struct { key_control: u16, interrupt_enable: u16, held: Keypad.Keys, power: Power }{
+        .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .a = true }, .power = .running },
+        .{ .key_control = a_selected_with_interrupt, .interrupt_enable = keypad_interrupt, .held = .{ .b = true }, .power = .stopped },
+        .{ .key_control = 0x0001, .interrupt_enable = keypad_interrupt, .held = .{ .a = true }, .power = .stopped },
+        .{ .key_control = a_selected_with_interrupt, .interrupt_enable = every_interrupt_but_the_keypads, .held = .{ .a = true }, .power = .stopped },
+    }) |row| {
+        var board = stoppedWith(row.key_control, row.interrupt_enable);
+        board.keypad.held = row.held;
+
+        board.stepStopped();
+
+        try expectEqual(row.power, board.power);
+    }
+}
+
+// GBATEK, "BIOS Halt Functions".
+test "no cycle passes while a board is stopped" {
+    const timer_counting_every_cycle = 0x0080_0000;
+    var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
+    board.write(u32, timer_0_address, .nonsequential, timer_counting_every_cycle);
+    const stopped_at = .{ board.cycles, board.load(u16, timer_0_address) };
+
+    for (0..100) |_| board.stepStopped();
+
+    try expectEqual(stopped_at, .{ board.cycles, board.load(u16, timer_0_address) });
+}
+
+test "a stopped board wakes without a cycle passing" {
+    var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
+    const stopped_at = board.cycles;
+    board.keypad.held = .{ .a = true };
+
+    board.stepStopped();
+
+    try expectEqual(.{ .running, stopped_at }, .{ board.power, board.cycles });
+}
+
+test "a board stopped with its waking key already held wakes at once, and no second interrupt is raised" {
+    var board = executingBios();
+    board.keypad.held = .{ .a = true };
+    board.write(u16, key_control_address, .nonsequential, a_selected_with_interrupt);
+    board.write(u16, interrupt_enable_address, .nonsequential, keypad_interrupt);
+    board.write(u16, interrupt_flags_address, .nonsequential, keypad_interrupt);
+    board.write(u8, halt_address, .nonsequential, 0x80);
+
+    board.stepStopped();
+    board.internal();
+    board.internal();
+
+    try expectEqual(.{ .running, 0 }, .{ board.power, board.load(u16, interrupt_flags_address) });
+}
+
+test "the first cycle after a stopped board wakes raises the keypad's interrupt, readable a cycle later" {
+    var board = stoppedWith(a_selected_with_interrupt, keypad_interrupt);
+    board.keypad.held = .{ .a = true };
+    board.stepStopped();
+    try expectEqual(0, board.load(u16, interrupt_flags_address));
+
+    board.internal();
+    board.internal();
+
+    try expectEqual(keypad_interrupt, board.load(u16, interrupt_flags_address));
+}
+
 test "a halted board steps one cycle at a time while no enabled interrupt flag is set" {
     var board = executingBios();
     board.write(u32, timer_0_address, .nonsequential, timer_overflowing_every_cycle_with_interrupt);
@@ -1551,7 +1642,7 @@ test "a halted board steps one cycle at a time while no enabled interrupt flag i
 
     for (0..100) |_| board.stepHalted();
 
-    try expectEqual(.{ true, halted_at + 100 }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .halted, halted_at + 100 }, .{ board.power, board.cycles });
     try expectEqual(timer_0_interrupt, board.read(u16, interrupt_flags_address, .nonsequential));
 }
 
@@ -1565,7 +1656,7 @@ fn startingTimer0WithItsInterruptEnabled(master_enable: u16) Board {
 
 fn stepsUntilResumed(board: *Board) !usize {
     for (0..100) |steps| {
-        if (!board.halted) return steps;
+        if (board.power == .running) return steps;
         board.stepHalted();
     }
     return error.StillHalted;
@@ -1594,7 +1685,7 @@ test "a request that rises in the cycle of the halt write is not seen until the 
     board.write(u8, halt_address, .nonsequential, 0x00);
 
     board.stepHalted();
-    try expectEqual(.{ false, false }, .{ board.halted, board.interruptRequested() });
+    try expectEqual(.{ .running, false }, .{ board.power, board.interruptRequested() });
     board.internal();
     try expectEqual(true, board.interruptRequested());
 }
@@ -1609,7 +1700,7 @@ test "a halted board resumes in the same cycle with the master enable clear, req
     board.write(u8, halt_address, .nonsequential, 0x00);
     for (0..steps) |_| board.stepHalted();
 
-    try expectEqual(.{ false, with_master_enable.cycles }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .running, with_master_enable.cycles }, .{ board.power, board.cycles });
     board.internal();
     try expectEqual(false, board.interruptRequested());
 }
@@ -1623,7 +1714,7 @@ test "a board halted with an enabled interrupt flag already set resumes after tw
 
     board.stepHalted();
 
-    try expectEqual(.{ false, halted_at + 2 }, .{ board.halted, board.cycles });
+    try expectEqual(.{ .running, halted_at + 2 }, .{ board.power, board.cycles });
 }
 
 test "the Game Pak prefetcher keeps reading while halted, no faster than while running" {
@@ -1648,7 +1739,7 @@ test "a halt write halts the board once the post-boot flag is set" {
 
     board.write(u8, halt_address, .nonsequential, 0x00);
 
-    try expectEqual(true, board.halted);
+    try expectEqual(.halted, board.power);
 }
 
 const dma_0_address = 0x0400_00B0;
@@ -2147,7 +2238,6 @@ test "the key input register reads the keypad, and a write to it changes nothing
 }
 
 test "the key control register reads back, and the keypad's interrupt sets bit 12 of the interrupt flags" {
-    const key_control_address = 0x0400_0132;
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.keypad.held = .{ .a = true };
 

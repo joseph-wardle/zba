@@ -25,13 +25,20 @@ pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, s
 }
 
 pub fn step(machine: *Machine) void {
-    if (machine.board.halted) machine.board.stepHalted() else machine.cpu.step(&machine.board);
+    switch (machine.board.power) {
+        .running => machine.cpu.step(&machine.board),
+        .halted => machine.board.stepHalted(),
+        .stopped => machine.board.stepStopped(),
+    }
 }
 
 pub fn runFrame(machine: *Machine) void {
     machine.board.apu.discardSamples();
     const finished = machine.board.ppu.frames_finished;
-    while (machine.board.ppu.frames_finished == finished) machine.step();
+    while (machine.board.ppu.frames_finished == finished) {
+        machine.step();
+        if (machine.board.power == .stopped) return;
+    }
 }
 
 pub fn frame(machine: *const Machine) *const Frame {
@@ -109,7 +116,7 @@ const mov_r6_1_address = program_address + 4 * 14;
 
 fn stepUntilRunning(machine: *Machine) !void {
     for (0..1000) |_| {
-        if (!machine.board.halted) return;
+        if (machine.board.power == .running) return;
         machine.step();
     }
     return error.StillHalted;
@@ -214,11 +221,11 @@ test "the instruction writing the halt register runs last, and each halted step 
     machine.powerOn(&bios, &.{}, .none);
 
     for (0..steps_to_halt) |_| machine.step();
-    try expectEqual(true, machine.board.halted);
+    try expectEqual(.halted, machine.board.power);
     const halted_at = machine.board.cycles;
     for (0..10) |_| machine.step();
 
-    try expectEqual(.{ true, halted_at + 10 }, .{ machine.board.halted, machine.board.cycles });
+    try expectEqual(.{ .halted, halted_at + 10 }, .{ machine.board.power, machine.board.cycles });
     try expectEqual(0, machine.cpu.registers.read(5));
 }
 
@@ -267,7 +274,7 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
     var machine: Machine = undefined;
     machine.powerOn(&bios, &.{}, .none);
     for (0..program.len) |_| machine.step();
-    try expectEqual(.{ true, true }, .{ machine.board.halted, machine.board.interruptRequested() });
+    try expectEqual(.{ .halted, true }, .{ machine.board.power, machine.board.interruptRequested() });
     try stepUntilRunning(&machine);
 
     machine.step();
@@ -362,6 +369,64 @@ test "a frame run leaves the samples of its own cycles, one for every 64" {
 
     const at_the_bias_level: [cycles_per_frame / Apu.cycles_per_sample]Sample = @splat(.{ .left = 0x200, .right = 0x200 });
     try std.testing.expectEqualSlices(Sample, &at_the_bias_level, machine.samples());
+}
+
+test "a frame run carries on through a halt to vertical blank" {
+    const bios = biosRunning(&.{ mov_r1_0x04000000, add_r2_r1_0x200, mov_r0_0, strb_r0_at_r2_plus_0x101 });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    try expectEqual(.{ .halted, vertical_blank_begins }, .{ machine.board.power, machine.cycles() });
+}
+
+fn biosStoppingUntilAIsHeld() [bios_size]u8 {
+    const mov_r0_0x1000: u32 = 0xE3A0_0A01;
+    const mov_r0_0x4000: u32 = 0xE3A0_0901;
+    const orr_r0_r0_1: u32 = 0xE380_0001;
+    const strh_r0_at_r1_plus_0x32: u32 = 0xE1C1_03B2;
+    const mov_r0_0x80: u32 = 0xE3A0_0080;
+    return biosRunning(&.{
+        mov_r1_0x04000000, add_r2_r1_0x200,          mov_r0_0x1000, strh_r0_at_r2,
+        add_r1_r1_0x100,   mov_r0_0x4000,            orr_r0_r0_1,   strh_r0_at_r1_plus_0x32,
+        mov_r0_0x80,       strb_r0_at_r2_plus_0x101, mov_r5_1,      b_to_itself,
+    });
+}
+
+test "a frame run returns as the machine stops" {
+    const bios = biosStoppingUntilAIsHeld();
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+
+    machine.runFrame();
+
+    try expectEqual(.{ .stopped, 0 }, .{ machine.board.power, machine.board.ppu.frames_finished });
+}
+
+test "a frame run begun stopped returns at once with no samples" {
+    const bios = biosStoppingUntilAIsHeld();
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
+    const stopped_at = machine.cycles();
+
+    machine.runFrame();
+
+    try expectEqual(stopped_at, machine.cycles());
+    try expectEqual(0, machine.samples().len);
+}
+
+test "a frame run begun stopped with the waking key held runs on from the next instruction to vertical blank" {
+    const bios = biosStoppingUntilAIsHeld();
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    machine.runFrame();
+
+    machine.holdKeys(.{ .a = true });
+    machine.runFrame();
+
+    try expectEqual(.{ 1, 1 }, .{ machine.cpu.registers.read(5), machine.board.ppu.frames_finished });
 }
 
 test "a copy of a machine is a capture, and a machine copied from it runs on identically" {

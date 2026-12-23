@@ -3,7 +3,7 @@ const Keypad = @This();
 
 held: Keys,
 interrupt_control: InterruptControl,
-requesting: bool,
+was_requesting: bool,
 
 // GBATEK, "GBA Keypad Input".
 pub const Keys = packed struct(u10) {
@@ -27,7 +27,7 @@ const InterruptControl = packed struct(u16) {
 };
 
 pub fn powerOn() Keypad {
-    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .requesting = false };
+    return .{ .held = .{}, .interrupt_control = @fromBackingInt(0), .was_requesting = false };
 }
 
 pub fn input(keypad: *const Keypad) u16 {
@@ -44,14 +44,18 @@ pub fn writeControl(keypad: *Keypad, value: u16, mask: u16) void {
 }
 
 pub fn tick(keypad: *Keypad) bool {
-    const was_requesting = keypad.requesting;
+    const newly_requesting = keypad.requests() and !keypad.was_requesting;
+    keypad.was_requesting = keypad.requests();
+    return newly_requesting;
+}
+
+pub fn requests(keypad: *const Keypad) bool {
     const held = @backingInt(keypad.held);
     const selected = @backingInt(keypad.interrupt_control.selected);
-    keypad.requesting = keypad.interrupt_control.enabled and switch (keypad.interrupt_control.condition) {
+    return keypad.interrupt_control.enabled and switch (keypad.interrupt_control.condition) {
         .any_selected => held & selected != 0,
         .all_selected => held & selected == selected,
     };
-    return keypad.requesting and !was_requesting;
 }
 
 const expectEqual = std.testing.expectEqual;
@@ -136,6 +140,18 @@ test "with no key selected the interrupt is raised with bit 15 set and never wit
 test "no interrupt is raised with bit 14 clear" {
     try expectEqual(false, raisedWith(0x0001, .{ .a = true }));
     try expectEqual(false, raisedWith(0x8001, .{ .a = true }));
+}
+
+test "the keypad requests for as long as its condition is met, whether or not a tick has passed" {
+    var keypad: Keypad = .powerOn();
+    keypad.writeControl(0x4001, 0xFFFF);
+    try expectEqual(false, keypad.requests());
+
+    keypad.held = .{ .a = true };
+    try expectEqual(true, keypad.requests());
+    _ = keypad.tick();
+
+    try expectEqual(true, keypad.requests());
 }
 
 test "the interrupt is raised as its condition becomes met, and not again until the condition has lapsed" {
