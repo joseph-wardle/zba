@@ -1,8 +1,10 @@
 const std = @import("std");
 const Apu = @This();
 const Square = @import("Apu/Square.zig");
+const Wave = @import("Apu/Wave.zig");
 
 squares: [2]Square,
+wave: Wave,
 tone_mix: u16,
 direct_sound_control: u16,
 enabled: bool,
@@ -26,6 +28,9 @@ pub const Register = enum(u10) {
     square_1_control = 0x64,
     square_2_duty_and_envelope = 0x68,
     square_2_control = 0x6C,
+    wave_selection = 0x70,
+    wave_length_and_volume = 0x72,
+    wave_control = 0x74,
     tone_mix = 0x80,
     direct_sound_control = 0x82,
     status = 0x84,
@@ -39,6 +44,11 @@ pub const Register = enum(u10) {
     pub fn at(aligned: u32) ?Register {
         const offset: u10 = @truncate(aligned);
         return if (offset >= 0x60 and offset < 0xA8) @fromBackingInt(offset) else null;
+    }
+
+    fn waveRamWord(register: Register) ?u3 {
+        const offset = @backingInt(register);
+        return if (offset >= 0x90 and offset < 0xA0) @intCast((offset - 0x90) / 2) else null;
     }
 };
 
@@ -88,6 +98,7 @@ const Fifo = struct {
 pub fn powerOn() Apu {
     return .{
         .squares = @splat(.powerOn()),
+        .wave = .powerOn(),
         .tone_mix = 0,
         .direct_sound_control = 0,
         .enabled = false,
@@ -102,12 +113,16 @@ pub fn powerOn() Apu {
 
 // mGBA suite, "io-read.c", for the bits that read back and the unused registers among them reading zero.
 pub fn readRegister(apu: *const Apu, register: Register) ?u16 {
+    if (register.waveRamWord()) |word| return apu.wave.readRam(word);
     return switch (register) {
         .square_1_sweep => apu.squares[0].sweepRegister(),
         .square_1_duty_and_envelope => apu.squares[0].dutyAndEnvelope(),
         .square_1_control => apu.squares[0].control(),
         .square_2_duty_and_envelope => apu.squares[1].dutyAndEnvelope(),
         .square_2_control => apu.squares[1].control(),
+        .wave_selection => apu.wave.selectionRegister(),
+        .wave_length_and_volume => apu.wave.volumeRegister(),
+        .wave_control => apu.wave.control(),
         .tone_mix => apu.tone_mix,
         .direct_sound_control => apu.direct_sound_control,
         .status => apu.status(),
@@ -118,6 +133,7 @@ pub fn readRegister(apu: *const Apu, register: Register) ?u16 {
 }
 
 pub fn writeRegister(apu: *Apu, register: Register, value: u16, mask: u16) void {
+    if (register.waveRamWord()) |word| return apu.wave.writeRam(word, value, mask);
     switch (register) {
         .direct_sound_control => apu.writeDirectSoundControl(value, mask),
         .status => apu.writeStatus(value, mask),
@@ -134,6 +150,9 @@ fn writeWhileOn(apu: *Apu, register: Register, value: u16, mask: u16) void {
         .square_1_control => apu.squares[0].writeControl(value, mask),
         .square_2_duty_and_envelope => apu.squares[1].writeDutyAndEnvelope(value, mask),
         .square_2_control => apu.squares[1].writeControl(value, mask),
+        .wave_selection => apu.wave.writeSelection(value, mask),
+        .wave_length_and_volume => apu.wave.writeLengthAndVolume(value, mask),
+        .wave_control => apu.wave.writeControl(value, mask),
         .tone_mix => apu.tone_mix = merged(apu.tone_mix, value, mask) & 0xFF77,
         .fifo_a_low => apu.fifos[0].write(value, mask),
         .fifo_a_high => apu.fifos[0].write(@as(u32, value) << 16, @as(u32, mask) << 16),
@@ -153,7 +172,7 @@ fn writeDirectSoundControl(apu: *Apu, value: u16, mask: u16) void {
 fn status(apu: *const Apu) u16 {
     var playing: u16 = 0;
     for (apu.squares, 0..) |square, number| playing |= @as(u16, @intFromBool(square.playing)) << @intCast(number);
-    return @as(u16, @intFromBool(apu.enabled)) << 7 | playing;
+    return @as(u16, @intFromBool(apu.enabled)) << 7 | @as(u16, @intFromBool(apu.wave.playing)) << 2 | playing;
 }
 
 // GBATEK, "GBA Sound Control Registers", for the generators and their mix cleared by sound off.
@@ -161,6 +180,7 @@ fn writeStatus(apu: *Apu, value: u16, mask: u16) void {
     apu.enabled = merged(apu.status(), value, mask) & 0x0080 != 0;
     if (apu.enabled) return;
     apu.squares = @splat(.powerOn());
+    apu.wave.clearAllButRam();
     apu.tone_mix = 0;
     for (&apu.fifos) |*fifo| fifo.emptyQueue();
 }
@@ -184,6 +204,7 @@ pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
         refills_wanted = apu.playFifos(timers_overflowed);
         if (apu.cycle % cycles_per_sequencer_step == 0) apu.stepSequencer();
         for (&apu.squares) |*square| square.tick();
+        apu.wave.tick();
     }
 
     if (apu.cycle & (@as(u18, longest_output_period - 1) >> apu.outputPeriodHalvings()) == 0) {
@@ -200,7 +221,10 @@ pub fn tick(apu: *Apu, timers_overflowed: u4) u2 {
 // ares, "gba/apu/sequencer.cpp", for what each step moves.
 fn stepSequencer(apu: *Apu) void {
     const step: u3 = @intCast(apu.cycle / cycles_per_sequencer_step);
-    if (step % 2 == 0) for (&apu.squares) |*square| square.stepLength();
+    if (step % 2 == 0) {
+        for (&apu.squares) |*square| square.stepLength();
+        apu.wave.stepLength();
+    }
     if (step % 4 == 2) apu.squares[0].stepSweep();
     if (step == 7) for (&apu.squares) |*square| square.stepEnvelope();
 }
@@ -229,8 +253,8 @@ fn level(apu: *const Apu, side: Side) u10 {
     var sum: i16 = @intCast(apu.output_bias & 0x03FE);
     if (apu.enabled) {
         var digits: u16 = 0;
-        for (apu.squares, 0..) |square, number| {
-            if (apu.tone_mix >> @intCast(8 + 4 * to_left + number) & 1 != 0) digits += square.digit();
+        for ([_]u4{ apu.squares[0].digit(), apu.squares[1].digit(), apu.wave.digit() }, 0..) |digit, number| {
+            if (apu.tone_mix >> @intCast(8 + 4 * to_left + number) & 1 != 0) digits += digit;
         }
         const volume = apu.tone_mix >> (4 * to_left) & 7;
         const ratio: u2 = @truncate(apu.direct_sound_control);
@@ -629,6 +653,8 @@ test "with sound off an overflow neither plays nor wants a refill" {
 
 const trigger = 0x8000;
 const length_counted = 0x4000;
+const wave_ram_first: Register = @fromBackingInt(0x90);
+const wave_ram_last: Register = @fromBackingInt(0x9E);
 
 fn tickTimes(apu: *Apu, times: usize) void {
     for (0..times) |_| _ = apu.tick(0);
@@ -690,12 +716,13 @@ test "the envelopes step on sequencer step 7" {
 }
 
 // mGBA, "gba/audio.c".
-test "each side's level adds, for the squares sent to it, their digits times eight and its volume plus one, shifted right by four less the ratio" {
+test "each side's level adds, for the generators sent to it, their digits times eight and its volume plus one, shifted right by four less the ratio" {
     for ([_]struct { tone_mix: u16, ratio: u16, left: u10, right: u10 }{
         .{ .tone_mix = 0x0077, .ratio = 2, .left = 0, .right = 0 },
         .{ .tone_mix = 0x1177, .ratio = 2, .left = 15 * 8 * 8 >> 2, .right = 15 * 8 * 8 >> 2 },
         .{ .tone_mix = 0x2173, .ratio = 2, .left = 5 * 8 * 8 >> 2, .right = 15 * 8 * 4 >> 2 },
         .{ .tone_mix = 0x3070, .ratio = 2, .left = 20 * 8 * 8 >> 2, .right = 0 },
+        .{ .tone_mix = 0x4477, .ratio = 2, .left = 9 * 8 * 8 >> 2, .right = 9 * 8 * 8 >> 2 },
         .{ .tone_mix = 0x1177, .ratio = 0, .left = 15 * 8 * 8 >> 4, .right = 15 * 8 * 8 >> 4 },
         .{ .tone_mix = 0x1177, .ratio = 1, .left = 15 * 8 * 8 >> 3, .right = 15 * 8 * 8 >> 3 },
         .{ .tone_mix = 0x1177, .ratio = 3, .left = 15 * 8 * 8 >> 1, .right = 15 * 8 * 8 >> 1 },
@@ -705,6 +732,10 @@ test "each side's level adds, for the squares sent to it, their digits times eig
         apu.writeRegister(.square_1_control, trigger, 0xFFFF);
         apu.writeRegister(.square_2_duty_and_envelope, 0x5000, 0xFFFF);
         apu.writeRegister(.square_2_control, trigger, 0xFFFF);
+        apu.writeRegister(wave_ram_first, 0x0090, 0xFFFF);
+        apu.writeRegister(.wave_selection, 0x00C0, 0xFFFF);
+        apu.writeRegister(.wave_length_and_volume, 0x2000, 0xFFFF);
+        apu.writeRegister(.wave_control, trigger, 0xFFFF);
 
         apu.writeRegister(.tone_mix, row.tone_mix, 0xFFFF);
         apu.writeRegister(.direct_sound_control, row.ratio, 0xFFFF);
@@ -713,16 +744,52 @@ test "each side's level adds, for the squares sent to it, their digits times eig
     }
 }
 
-test "status bits 0 and 1 report the squares playing" {
+test "status bits 0 and 1 report the squares playing and bit 2 the wave" {
     var apu = switchedOn();
     apu.writeRegister(.square_2_duty_and_envelope, 0xF000, 0xFFFF);
 
     apu.writeRegister(.square_2_control, trigger, 0xFFFF);
     try expectEqual(sound_on | 0b10, apu.readRegister(.status));
+    apu.writeRegister(.wave_selection, 0x0080, 0xFFFF);
+    apu.writeRegister(.wave_control, trigger, 0xFFFF);
+    try expectEqual(sound_on | 0b110, apu.readRegister(.status));
+    apu.writeRegister(.square_2_duty_and_envelope, 0x0000, 0xFFFF);
     apu.writeRegister(.square_1_duty_and_envelope, 0xF000, 0xFFFF);
     apu.writeRegister(.square_1_control, trigger, 0xFFFF);
 
-    try expectEqual(sound_on | 0b11, apu.readRegister(.status));
+    try expectEqual(sound_on | 0b101, apu.readRegister(.status));
+}
+
+test "the wave's length steps with the squares'" {
+    var apu = switchedOn();
+    tickTimes(&apu, 1);
+    apu.writeRegister(.wave_selection, 0x0080, 0xFFFF);
+    apu.writeRegister(.wave_length_and_volume, 255, 0xFFFF);
+
+    apu.writeRegister(.wave_control, trigger | length_counted, 0xFFFF);
+    tickTimes(&apu, 2 * 32768 - 1);
+    try expectEqual(sound_on | 0b100, apu.readRegister(.status));
+    tickTimes(&apu, 1);
+
+    try expectEqual(sound_on, apu.readRegister(.status));
+}
+
+// GBATEK, "GBA Sound Control Registers".
+test "switching sound off clears the wave's registers and keeps wave RAM, which stays written and read" {
+    var apu = switchedOn();
+    apu.writeRegister(.wave_selection, 0x00C0, 0xFFFF);
+    apu.writeRegister(.wave_length_and_volume, 0xE000, 0xFFFF);
+    apu.writeRegister(.wave_control, trigger | length_counted, 0xFFFF);
+    apu.writeRegister(wave_ram_first, 0x1234, 0xFFFF);
+
+    apu.writeRegister(.status, 0x0000, 0xFFFF);
+    try expectEqual(.{ 0, 0, 0, 0 }, .{ apu.readRegister(.wave_selection), apu.readRegister(.wave_length_and_volume), apu.readRegister(.wave_control), apu.readRegister(.status) });
+    apu.writeRegister(wave_ram_last, 0x5678, 0xFFFF);
+    try expectEqual(0x5678, apu.readRegister(wave_ram_last));
+    apu.writeRegister(.status, sound_on, 0xFFFF);
+    apu.writeRegister(.wave_selection, 0x0040, 0xFFFF);
+
+    try expectEqual(0x1234, apu.readRegister(wave_ram_first));
 }
 
 test "switching sound off stops the squares and clears their registers" {

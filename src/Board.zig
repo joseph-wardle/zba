@@ -2164,7 +2164,7 @@ test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halve
 }
 
 // mGBA suite, "io-read.c".
-test "the squares' registers read back the bits written to them that the mGBA suite lists, and the unused registers among them zero" {
+test "the generators' registers read back the bits written to them that the mGBA suite lists, and the unused registers among them zero" {
     var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
     board.write(u16, 0x0400_0084, .nonsequential, 0x0080);
 
@@ -2177,6 +2177,12 @@ test "the squares' registers read back the bits written to them that the mGBA su
         .{ .address = 0x0400_006A, .read_back = 0 },
         .{ .address = 0x0400_006C, .read_back = 0x4000 },
         .{ .address = 0x0400_006E, .read_back = 0 },
+        .{ .address = 0x0400_0070, .read_back = 0x00E0 },
+        .{ .address = 0x0400_0072, .read_back = 0xE000 },
+        .{ .address = 0x0400_0074, .read_back = 0x4000 },
+        .{ .address = 0x0400_0076, .read_back = 0 },
+        .{ .address = 0x0400_0090, .read_back = 0xFFFF },
+        .{ .address = 0x0400_009E, .read_back = 0xFFFF },
     }) |row| {
         board.write(u16, row.address, .nonsequential, 0xFFFF);
 
