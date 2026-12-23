@@ -1,0 +1,432 @@
+const std = @import("std");
+const Serial = @This();
+
+control: Control,
+mode_and_lines: ModeAndLines,
+data_32: u32,
+data_16: u16,
+joy_bus_control: JoyBusControl,
+joy_bus_status: JoyBusStatus,
+si_was_high: bool,
+
+pub const Register = enum(u10) {
+    data_32_low = 0x120,
+    data_32_high = 0x122,
+    multiplayer_data_2 = 0x124,
+    multiplayer_data_3 = 0x126,
+    control = 0x128,
+    data_16 = 0x12A,
+    mode_and_lines = 0x134,
+    beside_mode_and_lines = 0x136,
+    joy_bus_control = 0x140,
+    beside_joy_bus_control = 0x142,
+    joy_bus_received_low = 0x150,
+    joy_bus_received_high = 0x152,
+    joy_bus_sent_low = 0x154,
+    joy_bus_sent_high = 0x156,
+    joy_bus_status = 0x158,
+    beside_joy_bus_status = 0x15A,
+    _,
+
+    pub fn at(aligned: u32) ?Register {
+        return switch (@as(u10, @truncate(aligned))) {
+            0x120...0x12E, 0x134...0x15E => |offset| @fromBackingInt(offset),
+            else => null,
+        };
+    }
+};
+
+// GBATEK, "SIO Control Registers Summary": bits 2 and 3 are named as normal mode has them.
+const Control = packed struct(u16) {
+    internal_clock: bool,
+    fast_clock: bool,
+    si: bool,
+    so_at_rest: bool,
+    flags: u3,
+    start: bool,
+    unused: u4,
+    format: Format,
+    interrupt_enabled: bool,
+    always_clear: bool,
+
+    const Format = enum(u2) { normal_8, normal_32, multiplayer, uart };
+    const receive_empty = 0b010;
+};
+
+// GBATEK, "SIO General-Purpose Mode".
+const ModeAndLines = packed struct(u16) {
+    data: Lines,
+    outputs: Lines,
+    si_interrupt_enabled: bool,
+    always_clear: u5,
+    joy_bus: bool,
+    ignores_control_format: bool,
+};
+
+const Lines = packed struct(u4) { sc: bool, sd: bool, si: bool, so: bool };
+
+// GBATEK, "SIO JOY BUS Mode".
+const JoyBusControl = packed struct(u16) { host_commands: u3, unused: u3, reset_interrupt_enabled: bool, always_clear: u9 };
+const JoyBusStatus = packed struct(u16) { unused: u3, sending: bool, general_purpose: u2, always_clear: u10 };
+
+const Mode = enum { normal_8, normal_32, multiplayer, uart, general_purpose, joy_bus };
+
+pub fn powerOn() Serial {
+    return .{
+        .control = @fromBackingInt(0),
+        .mode_and_lines = @fromBackingInt(0),
+        .data_32 = 0,
+        .data_16 = 0,
+        .joy_bus_control = @fromBackingInt(0),
+        .joy_bus_status = @fromBackingInt(0),
+        .si_was_high = true,
+    };
+}
+
+// mGBA suite, "SIO register R/W tests", for which mode reaches the data and for what reads zero.
+pub fn readRegister(serial: *const Serial, register: Register) ?u16 {
+    return switch (register) {
+        .data_32_low => if (serial.mode() == .normal_32) @truncate(serial.data_32) else 0,
+        .data_32_high => if (serial.mode() == .normal_32) @truncate(serial.data_32 >> 16) else 0,
+        .control => serial.controlRead(),
+        .data_16 => if (serial.mode() == .uart) 0 else serial.data_16,
+        .mode_and_lines => serial.modeAndLinesRead(),
+        .joy_bus_control => @backingInt(serial.joy_bus_control),
+        .joy_bus_status => @backingInt(serial.joy_bus_status),
+        .multiplayer_data_2, .multiplayer_data_3 => 0,
+        .joy_bus_received_low, .joy_bus_received_high, .joy_bus_sent_low, .joy_bus_sent_high => 0,
+        .beside_mode_and_lines, .beside_joy_bus_control, .beside_joy_bus_status => 0,
+        _ => null,
+    };
+}
+
+pub fn writeRegister(serial: *Serial, register: Register, value: u16, mask: u16) void {
+    switch (register) {
+        .data_32_low => if (serial.mode() == .normal_32) {
+            serial.data_32 = serial.data_32 & 0xFFFF_0000 | merged(@truncate(serial.data_32), value, mask);
+        },
+        .data_32_high => if (serial.mode() == .normal_32) {
+            serial.data_32 = serial.data_32 & 0x0000_FFFF | @as(u32, merged(@truncate(serial.data_32 >> 16), value, mask)) << 16;
+        },
+        .control => {
+            serial.control = @fromBackingInt(merged(@backingInt(serial.control), value, mask));
+            serial.control.flags = 0;
+            serial.control.always_clear = false;
+        },
+        .data_16 => if (serial.mode() != .uart) {
+            serial.data_16 = merged(serial.data_16, value, mask);
+        },
+        .mode_and_lines => {
+            serial.mode_and_lines = @fromBackingInt(merged(@backingInt(serial.mode_and_lines), value, mask));
+            serial.mode_and_lines.always_clear = 0;
+        },
+        .joy_bus_control => {
+            const written: JoyBusControl = @fromBackingInt(value & mask);
+            if (mask & 0x00FF != 0) serial.joy_bus_control.reset_interrupt_enabled = written.reset_interrupt_enabled;
+        },
+        .joy_bus_sent_low, .joy_bus_sent_high => serial.joy_bus_status.sending = true,
+        .joy_bus_status => {
+            const written: JoyBusStatus = @fromBackingInt(value & mask);
+            if (mask & 0x00FF != 0) serial.joy_bus_status.general_purpose = written.general_purpose;
+        },
+        else => {},
+    }
+}
+
+// GBATEK, "SIO General-Purpose Mode": "Interrupts can be requested when SI changes from HIGH to LOW".
+pub fn tick(serial: *Serial) bool {
+    const si_was_high = serial.si_was_high;
+    serial.si_was_high = serial.lines().si;
+    const si_fell = si_was_high and !serial.si_was_high;
+    return si_fell and serial.mode() == .general_purpose and serial.mode_and_lines.si_interrupt_enabled;
+}
+
+// GBATEK, "SIO Control Registers Summary".
+fn mode(serial: *const Serial) Mode {
+    if (serial.mode_and_lines.ignores_control_format) {
+        return if (serial.mode_and_lines.joy_bus) .joy_bus else .general_purpose;
+    }
+    return switch (serial.control.format) {
+        .normal_8 => .normal_8,
+        .normal_32 => .normal_32,
+        .multiplayer => .multiplayer,
+        .uart => .uart,
+    };
+}
+
+// mGBA suite, "SIO register R/W tests", for each mode's levels; a line the port does not drive is pulled high.
+fn lines(serial: *const Serial) Lines {
+    const outputs = serial.mode_and_lines.outputs;
+    const data = serial.mode_and_lines.data;
+    return switch (serial.mode()) {
+        .normal_8, .normal_32 => .{ .sc = true, .sd = false, .si = true, .so = serial.control.so_at_rest },
+        .multiplayer, .uart => .{ .sc = true, .sd = true, .si = true, .so = true },
+        .general_purpose => @fromBackingInt(@backingInt(data) | ~@backingInt(outputs)),
+        .joy_bus => .{ .sc = false, .sd = false, .si = true, .so = true },
+    };
+}
+
+// GBATEK, "SIO Multi-Player Mode", where bit 3 is SD, and "SIO UART Mode".
+fn controlRead(serial: *const Serial) u16 {
+    var read = serial.control;
+    switch (read.format) {
+        .normal_8, .normal_32 => read.si = serial.lines().si,
+        .multiplayer => {
+            read.si = serial.lines().si;
+            read.so_at_rest = serial.lines().sd;
+        },
+        .uart => read.flags = Control.receive_empty,
+    }
+    return @backingInt(read);
+}
+
+fn modeAndLinesRead(serial: *const Serial) u16 {
+    var read = serial.mode_and_lines;
+    read.data = serial.lines();
+    return @backingInt(read);
+}
+
+fn merged(old: u16, value: u16, mask: u16) u16 {
+    return (old & ~mask) | (value & mask);
+}
+
+const expectEqual = std.testing.expectEqual;
+
+const normal_8 = 0x0000;
+const normal_32 = 0x1000;
+const multiplayer = 0x2000;
+const uart = 0x3000;
+const general_purpose = 0x8000;
+const joy_bus = 0xC000;
+
+const si_output = 0x0040;
+const si_data = 0x0004;
+const si_interrupt = 0x0100;
+
+fn inMode(control: u16, mode_and_lines: u16) Serial {
+    var serial: Serial = .powerOn();
+    serial.writeRegister(.mode_and_lines, mode_and_lines, 0xFFFF);
+    serial.writeRegister(.control, control, 0xFFFF);
+    return serial;
+}
+
+fn readAfterWriting(serial: *Serial, register: Register, value: u16) u16 {
+    serial.writeRegister(register, value, 0xFFFF);
+    return serial.readRegister(register).?;
+}
+
+// mGBA suite, "SIO register R/W tests".
+test "the control reads back bits 0 to 3 and 7 to 14 of what is written, and in UART mode bit 5 set" {
+    for ([_]struct { format: u16, read: u16 }{
+        .{ .format = normal_8, .read = 0x4F8F },
+        .{ .format = normal_32, .read = 0x5F8F },
+        .{ .format = multiplayer, .read = 0x6F8F },
+        .{ .format = uart, .read = 0x7FAF },
+    }) |row| {
+        var serial: Serial = .powerOn();
+
+        try expectEqual(row.read, readAfterWriting(&serial, .control, 0xCFFF | row.format));
+    }
+}
+
+test "the control's bit 2 reads SI in normal and multiplayer modes and its bit 3 reads SD in multiplayer, each high at rest" {
+    for ([_]struct { format: u16, read: u16 }{
+        .{ .format = normal_8, .read = 0x0004 },
+        .{ .format = normal_32, .read = 0x1004 },
+        .{ .format = multiplayer, .read = 0x200C },
+        .{ .format = uart, .read = 0x3020 },
+    }) |row| {
+        var serial: Serial = .powerOn();
+
+        try expectEqual(row.read, readAfterWriting(&serial, .control, row.format));
+    }
+}
+
+test "the control's bit 2 reads low while general-purpose mode drives SI low" {
+    const serial = inMode(normal_8, general_purpose | si_output);
+
+    try expectEqual(0x0000, serial.readRegister(.control).?);
+}
+
+// mGBA suite, "SIO register R/W tests".
+test "the mode register reads back bits 4 to 8, 14 and 15, and each mode's line levels in bits 0 to 3" {
+    for ([_]struct { control: u16, written: u16, read: u16 }{
+        .{ .control = normal_8, .written = 0x3FFF, .read = 0x01F5 },
+        .{ .control = normal_32, .written = 0x3FFF, .read = 0x01F5 },
+        .{ .control = multiplayer, .written = 0x3FFF, .read = 0x01FF },
+        .{ .control = uart, .written = 0x3FFF, .read = 0x01FF },
+        .{ .control = normal_8, .written = 0xBFFF, .read = 0x81FF },
+        .{ .control = normal_8, .written = 0xFFFF, .read = 0xC1FC },
+    }) |row| {
+        var serial = inMode(row.control, 0);
+
+        try expectEqual(row.read, readAfterWriting(&serial, .mode_and_lines, row.written));
+    }
+}
+
+test "bit 14 of the mode register selects nothing while bit 15 is clear" {
+    var serial = inMode(multiplayer, 0);
+
+    try expectEqual(0x400F, readAfterWriting(&serial, .mode_and_lines, 0x4000));
+}
+
+test "SO in normal mode is the control's bit 3" {
+    const serial = inMode(normal_8 | 0x0008, 0);
+
+    try expectEqual(0x000D, serial.readRegister(.mode_and_lines).?);
+}
+
+test "a general-purpose line reads its data bit as an output and high as an input" {
+    for ([_]struct { written: u16, read: u16 }{
+        .{ .written = 0x8000, .read = 0x800F },
+        .{ .written = 0x80F6, .read = 0x80F6 },
+        .{ .written = 0x8030, .read = 0x803C },
+        .{ .written = 0x80C3, .read = 0x80C3 },
+    }) |row| {
+        var serial: Serial = .powerOn();
+
+        try expectEqual(row.read, readAfterWriting(&serial, .mode_and_lines, row.written));
+    }
+}
+
+// mGBA suite, "SIO register R/W tests".
+test "the 32-bit data is reached only in 32-bit normal mode and the 16-bit data in every mode but UART" {
+    for ([_]struct { control: u16, mode_and_lines: u16, data_32: u16, data_16: u16 }{
+        .{ .control = normal_8, .mode_and_lines = 0, .data_32 = 0, .data_16 = 0xFFFF },
+        .{ .control = normal_32, .mode_and_lines = 0, .data_32 = 0xFFFF, .data_16 = 0xFFFF },
+        .{ .control = multiplayer, .mode_and_lines = 0, .data_32 = 0, .data_16 = 0xFFFF },
+        .{ .control = uart, .mode_and_lines = 0, .data_32 = 0, .data_16 = 0 },
+        .{ .control = normal_32, .mode_and_lines = general_purpose, .data_32 = 0, .data_16 = 0xFFFF },
+        .{ .control = normal_32, .mode_and_lines = joy_bus, .data_32 = 0, .data_16 = 0xFFFF },
+    }) |row| {
+        var serial = inMode(row.control, row.mode_and_lines);
+
+        try expectEqual(row.data_32, readAfterWriting(&serial, .data_32_low, 0xFFFF));
+        try expectEqual(row.data_32, readAfterWriting(&serial, .data_32_high, 0xFFFF));
+        try expectEqual(row.data_16, readAfterWriting(&serial, .data_16, 0xFFFF));
+    }
+}
+
+test "data a mode does not reach is kept for the mode that does" {
+    var serial = inMode(normal_32, 0);
+    serial.writeRegister(.data_32_low, 0x5678, 0xFFFF);
+    serial.writeRegister(.data_32_high, 0x1234, 0xFFFF);
+    serial.writeRegister(.data_16, 0x9ABC, 0xFFFF);
+
+    serial.writeRegister(.control, uart, 0xFFFF);
+    serial.writeRegister(.data_32_low, 0, 0xFFFF);
+    serial.writeRegister(.data_16, 0, 0xFFFF);
+    serial.writeRegister(.control, normal_32, 0xFFFF);
+
+    try expectEqual(.{ 0x5678, 0x1234, 0x9ABC }, .{
+        serial.readRegister(.data_32_low).?,
+        serial.readRegister(.data_32_high).?,
+        serial.readRegister(.data_16).?,
+    });
+}
+
+// mGBA suite, "SIO register R/W tests".
+test "the third and fourth multiplayer data, the JOY BUS data and the halves beside three registers read zero in every mode" {
+    for ([_]struct { u16, u16 }{
+        .{ normal_8, 0 }, .{ normal_32, 0 }, .{ multiplayer, 0 }, .{ uart, 0 }, .{ 0, general_purpose }, .{ 0, joy_bus },
+    }) |selected| {
+        for ([_]Register{
+            .multiplayer_data_2,    .multiplayer_data_3,    .beside_mode_and_lines, .beside_joy_bus_control,
+            .joy_bus_received_low,  .joy_bus_received_high, .joy_bus_sent_low,      .joy_bus_sent_high,
+            .beside_joy_bus_status,
+        }) |register| {
+            var serial = inMode(selected[0], selected[1]);
+
+            try expectEqual(0, readAfterWriting(&serial, register, 0xFFFF));
+        }
+    }
+}
+
+test "the addresses between the registers belong to the port and read as nothing" {
+    const serial: Serial = .powerOn();
+
+    for ([_]u32{ 0x12C, 0x12E, 0x138, 0x13E, 0x144, 0x14E, 0x15C, 0x15E }) |offset| {
+        try expectEqual(null, serial.readRegister(Register.at(offset).?));
+    }
+}
+
+test "the keypad's addresses and those past 0x15E are not the port's" {
+    for ([_]u32{ 0x11E, 0x130, 0x132, 0x160 }) |offset| {
+        try expectEqual(null, Register.at(offset));
+    }
+}
+
+// mGBA suite, "SIO register R/W tests".
+test "the JOY BUS control reads back bit 6 alone" {
+    var serial: Serial = .powerOn();
+
+    try expectEqual(0x0040, readAfterWriting(&serial, .joy_bus_control, 0xFFFF));
+    try expectEqual(0x0000, readAfterWriting(&serial, .joy_bus_control, 0xFFBF));
+}
+
+test "the JOY BUS status reads back bits 4 and 5" {
+    var serial: Serial = .powerOn();
+
+    try expectEqual(0x0030, readAfterWriting(&serial, .joy_bus_status, 0xFFFF));
+    try expectEqual(0x0010, readAfterWriting(&serial, .joy_bus_status, 0x0010));
+}
+
+test "a write to either half of the JOY BUS send data sets bit 3 of the status, which a write does not clear" {
+    for ([_]Register{ .joy_bus_sent_low, .joy_bus_sent_high }) |half| {
+        var serial: Serial = .powerOn();
+
+        serial.writeRegister(half, 0x0000, 0xFFFF);
+
+        try expectEqual(0x0008, readAfterWriting(&serial, .joy_bus_status, 0x0000));
+    }
+}
+
+test "a write lands only in the lanes of its mask" {
+    for ([_]struct { register: Register, low: u16, high: u16 }{
+        .{ .register = .control, .low = 0x108F, .high = 0x7F20 },
+        .{ .register = .data_32_low, .low = 0x00FF, .high = 0xFF00 },
+        .{ .register = .data_32_high, .low = 0x00FF, .high = 0xFF00 },
+        .{ .register = .data_16, .low = 0x00FF, .high = 0xFF00 },
+        .{ .register = .mode_and_lines, .low = 0x00F5, .high = 0xC10C },
+        .{ .register = .joy_bus_control, .low = 0x0040, .high = 0x0000 },
+        .{ .register = .joy_bus_status, .low = 0x0030, .high = 0x0000 },
+    }) |row| {
+        var low_written = inMode(normal_32, 0);
+        low_written.writeRegister(row.register, 0xFFFF, 0x00FF);
+        var high_written = inMode(normal_32, 0);
+        high_written.writeRegister(row.register, 0xFFFF, 0xFF00);
+
+        try expectEqual(.{ row.low, row.high }, .{ low_written.readRegister(row.register).?, high_written.readRegister(row.register).? });
+    }
+}
+
+test "the interrupt is raised once as general-purpose mode's SI goes from high to low with bit 8 set" {
+    var serial = inMode(0, general_purpose | si_interrupt | si_output | si_data);
+    try expectEqual(false, serial.tick());
+
+    serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output, 0xFFFF);
+
+    try expectEqual(.{ true, false }, .{ serial.tick(), serial.tick() });
+}
+
+test "SI falls when a low output replaces its pulled-up input, and when general-purpose mode is entered driving it low" {
+    for ([_]u16{ general_purpose | si_interrupt, si_interrupt | si_output, joy_bus | si_interrupt | si_output }) |before| {
+        var serial = inMode(0, before);
+        try expectEqual(false, serial.tick());
+
+        serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output, 0xFFFF);
+
+        try expectEqual(true, serial.tick());
+    }
+}
+
+test "a falling SI raises nothing with bit 8 clear, and nothing as SI rises" {
+    var serial = inMode(0, general_purpose | si_output | si_data);
+    _ = serial.tick();
+
+    serial.writeRegister(.mode_and_lines, general_purpose | si_output, 0xFFFF);
+    try expectEqual(false, serial.tick());
+    serial.writeRegister(.mode_and_lines, general_purpose | si_interrupt | si_output | si_data, 0xFFFF);
+
+    try expectEqual(false, serial.tick());
+}
