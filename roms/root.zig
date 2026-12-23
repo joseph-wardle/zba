@@ -443,6 +443,42 @@ test "alyosha Sprite_Last_VRAM_Access_Free" {
     try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/Sprite_Last_VRAM_Access_Free.gba"), 0x0800_0350, 12));
 }
 
+test "alyosha serial_time" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time.gba"), 0x0800_0374, 12));
+}
+
+test "alyosha serial_time_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_2.gba"), 0x0800_0374, 12));
+}
+
+test "alyosha serial_time_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_3.gba"), 0x0800_0378, 12));
+}
+
+test "alyosha serial_time_2M" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_2M.gba"), 0x0800_0374, 12));
+}
+
+test "alyosha serial_time_2M_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_2M_2.gba"), 0x0800_0374, 12));
+}
+
+test "alyosha serial_time_2M_3" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_2M_3.gba"), 0x0800_0378, 12));
+}
+
+test "alyosha serial_time_start_bit" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_start_bit.gba"), 0x0800_0340, 12));
+}
+
+test "alyosha serial_time_start_bit_2" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_time_start_bit_2.gba"), 0x0800_0340, 12));
+}
+
+test "alyosha serial_read_data" {
+    try std.testing.expectEqual(0, try firstFailedTest(@embedFile("alyosha/serial_read_data.gba"), 0x0800_0368, 12));
+}
+
 test "the downloaded BIOS is emibios 0.2.1" {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(emibios, &digest, .{});

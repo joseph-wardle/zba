@@ -132,6 +132,15 @@ pub fn build(b: *std.Build) void {
     roms.addAnonymousImport("alyosha/Halt_IRQ.gba", .{ .root_source_file = alyosha.path(b, "Interactions/Halt_IRQ.gba") });
     roms.addAnonymousImport("alyosha/Sprite_Last_VRAM_Access.gba", .{ .root_source_file = alyosha.path(b, "ppu/Sprite_Last_VRAM_Access.gba") });
     roms.addAnonymousImport("alyosha/Sprite_Last_VRAM_Access_Free.gba", .{ .root_source_file = alyosha.path(b, "ppu/Sprite_Last_VRAM_Access_Free.gba") });
+    roms.addAnonymousImport("alyosha/serial_time.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_2.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_2.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_3.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_3.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_2M.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_2M.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_2M_2.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_2M_2.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_2M_3.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_2M_3.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_start_bit.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_start_bit.gba") });
+    roms.addAnonymousImport("alyosha/serial_time_start_bit_2.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_time_start_bit_2.gba") });
+    roms.addAnonymousImport("alyosha/serial_read_data.gba", .{ .root_source_file = alyosha.path(b, "Serial/serial_read_data.gba") });
 
     const nba = pinnedClone(b, "https://codeberg.org/nba-emu/hw-test", "fbc99140e06f083c0a47612467cfbb02470e56dc");
     roms.addAnonymousImport("nba/start-stop.gba", .{ .root_source_file = nba.path(b, "timer/start-stop/start-stop.gba") });
