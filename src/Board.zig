@@ -373,16 +373,6 @@ fn store(board: *Board, comptime Data: type, aligned: u32, value: Data) void {
 
 // GBATEK, "GBA I/O Map"; "GBA Unpredictable Things" for the unused half beside a readable register.
 const Register = enum(u10) {
-    tone_mix = 0x80,
-    direct_sound_control = 0x82,
-    sound_status = 0x84,
-    beside_sound_status = 0x86,
-    sound_bias = 0x88,
-    beside_sound_bias = 0x8A,
-    fifo_a_low = 0xA0,
-    fifo_a_high = 0xA2,
-    fifo_b_low = 0xA4,
-    fifo_b_high = 0xA6,
     dma_0_source_low = 0xB0,
     dma_0_source_high = 0xB2,
     dma_0_destination_low = 0xB4,
@@ -435,12 +425,8 @@ const Register = enum(u10) {
 fn readRegister(board: *const Board, aligned: u32) u16 {
     const open_bus: u16 = @truncate(board.bus_latch >> laneShift(aligned));
     if (Ppu.Register.at(aligned)) |register| return board.ppu.readRegister(register) orelse open_bus;
+    if (Apu.Register.at(aligned)) |register| return board.apu.readRegister(register) orelse open_bus;
     return switch (Register.at(aligned)) {
-        .tone_mix => board.apu.toneMix(),
-        .direct_sound_control => board.apu.directSoundControl(),
-        .sound_status => board.apu.status(),
-        .sound_bias => board.apu.bias(),
-        .beside_sound_status, .beside_sound_bias => 0,
         .dma_0_control => board.dma.control(0),
         .dma_1_control => board.dma.control(1),
         .dma_2_control => board.dma.control(2),
@@ -468,15 +454,8 @@ fn readRegister(board: *const Board, aligned: u32) u16 {
 
 fn writeRegister(board: *Board, aligned: u32, value: u16, mask: u16) void {
     if (Ppu.Register.at(aligned)) |register| return board.writeVideoRegister(register, value, mask);
+    if (Apu.Register.at(aligned)) |register| return board.apu.writeRegister(register, value, mask);
     switch (Register.at(aligned)) {
-        .tone_mix => board.apu.writeToneMix(value, mask),
-        .direct_sound_control => board.apu.writeDirectSoundControl(value, mask),
-        .sound_status => board.apu.writeStatus(value, mask),
-        .sound_bias => board.apu.writeBias(value, mask),
-        .fifo_a_low => board.apu.writeFifo(0, value, mask),
-        .fifo_a_high => board.apu.writeFifo(0, @as(u32, value) << 16, @as(u32, mask) << 16),
-        .fifo_b_low => board.apu.writeFifo(1, value, mask),
-        .fifo_b_high => board.apu.writeFifo(1, @as(u32, value) << 16, @as(u32, mask) << 16),
         .dma_0_source_low => board.dma.writeSource(0, .low, value, mask),
         .dma_0_source_high => board.dma.writeSource(0, .high, value, mask),
         .dma_0_destination_low => board.dma.writeDestination(0, .low, value, mask),
@@ -764,7 +743,7 @@ test "unmapped addresses read the byte lanes of the last value on the bus and dr
     try expectEqual(0, openBus(&board));
 
     for ([_]u32{
-        0x0000_4000, 0x00FF_FFFC, 0x0100_0000, 0x0400_0060, 0x0400_020C, 0x0400_0304, 0x0400_03FC, 0x0400_0604,
+        0x0000_4000, 0x00FF_FFFC, 0x0100_0000, 0x0400_008C, 0x0400_020C, 0x0400_0304, 0x0400_03FC, 0x0400_0604,
         0x0400_0A04, 0x0401_0204, 0x04FF_0204, 0x1000_0000, 0xFFFF_FFFC,
     }) |address| {
         board.write(u32, address, .nonsequential, 0x1234_5678);
@@ -2182,6 +2161,37 @@ test "the sound registers read back at 0x0400_0080 to 0x0400_0088, and the halve
     try expectEqual(0x0304_1200, board.read(u32, 0x0400_0080, .nonsequential));
     try expectEqual(0x0000_0080, board.read(u32, 0x0400_0084, .nonsequential));
     try expectEqual(0x0000_4200, board.read(u32, 0x0400_0088, .nonsequential));
+}
+
+// mGBA suite, "io-read.c".
+test "the generators' registers read back the bits written to them that the mGBA suite lists, and the unused registers among them zero" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u16, 0x0400_0084, .nonsequential, 0x0080);
+
+    for ([_]struct { address: u32, read_back: u16 }{
+        .{ .address = 0x0400_0060, .read_back = 0x007F },
+        .{ .address = 0x0400_0062, .read_back = 0xFFC0 },
+        .{ .address = 0x0400_0064, .read_back = 0x4000 },
+        .{ .address = 0x0400_0066, .read_back = 0 },
+        .{ .address = 0x0400_0068, .read_back = 0xFFC0 },
+        .{ .address = 0x0400_006A, .read_back = 0 },
+        .{ .address = 0x0400_006C, .read_back = 0x4000 },
+        .{ .address = 0x0400_006E, .read_back = 0 },
+        .{ .address = 0x0400_0070, .read_back = 0x00E0 },
+        .{ .address = 0x0400_0072, .read_back = 0xE000 },
+        .{ .address = 0x0400_0074, .read_back = 0x4000 },
+        .{ .address = 0x0400_0076, .read_back = 0 },
+        .{ .address = 0x0400_0078, .read_back = 0xFF00 },
+        .{ .address = 0x0400_007A, .read_back = 0 },
+        .{ .address = 0x0400_007C, .read_back = 0x40FF },
+        .{ .address = 0x0400_007E, .read_back = 0 },
+        .{ .address = 0x0400_0090, .read_back = 0xFFFF },
+        .{ .address = 0x0400_009E, .read_back = 0xFFFF },
+    }) |row| {
+        board.write(u16, row.address, .nonsequential, 0xFFFF);
+
+        try expectEqual(row.read_back, board.read(u16, row.address, .nonsequential));
+    }
 }
 
 test "a FIFO whose timer overflows is refilled by its transfer channel and plays what was moved" {
