@@ -30,7 +30,7 @@ pub fn powerOn(bus: anytype) Cpu {
 }
 
 pub fn step(cpu: *Cpu, bus: anytype) void {
-    const take_interrupt = cpu.decoded_is_interruptible and bus.interruptRequested();
+    const take_interrupt = cpu.takesInterrupt(bus);
     const opcode = cpu.decoded;
     cpu.decoded = cpu.fetched;
     cpu.decoded_is_interruptible = !cpu.registers.cpsr.irq_disabled;
@@ -46,6 +46,10 @@ pub fn step(cpu: *Cpu, bus: anytype) void {
     } else {
         arm.execute(cpu, bus, opcode);
     }
+}
+
+pub fn takesInterrupt(cpu: *const Cpu, bus: anytype) bool {
+    return cpu.decoded_is_interruptible and bus.interruptRequested();
 }
 
 // ARM DDI 0029E, 3.7.

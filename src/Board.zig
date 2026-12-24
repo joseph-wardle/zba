@@ -9,6 +9,7 @@ const Keypad = @import("Keypad.zig");
 const Serial = @import("Serial.zig");
 const Apu = @import("Apu.zig");
 const SaveMemory = @import("SaveMemory.zig");
+const Trace = @import("Trace.zig");
 const Board = @This();
 
 cycles: u64,
@@ -30,6 +31,7 @@ serial: Serial,
 apu: Apu,
 post_boot_flag: bool,
 power: Power,
+trace: ?*Trace,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
@@ -58,6 +60,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .apu = .powerOn(),
         .post_boot_flag = false,
         .power = .running,
+        .trace = null,
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -121,6 +124,10 @@ pub fn stepStopped(board: *Board) void {
     std.debug.assert(board.power == .stopped);
     const enabled: Interrupts.Sources = @fromBackingInt(board.interrupts.enabled());
     if (enabled.keypad and board.keypad.requests()) board.power = .running;
+}
+
+pub fn record(board: *const Board, event: Trace.Event) void {
+    if (board.trace) |trace| trace.record(board.cycles, event);
 }
 
 fn freeCycle(board: *Board) void {
