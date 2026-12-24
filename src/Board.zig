@@ -2698,20 +2698,26 @@ test "a CPU access is recorded at the cycle it completes, with what it moved" {
     try expectEqual(Trace.Record{ .cycle = board.cycles, .event = .{ .access = .{ .by = .cpu, .kind = .opcode_fetch, .address = 0x0200_0000, .width = 32, .value = 0x1234_0000, .access = .nonsequential } } }, trace.at(2));
 }
 
-test "a transfer's load and store are recorded as accesses by its channel" {
-    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
-    board.store(u32, 0x0201_0040, 0x1111_1111);
-    startTransfer(&board, 2, 0x0201_0040, 0x0300_0100, 1, dma_words);
-    var records: [3]Trace.Record = undefined;
-    var trace: Trace = .init(&records);
-    board.trace = &trace;
+test "a transfer's load and store are recorded as accesses by its channel, at its unit's width" {
+    const Unit = struct { control: u16, width: u8, value: u32 };
+    for ([_]Unit{
+        .{ .control = 0, .width = 16, .value = 0x1111 },
+        .{ .control = dma_words, .width = 32, .value = 0x1111_1111 },
+    }) |unit| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+        board.store(u32, 0x0201_0040, 0x1111_1111);
+        startTransfer(&board, 2, 0x0201_0040, 0x0300_0100, 1, unit.control);
+        var records: [3]Trace.Record = undefined;
+        var trace: Trace = .init(&records);
+        board.trace = &trace;
 
-    for (0..100) |_| board.internal();
+        for (0..100) |_| board.internal();
 
-    try expectEqual(2, trace.count());
-    try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .read, .address = 0x0201_0040, .width = 32, .value = 0x1111_1111, .access = .nonsequential } }, trace.at(0).event);
-    try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .write, .address = 0x0300_0100, .width = 32, .value = 0x1111_1111, .access = .nonsequential } }, trace.at(1).event);
-    try expectEqual(trace.at(0).cycle + 1, trace.at(1).cycle);
+        try expectEqual(2, trace.count());
+        try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .read, .address = 0x0201_0040, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(0).event);
+        try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .write, .address = 0x0300_0100, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(1).event);
+        try expectEqual(trace.at(0).cycle + 1, trace.at(1).cycle);
+    }
 }
 
 test "the sources raised in a cycle are recorded at that cycle, and a cycle raising none records nothing" {
