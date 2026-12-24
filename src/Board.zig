@@ -9,6 +9,7 @@ const Keypad = @import("Keypad.zig");
 const Serial = @import("Serial.zig");
 const Apu = @import("Apu.zig");
 const SaveMemory = @import("SaveMemory.zig");
+const Trace = @import("Trace.zig");
 const Board = @This();
 
 cycles: u64,
@@ -30,6 +31,7 @@ serial: Serial,
 apu: Apu,
 post_boot_flag: bool,
 power: Power,
+trace: ?*Trace,
 on_board_ram: [256 * 1024]u8,
 on_chip_ram: [32 * 1024]u8,
 
@@ -58,6 +60,7 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
         .apu = .powerOn(),
         .post_boot_flag = false,
         .power = .running,
+        .trace = null,
         .on_board_ram = @splat(0),
         .on_chip_ram = @splat(0),
     };
@@ -65,11 +68,15 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
 
 pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Access) Word {
     board.executing_bios = Region.of(address) == .bios;
-    return board.readAs(.opcode, Word, address, access);
+    const opcode = board.readAs(.opcode, Word, address, access);
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .opcode_fetch, .address = address, .width = @bitSizeOf(Word), .value = opcode, .access = access } });
+    return opcode;
 }
 
 pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
-    return board.readAs(.data, Data, address, access);
+    const data = board.readAs(.data, Data, address, access);
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .read, .address = address, .width = @bitSizeOf(Data), .value = data, .access = access } });
+    return data;
 }
 
 // GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
@@ -82,6 +89,7 @@ fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: 
 // GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .write, .address = address, .width = @bitSizeOf(Data), .value = value, .access = access } });
     if (Region.of(address) == .save_memory) {
         board.save_memory.write(address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
         board.bus_latch = onEveryLane(Data, value);
@@ -123,6 +131,10 @@ pub fn stepStopped(board: *Board) void {
     if (enabled.keypad and board.keypad.requests()) board.power = .running;
 }
 
+pub fn record(board: *const Board, event: Trace.Event) void {
+    if (board.trace) |trace| trace.record(board.cycles, event);
+}
+
 fn freeCycle(board: *Board) void {
     if (board.dma.holdsBus()) board.transferCycle() else board.tick();
 }
@@ -141,13 +153,20 @@ fn transferCycle(board: *Board) void {
     }
     switch (board.dma.endCycle()) {
         .nothing => {},
-        .load => |unit| board.dma.keep(switch (unit.width) {
-            .halfword => board.completeRead(u16, unit.address),
-            .word => board.completeRead(u32, unit.address),
-        }),
-        .store => |unit| switch (unit.width) {
-            .halfword => board.completeWrite(u16, unit.address, @truncate(unit.data)),
-            .word => board.completeWrite(u32, unit.address, unit.data),
+        .load => |unit| {
+            const data = switch (unit.width) {
+                .halfword => board.completeRead(u16, unit.address),
+                .word => board.completeRead(u32, unit.address),
+            };
+            board.record(.{ .bus_access = .{ .by = .{ .transfer = unit.channel }, .kind = .read, .address = unit.address, .width = unit.width.bits(), .value = data, .access = unit.access } });
+            board.dma.keep(data);
+        },
+        .store => |unit| {
+            board.record(.{ .bus_access = .{ .by = .{ .transfer = unit.channel }, .kind = .write, .address = unit.address, .width = unit.width.bits(), .value = unit.data, .access = unit.access } });
+            switch (unit.width) {
+                .halfword => board.completeWrite(u16, unit.address, @truncate(unit.data)),
+                .word => board.completeWrite(u32, unit.address, unit.data),
+            }
         },
     }
 }
@@ -157,7 +176,7 @@ fn tick(board: *Board) void {
     const refills_wanted = board.apu.tick(timers.overflowed);
     const video = board.ppu.tick();
     const dma_interrupts = board.dma.tick(video.dma_signal, refills_wanted, board.transferWaits());
-    board.interrupts.tick(.{
+    const raised: Interrupts.Sources = .{
         .vertical_blank = video.interrupts.vertical_blank,
         .horizontal_blank = video.interrupts.horizontal_blank,
         .vertical_count_match = video.interrupts.vertical_count_match,
@@ -165,10 +184,12 @@ fn tick(board: *Board) void {
         .dma = dma_interrupts,
         .serial = board.serial.tick(),
         .keypad = board.keypad.tick(),
-    });
+    };
+    board.interrupts.tick(raised);
     board.cartridge_bus.tick();
     board.save_memory.tick();
     board.cycles += 1;
+    if (@backingInt(raised) != 0) board.record(.{ .interrupts_raised = raised });
 }
 
 fn alignedFor(comptime Data: type, address: u32) u32 {
@@ -2658,4 +2679,59 @@ test "a transfer whose last write waits raises its interrupt a cycle later" {
         try stepsUntilATransferToVideoRamWakes(write_at_fetch),
         try stepsUntilATransferToVideoRamWakes(write_at_fetch + 1),
     });
+}
+
+test "a CPU access is recorded at the cycle it completes, with what it moved" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    var records: [3]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    board.trace = &trace;
+
+    board.write(u16, 0x0200_0002, .nonsequential, 0x1234);
+    const written_at = board.cycles;
+    _ = board.read(u8, 0x0200_0003, .sequential);
+    const read_at = board.cycles;
+    _ = board.fetch(u32, 0x0200_0000, .nonsequential);
+
+    try expectEqual(Trace.Record{ .cycle = written_at, .event = .{ .bus_access = .{ .by = .cpu, .kind = .write, .address = 0x0200_0002, .width = 16, .value = 0x1234, .access = .nonsequential } } }, trace.at(0));
+    try expectEqual(Trace.Record{ .cycle = read_at, .event = .{ .bus_access = .{ .by = .cpu, .kind = .read, .address = 0x0200_0003, .width = 8, .value = 0x12, .access = .sequential } } }, trace.at(1));
+    try expectEqual(Trace.Record{ .cycle = board.cycles, .event = .{ .bus_access = .{ .by = .cpu, .kind = .opcode_fetch, .address = 0x0200_0000, .width = 32, .value = 0x1234_0000, .access = .nonsequential } } }, trace.at(2));
+}
+
+test "a transfer's load and store are recorded as accesses by its channel, at its unit's width" {
+    const Unit = struct { control: u16, width: u8, value: u32 };
+    for ([_]Unit{
+        .{ .control = 0, .width = 16, .value = 0x1111 },
+        .{ .control = dma_words, .width = 32, .value = 0x1111_1111 },
+    }) |unit| {
+        var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+        board.store(u32, 0x0201_0040, 0x1111_1111);
+        startTransfer(&board, 2, 0x0201_0040, 0x0300_0100, 1, unit.control);
+        var records: [3]Trace.Record = undefined;
+        var trace: Trace = .init(&records);
+        board.trace = &trace;
+
+        for (0..100) |_| board.internal();
+
+        try expectEqual(2, trace.count());
+        try expectEqual(Trace.Event{ .bus_access = .{ .by = .{ .transfer = 2 }, .kind = .read, .address = 0x0201_0040, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(0).event);
+        try expectEqual(Trace.Event{ .bus_access = .{ .by = .{ .transfer = 2 }, .kind = .write, .address = 0x0300_0100, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(1).event);
+        try expectEqual(trace.at(0).cycle + 1, trace.at(1).cycle);
+    }
+}
+
+test "the sources raised in a cycle are recorded at that cycle, and a cycle raising none records nothing" {
+    var board: Board = .powerOn(&zeroed_bios, &.{}, .none);
+    board.write(u16, key_control_address, .nonsequential, a_selected_with_interrupt);
+    board.keypad.held = .{ .a = true };
+    var records: [2]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    board.trace = &trace;
+
+    board.internal();
+    const raised_at = board.cycles;
+    board.internal();
+
+    try expectEqual(1, trace.count());
+    try expectEqual(Trace.Record{ .cycle = raised_at, .event = .{ .interrupts_raised = .{ .keypad = true } } }, trace.at(0));
 }

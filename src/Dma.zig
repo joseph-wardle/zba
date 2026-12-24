@@ -49,6 +49,13 @@ pub const Width = enum(u1) {
     halfword,
     word,
 
+    pub fn bits(width: Width) u8 {
+        return switch (width) {
+            .halfword => 16,
+            .word => 32,
+        };
+    }
+
     fn bytes(width: Width) u32 {
         return switch (width) {
             .halfword => 2,
@@ -67,8 +74,8 @@ pub const Beginning = struct { width: Width, address: u32, access: Access };
 
 pub const Ended = union(enum) {
     nothing,
-    load: struct { width: Width, address: u32 },
-    store: struct { width: Width, address: u32, data: u32 },
+    load: struct { channel: u2, width: Width, address: u32, access: Access },
+    store: struct { channel: u2, width: Width, address: u32, access: Access, data: u32 },
 };
 
 const first_readable_source = 0x0200_0000;
@@ -245,8 +252,12 @@ fn beginning(dma: *const Dma, address: u32) Beginning {
     return .{
         .width = width,
         .address = width.aligned(address),
-        .access = if (dma.running_first_unit) .nonsequential else .sequential,
+        .access = dma.unitAccess(),
     };
+}
+
+fn unitAccess(dma: *const Dma) Access {
+    return if (dma.running_first_unit) .nonsequential else .sequential;
 }
 
 pub fn accessTakes(dma: *Dma, cycles: u8) void {
@@ -276,7 +287,7 @@ pub fn endCycle(dma: *Dma) Ended {
         .taking_bus => return .nothing,
         .reading => {
             if (channel.source < first_readable_source) return .nothing;
-            return .{ .load = .{ .width = width, .address = width.aligned(channel.source) } };
+            return .{ .load = .{ .channel = dma.running, .width = width, .address = width.aligned(channel.source), .access = dma.unitAccess() } };
         },
         .writing => {
             const address = width.aligned(channel.destination);
@@ -284,7 +295,7 @@ pub fn endCycle(dma: *Dma) Ended {
                 .halfword => (channel.latch >> @intCast(8 * (address & 2))) & 0xFFFF,
                 .word => channel.latch,
             };
-            return .{ .store = .{ .width = width, .address = address, .data = data } };
+            return .{ .store = .{ .channel = dma.running, .width = width, .address = address, .access = dma.unitAccess(), .data = data } };
         },
         .releasing => {
             dma.phase = .idle;
@@ -444,25 +455,25 @@ test "a transfer is an idle cycle, a read and a write for each unit, and an idle
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0200_0000, .access = .nonsequential },
         .interrupts = 0,
-        .ended = .{ .load = .{ .width = .halfword, .address = 0x0200_0000 } },
+        .ended = .{ .load = .{ .channel = 0, .width = .halfword, .address = 0x0200_0000, .access = .nonsequential } },
     }, transferCycle(&dma, 1));
     dma.keep(0x1234);
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0300_0000, .access = .nonsequential },
         .interrupts = 0,
-        .ended = .{ .store = .{ .width = .halfword, .address = 0x0300_0000, .data = 0x1234 } },
+        .ended = .{ .store = .{ .channel = 0, .width = .halfword, .address = 0x0300_0000, .access = .nonsequential, .data = 0x1234 } },
     }, transferCycle(&dma, 1));
 
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0200_0002, .access = .sequential },
         .interrupts = 0,
-        .ended = .{ .load = .{ .width = .halfword, .address = 0x0200_0002 } },
+        .ended = .{ .load = .{ .channel = 0, .width = .halfword, .address = 0x0200_0002, .access = .sequential } },
     }, transferCycle(&dma, 1));
     dma.keep(0x5678);
     try expectEqual(Cycle{
         .began = .{ .width = .halfword, .address = 0x0300_0002, .access = .sequential },
         .interrupts = 0,
-        .ended = .{ .store = .{ .width = .halfword, .address = 0x0300_0002, .data = 0x5678 } },
+        .ended = .{ .store = .{ .channel = 0, .width = .halfword, .address = 0x0300_0002, .access = .sequential, .data = 0x5678 } },
     }, transferCycle(&dma, 1));
 
     try expectEqual(true, dma.holdsBus());
@@ -475,10 +486,10 @@ test "an access lasts the cycles the board gives it, and ends in the last" {
 
     try expectEqual(0x0800_0000, transferCycle(&dma, 3).began.?.address);
     try expectEqual(Cycle{ .began = null, .interrupts = 0, .ended = .nothing }, transferCycle(&dma, 0));
-    try expectEqual(Ended{ .load = .{ .width = .halfword, .address = 0x0800_0000 } }, transferCycle(&dma, 0).ended);
+    try expectEqual(Ended{ .load = .{ .channel = 1, .width = .halfword, .address = 0x0800_0000, .access = .nonsequential } }, transferCycle(&dma, 0).ended);
 
     try expectEqual(0x0200_0000, transferCycle(&dma, 2).began.?.address);
-    try expectEqual(Ended{ .store = .{ .width = .halfword, .address = 0x0200_0000, .data = 0 } }, transferCycle(&dma, 0).ended);
+    try expectEqual(Ended{ .store = .{ .channel = 1, .width = .halfword, .address = 0x0200_0000, .access = .nonsequential, .data = 0 } }, transferCycle(&dma, 0).ended);
 }
 
 // alyosha-tas gba-tests, timing/dma_long.
@@ -623,7 +634,7 @@ test "a source below 0x02000000 takes its cycles unread, so the write sends what
     try expectEqual(.nothing, below.ended);
     try expectEqual(0xCAFE_BEEF, transferCycle(&dma, 1).ended.store.data);
 
-    try expectEqual(Ended{ .load = .{ .width = .word, .address = 0x0200_0000 } }, transferCycle(&dma, 1).ended);
+    try expectEqual(Ended{ .load = .{ .channel = 1, .width = .word, .address = 0x0200_0000, .access = .sequential } }, transferCycle(&dma, 1).ended);
 }
 
 test "each channel has a latch of its own" {

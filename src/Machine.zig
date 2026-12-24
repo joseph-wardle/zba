@@ -16,6 +16,7 @@ pub const Colour = Ppu.Colour;
 pub const Frame = Ppu.Frame;
 pub const SaveChip = SaveMemory.Kind;
 pub const Sample = Apu.Sample;
+pub const Trace = @import("Trace.zig");
 pub const samples_per_second = 16_777_216 / Apu.cycles_per_sample;
 
 // A machine is half a megabyte, and returning one takes over twice that in stack.
@@ -26,7 +27,13 @@ pub fn powerOn(machine: *Machine, bios: *const [bios_size]u8, rom: []const u8, s
 
 pub fn step(machine: *Machine) void {
     switch (machine.board.power) {
-        .running => machine.cpu.step(&machine.board),
+        .running => {
+            machine.board.record(if (machine.cpu.takesInterrupt(&machine.board)) .interrupt_entered else .{ .instruction = .{
+                .address = machine.cpu.decodedAddress(),
+                .opcode = if (machine.cpu.registers.cpsr.thumb) .{ .thumb = @truncate(machine.cpu.decoded) } else .{ .arm = machine.cpu.decoded },
+            } });
+            machine.cpu.step(&machine.board);
+        },
         .halted => machine.board.stepHalted(),
         .stopped => machine.board.stepStopped(),
     }
@@ -51,6 +58,10 @@ pub fn samples(machine: *const Machine) []const Sample {
 
 pub fn save(machine: *Machine) []u8 {
     return machine.board.save_memory.bytes();
+}
+
+pub fn traceInto(machine: *Machine, trace: ?*Trace) void {
+    machine.board.trace = trace;
 }
 
 pub fn holdKeys(machine: *Machine, keys: Keys) void {
@@ -281,6 +292,94 @@ test "a CPU that halts with the interrupt requested takes it on waking, not the 
 
     try expectEqual(.{ 0, .irq }, .{ machine.cpu.registers.read(5), machine.cpu.registers.cpsr.mode });
     try expectEqual(mov_r5_1_address + 4, machine.cpu.registers.read(14));
+}
+
+test "a traced step first records the address and opcode it runs, ARM or Thumb, at the cycles passed" {
+    const add_r0_r15_1: u32 = 0xE28F_0001;
+    const bx_r0: u32 = 0xE12F_FF10;
+    const thumb_mov_r0_1: u16 = 0x2001;
+    const bios = biosRunning(&.{ add_r0_r15_1, bx_r0, thumb_mov_r0_1 });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..1 + 1) |_| machine.step();
+    var records: [8]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    machine.traceInto(&trace);
+
+    const bx_began_at = machine.cycles();
+    machine.step();
+    const first_of_the_arm_step = trace.at(0);
+    trace = .init(&records);
+    const thumb_began_at = machine.cycles();
+    machine.step();
+
+    try expectEqual(Trace.Record{ .cycle = bx_began_at, .event = .{ .instruction = .{ .address = program_address + 4, .opcode = .{ .arm = bx_r0 } } } }, first_of_the_arm_step);
+    try expectEqual(Trace.Record{ .cycle = thumb_began_at, .event = .{ .instruction = .{ .address = program_address + 8, .opcode = .{ .thumb = thumb_mov_r0_1 } } } }, trace.at(0));
+}
+
+test "a step that takes an interrupt records the entry in place of the instruction" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..steps_to_halt) |_| machine.step();
+    try stepUntilRunning(&machine);
+    machine.step();
+    var records: [8]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    machine.traceInto(&trace);
+
+    const entered_at = machine.cycles();
+    machine.step();
+
+    try expectEqual(Trace.Record{ .cycle = entered_at, .event = .interrupt_entered }, trace.at(0));
+}
+
+test "a halted step records no instruction" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    for (0..steps_to_halt) |_| machine.step();
+    var records: [2]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    machine.traceInto(&trace);
+
+    machine.step();
+
+    try expectEqual(0, trace.count());
+}
+
+test "a machine records only while a trace is attached" {
+    const bios = biosRunning(&.{ nop, nop });
+    var machine: Machine = undefined;
+    machine.powerOn(&bios, &.{}, .none);
+    var records: [2]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+
+    machine.traceInto(&trace);
+    machine.step();
+    machine.traceInto(null);
+    const written_while_attached = trace.written();
+    machine.step();
+
+    try expectEqual(true, written_while_attached > 0);
+    try expectEqual(written_while_attached, trace.written());
+}
+
+test "a traced machine runs as an untraced one" {
+    const bios = biosHaltingWithTimer0Running(mov_r0_1);
+    var untraced: Machine = undefined;
+    untraced.powerOn(&bios, &.{}, .none);
+    var traced: Machine = undefined;
+    traced.powerOn(&bios, &.{}, .none);
+    var records: [2]Trace.Record = undefined;
+    var trace: Trace = .init(&records);
+    traced.traceInto(&trace);
+
+    untraced.runFrame();
+    traced.runFrame();
+
+    traced.traceInto(null);
+    try expectEqual(true, std.meta.eql(untraced, traced));
 }
 
 const ldrh_r0_at_r1_plus_0x30: u32 = 0xE1D1_03B0;
