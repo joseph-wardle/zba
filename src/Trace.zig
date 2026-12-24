@@ -1,4 +1,6 @@
 const std = @import("std");
+const Access = @import("Cpu.zig").Access;
+const Sources = @import("Interrupts.zig").Sources;
 const Trace = @This();
 
 records: []Record,
@@ -9,9 +11,13 @@ pub const Record = struct { cycle: u64, event: Event };
 pub const Event = union(enum) {
     instruction: struct { address: u32, opcode: Opcode },
     interrupt_entered,
+    access: struct { by: Master, kind: Kind, address: u32, width: u8, value: u32, access: Access },
+    interrupts_raised: Sources,
 };
 
 pub const Opcode = union(enum) { arm: u32, thumb: u16 };
+pub const Master = union(enum) { cpu, transfer: u2 };
+pub const Kind = enum { opcode_fetch, read, write };
 
 pub fn init(records: []Record) Trace {
     std.debug.assert(records.len > 0);
