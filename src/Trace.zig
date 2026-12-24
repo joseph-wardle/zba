@@ -11,7 +11,7 @@ pub const Record = struct { cycle: u64, event: Event };
 pub const Event = union(enum) {
     instruction: struct { address: u32, opcode: Opcode },
     interrupt_entered,
-    access: struct { by: Master, kind: Kind, address: u32, width: u8, value: u32, access: Access },
+    bus_access: struct { by: Master, kind: Kind, address: u32, width: u8, value: u32, access: Access },
     interrupts_raised: Sources,
 };
 

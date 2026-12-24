@@ -69,13 +69,13 @@ pub fn powerOn(bios: *const [bios_size]u8, rom: []const u8, save_chip: SaveMemor
 pub fn fetch(board: *Board, comptime Word: type, address: u32, access: Cpu.Access) Word {
     board.executing_bios = Region.of(address) == .bios;
     const opcode = board.readAs(.opcode, Word, address, access);
-    board.record(.{ .access = .{ .by = .cpu, .kind = .opcode_fetch, .address = address, .width = @bitSizeOf(Word), .value = opcode, .access = access } });
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .opcode_fetch, .address = address, .width = @bitSizeOf(Word), .value = opcode, .access = access } });
     return opcode;
 }
 
 pub fn read(board: *Board, comptime Data: type, address: u32, access: Cpu.Access) Data {
     const data = board.readAs(.data, Data, address, access);
-    board.record(.{ .access = .{ .by = .cpu, .kind = .read, .address = address, .width = @bitSizeOf(Data), .value = data, .access = access } });
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .read, .address = address, .width = @bitSizeOf(Data), .value = data, .access = access } });
     return data;
 }
 
@@ -89,7 +89,7 @@ fn readAs(board: *Board, kind: CartridgeBus.Kind, comptime Data: type, address: 
 // GBATEK, "GBA Unpredictable Things", accessing SRAM area by 16bit/32bit.
 pub fn write(board: *Board, comptime Data: type, address: u32, access: Cpu.Access, value: Data) void {
     board.timeAccess(.data, Data, address, access);
-    board.record(.{ .access = .{ .by = .cpu, .kind = .write, .address = address, .width = @bitSizeOf(Data), .value = value, .access = access } });
+    board.record(.{ .bus_access = .{ .by = .cpu, .kind = .write, .address = address, .width = @bitSizeOf(Data), .value = value, .access = access } });
     if (Region.of(address) == .save_memory) {
         board.save_memory.write(address, @truncate(value >> @intCast(8 * (address % @sizeOf(Data)))));
         board.bus_latch = onEveryLane(Data, value);
@@ -158,11 +158,11 @@ fn transferCycle(board: *Board) void {
                 .halfword => board.completeRead(u16, unit.address),
                 .word => board.completeRead(u32, unit.address),
             };
-            board.record(.{ .access = .{ .by = .{ .transfer = unit.channel }, .kind = .read, .address = unit.address, .width = unit.width.bits(), .value = data, .access = unit.access } });
+            board.record(.{ .bus_access = .{ .by = .{ .transfer = unit.channel }, .kind = .read, .address = unit.address, .width = unit.width.bits(), .value = data, .access = unit.access } });
             board.dma.keep(data);
         },
         .store => |unit| {
-            board.record(.{ .access = .{ .by = .{ .transfer = unit.channel }, .kind = .write, .address = unit.address, .width = unit.width.bits(), .value = unit.data, .access = unit.access } });
+            board.record(.{ .bus_access = .{ .by = .{ .transfer = unit.channel }, .kind = .write, .address = unit.address, .width = unit.width.bits(), .value = unit.data, .access = unit.access } });
             switch (unit.width) {
                 .halfword => board.completeWrite(u16, unit.address, @truncate(unit.data)),
                 .word => board.completeWrite(u32, unit.address, unit.data),
@@ -2693,9 +2693,9 @@ test "a CPU access is recorded at the cycle it completes, with what it moved" {
     const read_at = board.cycles;
     _ = board.fetch(u32, 0x0200_0000, .nonsequential);
 
-    try expectEqual(Trace.Record{ .cycle = written_at, .event = .{ .access = .{ .by = .cpu, .kind = .write, .address = 0x0200_0002, .width = 16, .value = 0x1234, .access = .nonsequential } } }, trace.at(0));
-    try expectEqual(Trace.Record{ .cycle = read_at, .event = .{ .access = .{ .by = .cpu, .kind = .read, .address = 0x0200_0003, .width = 8, .value = 0x12, .access = .sequential } } }, trace.at(1));
-    try expectEqual(Trace.Record{ .cycle = board.cycles, .event = .{ .access = .{ .by = .cpu, .kind = .opcode_fetch, .address = 0x0200_0000, .width = 32, .value = 0x1234_0000, .access = .nonsequential } } }, trace.at(2));
+    try expectEqual(Trace.Record{ .cycle = written_at, .event = .{ .bus_access = .{ .by = .cpu, .kind = .write, .address = 0x0200_0002, .width = 16, .value = 0x1234, .access = .nonsequential } } }, trace.at(0));
+    try expectEqual(Trace.Record{ .cycle = read_at, .event = .{ .bus_access = .{ .by = .cpu, .kind = .read, .address = 0x0200_0003, .width = 8, .value = 0x12, .access = .sequential } } }, trace.at(1));
+    try expectEqual(Trace.Record{ .cycle = board.cycles, .event = .{ .bus_access = .{ .by = .cpu, .kind = .opcode_fetch, .address = 0x0200_0000, .width = 32, .value = 0x1234_0000, .access = .nonsequential } } }, trace.at(2));
 }
 
 test "a transfer's load and store are recorded as accesses by its channel, at its unit's width" {
@@ -2714,8 +2714,8 @@ test "a transfer's load and store are recorded as accesses by its channel, at it
         for (0..100) |_| board.internal();
 
         try expectEqual(2, trace.count());
-        try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .read, .address = 0x0201_0040, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(0).event);
-        try expectEqual(Trace.Event{ .access = .{ .by = .{ .transfer = 2 }, .kind = .write, .address = 0x0300_0100, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(1).event);
+        try expectEqual(Trace.Event{ .bus_access = .{ .by = .{ .transfer = 2 }, .kind = .read, .address = 0x0201_0040, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(0).event);
+        try expectEqual(Trace.Event{ .bus_access = .{ .by = .{ .transfer = 2 }, .kind = .write, .address = 0x0300_0100, .width = unit.width, .value = unit.value, .access = .nonsequential } }, trace.at(1).event);
         try expectEqual(trace.at(0).cycle + 1, trace.at(1).cycle);
     }
 }
